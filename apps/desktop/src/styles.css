@@ -4698,20 +4698,14 @@ body.resizing-sidebar * {
   color: var(--text);
 }
 
-<<<<<<< .merge_file_8HYJK8
-.project-menu {
-=======
+.project-menu,
 .session-menu {
->>>>>>> .merge_file_PtUEbO
   max-height: 100vh;
   overflow-y: auto;
 }
 
-<<<<<<< .merge_file_8HYJK8
-.project-menu .context-item:disabled {
-=======
+.project-menu .context-item:disabled,
 .session-menu .context-item:disabled {
->>>>>>> .merge_file_PtUEbO
   opacity: 0.5;
   background: none;
   cursor: default;

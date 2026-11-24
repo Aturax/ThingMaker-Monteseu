@@ -1,8 +1,4 @@
-<<<<<<< .merge_file_p050Qv
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-=======
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
->>>>>>> .merge_file_p7xRR1
 import { IS_REMOTE } from "../remote/mode";
 import { PhoneAppSettings } from "../remote/PhoneAppSettings";
 import type { Provider, QuickChat } from "@thingmaker/contracts";
@@ -624,11 +620,8 @@ function remember(key: string, value: unknown) {
   }
 }
 
-<<<<<<< .merge_file_p050Qv
 const PROJECT_ORDER_KEY = "thingmaker.sidebar.projectOrder";
-=======
 const SESSION_ORDERS_KEY = "thingmaker.sidebar.sessionOrders";
->>>>>>> .merge_file_p7xRR1
 
 export function Sidebar() {
   const workspaces = useStore((s) => s.workspaces);
