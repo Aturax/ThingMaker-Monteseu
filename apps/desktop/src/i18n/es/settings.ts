@@ -524,6 +524,7 @@ export const settings: Record<string, string> = {
   "Led by {provider}: your next message carries this conversation on in a new {provider} session.": "Lo dirige {provider}: tu próximo mensaje continúa esta conversación en una sesión nueva de {provider}.",
   "Led by {provider}: this session starts on {provider} with your first message.": "Lo dirige {provider}: esta sesión empieza en {provider} con tu primer mensaje.",
   "This session's own team": "El equipo propio de esta sesión",
+  "{name}, with another lead": "{name}, con otro orquestador",
   "Work with a team": "Trabajar con un equipo",
   "No saved teams yet.": "Aún no hay equipos guardados.",
   "Make a team in Teams…": "Crea un equipo en Equipos…",

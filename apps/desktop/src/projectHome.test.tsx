@@ -88,6 +88,18 @@ describe("a project's home", () => {
     expect(useStore.getState().projectTeamPresetIds).toEqual({ w1: preset.id });
   });
 
+  it("lets the project team's lead be changed for this start, leaving the saved team alone", () => {
+    const openSessionWithPreset = vi.fn(async () => undefined);
+    const sonnet = { id: "sonnet", name: "Sonnet", needsCredits: false, efforts: [], inputImage: true, isDefault: false };
+    useStore.setState({ openSessionWithPreset, projectTeamPresetIds: { w1: preset.id }, providerModels: { claude: [sonnet] }, loadProviderModels: vi.fn(async () => []) } as never);
+    render(<WorkspaceView workspaceId="w1" />);
+    fireEvent.click(screen.getByTitle("Provider and model"));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Sonnet" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    expect(openSessionWithPreset).toHaveBeenCalledWith("w1", { ...preset, orchestrator: { provider: "claude", model: "sonnet" } }, undefined);
+    expect(useStore.getState().teamPresets).toEqual([preset]);
+  });
+
   it("loads the saved project team for a default launch and falls back when the preset is missing", async () => {
     useStore.setState({ sessionDefaults: { claude: { model: "haiku" } } });
     const edited = { ...preset, orchestrator: { provider: "codex", model: "gpt-test", effort: "high" } };

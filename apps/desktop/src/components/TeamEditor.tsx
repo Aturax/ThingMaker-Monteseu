@@ -12,7 +12,7 @@
 import { useEffect, useRef, useState } from "react";
 import { EMPTY_COMBO, PROVIDER_LABELS, asConfigOptions, isEffortOption, type Combo, type OrchestratorChoice, type Provider, type TeamPreset, type WorkerSlot } from "@thingmaker/contracts";
 import { switchesSession, useStore } from "../store";
-import { hasConversation, presetMatches, teamSummary, tidyCombo } from "../team";
+import { hasConversation, presetMatches, sameHelpers, teamSummary, tidyCombo } from "../team";
 import { closestRole, modelName, type Catalogs } from "../teamRoles";
 import { ProviderLogo } from "./ProviderLogo";
 import { RoleIcon, roleLabel, useCatalogs } from "./TeamChart";
@@ -147,6 +147,9 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
   // The lead the next message goes to: a pending switch is the team's too.
   const leading = pending?.provider ?? provider;
   const current = presets.find((preset) => presetMatches(preset, leading, team));
+  // The same helpers under another lead: still that team, and picking it in
+  // the menu gives it its own lead back.
+  const relead = current ? undefined : presets.find((preset) => sameHelpers(preset, team));
   // No team yet: the chip offers to set one, and there is no "own team" to list.
   const unset = !current && team.workers.length === 0;
   const own: Shown | null = current || unset
@@ -156,9 +159,9 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
         const value = (option: { currentValue?: unknown } | undefined) => (typeof option?.currentValue === "string" && option.currentValue !== "default" ? option.currentValue : undefined);
         const model = pending ? pending.model : value(options.find((option) => option.configId === "model"));
         const effort = pending ? pending.effort : value(options.find((option) => isEffortOption(option.configId)));
-        return { id: "", name: t("This session's own team"), orchestrator: { provider: leading, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, combo: team };
+        return { id: "", name: relead ? t("{name}, with another lead", { name: relead.name }) : t("This session's own team"), orchestrator: { provider: leading, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, combo: team };
       })();
-  const label = current ? current.name : team.workers.length === 0 ? t("solo") : team.workers.map((worker) => worker.name).join(" + ");
+  const label = current ? current.name : relead ? relead.name : team.workers.length === 0 ? t("solo") : team.workers.map((worker) => worker.name).join(" + ");
   const shown: Shown | null = (hovered === "" ? own : presets.find((preset) => preset.id === hovered)) ?? (current ?? own);
 
   const apply = async (preset: TeamPreset) => {
