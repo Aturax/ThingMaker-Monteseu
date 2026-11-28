@@ -3,7 +3,7 @@ import { ACCOUNT_PROVIDERS, asConfigOptions, isConfigOptionGroup, isEffortOption
 import { t } from "../i18n";
 import { useStore } from "../store";
 import { isLocalModelId, localFacts, localKindLabel, localKindNote } from "../localModels";
-import { hasConversation, presetMatches } from "../team";
+import { hasConversation } from "../team";
 import { accountName } from "./ProviderAccounts";
 import { IconBolt, IconCheck, IconChevron } from "./icons";
 
@@ -40,8 +40,8 @@ const FILTER_FROM = 12;
 /**
  * The other providers, one click away. A session belongs to its provider's
  * program, so switching continues the work in a new session there, briefed
- * from this one (the same hand-off the team editor uses). A session on a
- * saved team preset keeps the preset's lead; the team decides that.
+ * from this one (the same hand-off the team editor uses). A team's lead is
+ * only where the session starts: switching keeps the helpers.
  */
 /** What choosing another provider does: start fresh, or continue the conversation there. */
 function switchTitle(started: boolean, provider: Provider): string {
@@ -56,17 +56,13 @@ function ProviderSwitch({ sessionId }: { sessionId: string }) {
     const foreground = s.sessions[sessionId]?.projection.foreground;
     return foreground === "running" || foreground === "cancelling";
   });
-  const team = useStore((s) => s.teams[sessionId]);
-  const presets = useStore((s) => s.teamPresets);
   const providers = useStore((s) => s.providers);
   const pending = useStore((s) => s.pendingProvider[sessionId]);
   const setPending = useStore((s) => s.setPendingProvider);
   const started = useStore((s) => hasConversation(s.sessions[sessionId]?.projection.cards));
   if (!provider) return null;
   const chosen = pending?.provider ?? provider;
-  const preset = presets.find((candidate) => presetMatches(candidate, provider, team));
   const why = (other: Provider): string | null => {
-    if (preset) return t("This session runs the team “{preset}”, led by {provider}. Change the team to switch.", { preset: preset.name, provider: PROVIDER_LABELS[provider] });
     if (running) return t("Wait for the running turn to finish.");
     const info = providers?.find((candidate) => candidate.provider === other);
     if (info && (!info.resolved || info.auth?.loggedIn === false))

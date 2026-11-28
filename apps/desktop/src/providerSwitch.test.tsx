@@ -109,12 +109,14 @@ describe("switching provider from the model menu", () => {
     expect(screen.getByRole("button", { name: /Opus 5.5/ })).toBeTruthy();
   });
 
-  it("keeps a session on a saved team preset with the preset's lead", () => {
+  it("lets a session on a saved team change who leads it, keeping the helpers", () => {
     seed({ preset: true });
     openModels();
     const codex = screen.getByRole("button", { name: "Codex" }) as HTMLButtonElement;
-    expect(codex.disabled).toBe(true);
-    expect(codex.title).toContain("Game team");
+    expect(codex.disabled).toBe(false);
+    fireEvent.click(codex);
+    expect(useStore.getState().pendingProvider.s1).toEqual({ provider: "codex" });
+    expect(useStore.getState().teams.s1).toEqual(team);
   });
 
   it("waits for a running turn, and offers only signed-in providers", () => {

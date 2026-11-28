@@ -5,7 +5,8 @@ import { VoiceInput } from "./VoiceInput";
  * into rows that say what is inside before they are opened.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { PROVIDERS, PROVIDER_LABELS, parseLocalModel, type Provider, type SessionRecord, type TeamPreset } from "@thingmaker/contracts";
+import { PROVIDERS, PROVIDER_LABELS, parseLocalModel, type OrchestratorChoice, type Provider, type SessionRecord, type TeamPreset } from "@thingmaker/contracts";
+import { changeLead } from "../team";
 import { projectTeamPreset, startingProvider, useStore } from "../store";
 import { api } from "../ipc";
 import { OutboxPanel } from "./OutboxPanel";
@@ -231,7 +232,12 @@ export function StartBox({
   const [presetChoice, setPresetChoice] = useState<TeamPreset | null>();
   const defaultPreset = initialPreset === undefined ? projectPreset ?? null : initialPreset;
   const preset = presetChoice === undefined ? defaultPreset : presetChoice;
+  // The lead picked over the team's own, for this start only.
+  const [leadChoice, setLeadChoice] = useState<{ team: string; lead: OrchestratorChoice } | null>(null);
+  const leadKey = `${workspaceId}:${preset?.id}`;
+  const catalog = useStore((s) => s.providerModels);
   const input = useRef<HTMLTextAreaElement>(null);
+  const teamLead = preset ? (leadChoice?.team === leadKey ? leadChoice.lead : preset.orchestrator) : null;
   const chosen = provider ?? startingProvider(providers);
   const selectedModel = model ?? defaults[chosen]?.model;
   const localAgent = !preset && chosen === "local" && selectedModel?.startsWith("@agent/");
@@ -251,9 +257,10 @@ export function StartBox({
   const start = () => {
     if (!trusted || fileDrop.uploading) return;
     const message = text.trim() ? text : undefined;
-    if (preset) {
-      if (attachments.length) void openSessionWithPreset(workspaceId, preset, message, attachments);
-      else void openSessionWithPreset(workspaceId, preset, message);
+    if (preset && teamLead) {
+      const led = { ...preset, orchestrator: teamLead };
+      if (attachments.length) void openSessionWithPreset(workspaceId, led, message, attachments);
+      else void openSessionWithPreset(workspaceId, led, message);
     } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(localAgent && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
     for (const file of attachments) removeAttachment(attachmentKey, file.id);
     setText("");
@@ -265,8 +272,7 @@ export function StartBox({
     event.preventDefault();
     start();
   };
-  const presetReady = !preset || ready(preset.orchestrator.provider);
-  const canStart = trusted && !fileDrop.uploading && (preset ? presetReady : ready(chosen));
+  const canStart = trusted && !fileDrop.uploading && ready(teamLead?.provider ?? chosen);
 
   return (
     <div className={`home-start${fileDrop.dropping ? " drop-target" : ""}`} {...fileDrop.handlers}>
@@ -288,13 +294,14 @@ export function StartBox({
       {localAgent && selectedModel && <details><summary>{t("Skills and connections")}</summary>
         <MemberResources initialWorkspace={workspaceId} worker={{ name, provider: "local", model: selectedModel, capabilities: [], ...(resources ? { resources } : {}) }} onChange={(worker) => { setModel(worker.model ?? null); setResources(worker.resources); }} />
       </details>}
-      <VoiceInput key={workspaceId} target={workspaceId} draft={text} input={input} localOnly={(preset?.orchestrator.provider ?? chosen) === "local"} onChange={setText} disabled={!trusted} />
+      <VoiceInput key={workspaceId} target={workspaceId} draft={text} input={input} localOnly={(teamLead?.provider ?? chosen) === "local"} onChange={setText} disabled={!trusted} />
       <div className="home-start-bar">
-        {preset ? (
-          <span className="model-chip home-chip-static" title={t("The team decides who leads")}>
-            <ProviderMark provider={preset.orchestrator.provider} size={13} />
-            <span className="model-chip-model">{PROVIDER_LABELS[preset.orchestrator.provider]}</span>
-          </span>
+        {preset && teamLead ? (
+          <ModelChoice
+            model={teamLead.model ?? null}
+            onPick={(nextProvider, nextModel) => setLeadChoice({ team: leadKey, lead: changeLead(preset.orchestrator, nextProvider, nextModel, catalog[nextProvider]) })}
+            provider={teamLead.provider}
+          />
         ) : (
           <ModelChoice
             model={model ?? defaults[chosen]?.model ?? (chosen === "claude" ? "opus" : null)}
@@ -305,7 +312,7 @@ export function StartBox({
             provider={chosen}
           />
         )}
-        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={setPresetChoice} preset={preset} presets={presets} />}
+        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={(next) => { setPresetChoice(next); setLeadChoice(null); }} preset={preset} presets={presets} />}
         {quick && <TemporaryChatButton workspaceId={workspaceId} />}
         <button aria-label={t("Start session")} className="send-button send-round home-start-send" disabled={!canStart} onClick={start} title={t("Start session")} type="button">
           <IconArrowUp size={14} />
