@@ -84,6 +84,19 @@ fn own(provider: Provider, name: &str) -> bool {
     }
 }
 
+/// A lock a running program takes in its own folder (`.oauth_refresh.lock`,
+/// `.storage-write.lock`, `….lock.owner`). It belongs to the folder it is in
+/// and is never shared: linked to the main folder's, an account would wait on
+/// the main account's locks, and since that lock only exists while it is held,
+/// the link mostly points at nothing. A link to nothing still looks taken, so
+/// Claude Code gives up refreshing the account's sign-in and its turns fail
+/// with an expired token. A lock that guards a shared file (Codex's
+/// `session_index.jsonl.lock`) then guards it within each account only, as it
+/// mostly did before: the link only appeared when the lock happened to exist.
+fn lock_file(name: &str) -> bool {
+    name.ends_with(".lock") || name.contains(".lock.")
+}
+
 /// Keys of Claude Code's `.claude.json` that belong to the signed-in
 /// account; everything else (MCP servers, projects, preferences) is shared.
 const CLAUDE_IDENTITY_KEYS: &[&str] = &["oauthAccount", "userID", "primaryApiKey", "customApiKeyResponses"];
@@ -97,12 +110,23 @@ pub fn share(provider: Provider, main: &Path, folder: &Path, home: &Path) -> std
         return share_gemini(main, folder, home);
     }
     std::fs::create_dir_all(folder)?;
+    // Earlier versions linked the main folder's locks like anything else. Such
+    // a link is removed; a lock the program itself holds here is a real file
+    // and stays.
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        let linked_to_main = std::fs::read_link(&path).is_ok_and(|target| target.starts_with(main));
+        if entry.file_name().to_str().is_some_and(lock_file) && linked_to_main {
+            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))?;
+        }
+    }
     if main.is_dir() {
         for entry in std::fs::read_dir(main)? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(text) = name.to_str() else { continue };
-            if own(provider, text) {
+            if own(provider, text) || lock_file(text) {
                 continue;
             }
             let target = folder.join(&name);
@@ -451,6 +475,38 @@ mod tests {
         assert_eq!(own["mcpServers"], json!({ "files": {} }));
         assert!(folder.join("plugins").exists(), "what the main folder gains is shared too");
         assert_eq!(std::fs::read_to_string(main.join(".credentials.json")).unwrap(), "secret", "the main folder is untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_account_never_shares_the_main_folders_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let main = home.join(".claude");
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::write(main.join("settings.json"), "{}").unwrap();
+        let folder = dir.path().join("accounts/claude/work");
+        std::fs::create_dir_all(&folder).unwrap();
+        // What an earlier version left: links to the main folder's locks, which
+        // point at nothing once the main account lets go of them.
+        for name in [".oauth_refresh.lock", ".oauth_refresh.lock.owner", ".storage-write.lock"] {
+            std::os::unix::fs::symlink(main.join(name), folder.join(name)).unwrap();
+        }
+        // A lock the account's own program holds right now.
+        std::fs::write(folder.join(".claude.json.lock"), "").unwrap();
+        // The main account is refreshing its sign-in while the account is prepared.
+        for name in [".oauth_refresh.lock", ".oauth_refresh.lock.owner", ".storage-write.lock", "mcp-refresh-files.lock.lock"] {
+            std::fs::write(main.join(name), "main").unwrap();
+        }
+
+        share(Provider::Claude, &main, &folder, &home).unwrap();
+
+        for name in [".oauth_refresh.lock", ".oauth_refresh.lock.owner", ".storage-write.lock", "mcp-refresh-files.lock.lock"] {
+            assert!(folder.join(name).symlink_metadata().is_err(), "{name} is the main account's own");
+            assert_eq!(std::fs::read_to_string(main.join(name)).unwrap(), "main", "the main folder's {name} is untouched");
+        }
+        assert!(folder.join(".claude.json.lock").is_file(), "the account's own lock stays");
+        assert!(folder.join("settings.json").symlink_metadata().unwrap().file_type().is_symlink(), "everything else is still shared");
     }
 
     #[test]
