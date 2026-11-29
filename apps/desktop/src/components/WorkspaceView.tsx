@@ -5,7 +5,8 @@ import { VoiceInput } from "./VoiceInput";
  * into rows that say what is inside before they are opened.
  */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { PROVIDERS, PROVIDER_LABELS, parseLocalModel, type Provider, type SessionRecord, type TeamPreset } from "@thingmaker/contracts";
+import { PROVIDERS, PROVIDER_LABELS, parseLocalModel, type OrchestratorChoice, type Provider, type SessionRecord, type TeamPreset } from "@thingmaker/contracts";
+import { changeLead } from "../team";
 import { startingProvider, useStore } from "../store";
 import { api } from "../ipc";
 import { OutboxPanel } from "./OutboxPanel";
@@ -223,7 +224,11 @@ export function StartBox({
   const [provider, setProvider] = useState<Provider | null>(null);
   const [model, setModel] = useState<string | null>(null);
   const [preset, setPreset] = useState<TeamPreset | null>(initialPreset ?? null);
+  // The lead picked over the team's own, for this start only.
+  const [lead, setLead] = useState<OrchestratorChoice | null>(null);
+  const catalog = useStore((s) => s.providerModels);
   const input = useRef<HTMLTextAreaElement>(null);
+  const teamLead = preset ? (lead ?? preset.orchestrator) : null;
   const chosen = provider ?? startingProvider(providers);
   const selectedModel = model ?? defaults[chosen]?.model;
   const localAgent = !preset && chosen === "local" && selectedModel?.startsWith("@agent/");
@@ -237,7 +242,7 @@ export function StartBox({
   const start = () => {
     if (!trusted) return;
     const message = text.trim() ? text : undefined;
-    if (preset) void openSessionWithPreset(workspaceId, preset, message);
+    if (preset && teamLead) void openSessionWithPreset(workspaceId, { ...preset, orchestrator: teamLead }, message);
     else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(localAgent && resources ? { resources } : {}) });
     setText("");
     onStarted?.();
@@ -248,8 +253,7 @@ export function StartBox({
     event.preventDefault();
     start();
   };
-  const presetReady = !preset || ready(preset.orchestrator.provider);
-  const canStart = trusted && (preset ? presetReady : ready(chosen));
+  const canStart = trusted && ready(teamLead?.provider ?? chosen);
 
   return (
     <div className="home-start">
@@ -267,13 +271,14 @@ export function StartBox({
       {localAgent && selectedModel && <details><summary>{t("Skills and connections")}</summary>
         <MemberResources initialWorkspace={workspaceId} worker={{ name, provider: "local", model: selectedModel, capabilities: [], ...(resources ? { resources } : {}) }} onChange={(worker) => { setModel(worker.model ?? null); setResources(worker.resources); }} />
       </details>}
-      <VoiceInput key={workspaceId} target={workspaceId} draft={text} input={input} localOnly={chosen === "local"} onChange={setText} disabled={!trusted} />
+      <VoiceInput key={workspaceId} target={workspaceId} draft={text} input={input} localOnly={(teamLead?.provider ?? chosen) === "local"} onChange={setText} disabled={!trusted} />
       <div className="home-start-bar">
-        {preset ? (
-          <span className="model-chip home-chip-static" title={t("The team decides who leads")}>
-            <ProviderMark provider={preset.orchestrator.provider} size={13} />
-            <span className="model-chip-model">{PROVIDER_LABELS[preset.orchestrator.provider]}</span>
-          </span>
+        {preset && teamLead ? (
+          <ModelChoice
+            model={teamLead.model ?? null}
+            onPick={(nextProvider, nextModel) => setLead(changeLead(preset.orchestrator, nextProvider, nextModel, catalog[nextProvider]))}
+            provider={teamLead.provider}
+          />
         ) : (
           <ModelChoice
             model={model ?? defaults[chosen]?.model ?? (chosen === "claude" ? "opus" : null)}
@@ -284,7 +289,7 @@ export function StartBox({
             provider={chosen}
           />
         )}
-        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={setPreset} preset={preset} presets={presets} />}
+        {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={(next) => { setPreset(next); setLead(null); }} preset={preset} presets={presets} />}
         {quick && <TemporaryChatButton workspaceId={workspaceId} />}
         <button aria-label={t("Start session")} className="send-button send-round home-start-send" disabled={!canStart} onClick={start} title={t("Start session")} type="button">
           <IconArrowUp size={14} />

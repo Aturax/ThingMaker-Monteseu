@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import type { JobView, ProviderModel } from "@thingmaker/contracts";
 import { nestWorkers } from "./components/Sidebar";
 import type { Card } from "./projection";
-import { handoffBrief, jobDuration, newPreset, presetMatches, presetWorker, readPresets, shortName, teamSummary, uniqueName, upsertJob, upsertPreset } from "./team";
+import { changeLead, handoffBrief,jobDuration, newPreset, presetMatches, presetWorker, readPresets, shortName, teamSummary, uniqueName, upsertJob, upsertPreset } from "./team";
 
 const model = (id: string, extra: Partial<ProviderModel> = {}): ProviderModel => ({ id, name: id, needsCredits: false, efforts: ["low", "high"], inputImage: true, isDefault: false, ...extra });
 
@@ -113,6 +113,17 @@ describe("a handoff to another provider", () => {
     expect(long).toContain("(1 earlier messages left out.)");
     expect(long).toContain("Agent: yyyy");
     expect(handoffBrief([], "codex")).toContain("no conversation yet");
+  });
+});
+
+describe("a team's lead, changed for one session", () => {
+  const lead = { provider: "claude" as const, model: "opus", effort: "high" };
+  const sonnet: ProviderModel = { id: "sonnet", name: "Sonnet", needsCredits: false, efforts: ["low", "high"], inputImage: true, isDefault: false };
+
+  it("keeps the effort only on the same provider, where the model offers it", () => {
+    expect(changeLead(lead, "claude", "sonnet", [sonnet])).toEqual({ provider: "claude", model: "sonnet", effort: "high" });
+    expect(changeLead(lead, "claude", "sonnet", [{ ...sonnet, efforts: ["low"] }])).toEqual({ provider: "claude", model: "sonnet" });
+    expect(changeLead(lead, "codex", "sonnet", [sonnet])).toEqual({ provider: "codex", model: "sonnet" });
   });
 });
 
