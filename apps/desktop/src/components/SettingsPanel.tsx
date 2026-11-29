@@ -184,6 +184,20 @@ function GeneralTab({ settings, update }: TabProps) {
         )}
       </SettingGroup>
 
+      <SettingGroup title={t("Session list")}>
+        <SettingRow hint={t("A project changed from its right-click menu keeps its own choice")} name={t("Where new sessions appear")}>
+          <Select
+            choices={[
+              { value: "end", label: t("At the end") },
+              { value: "top", label: t("At the top") },
+            ]}
+            label={t("Where new sessions appear")}
+            onChange={(value) => void setUiPrefs({ newSessionsAtTop: value === "top" })}
+            value={uiPrefs.newSessionsAtTop ? "top" : "end"}
+          />
+        </SettingRow>
+      </SettingGroup>
+
       <SettingGroup title={t("While agents work")}>
         <SettingRow
           hint={keepAwake ? (working > 0 ? t("Awake for {n} working now", { n: working }) : t("Nothing is working")) : undefined}
