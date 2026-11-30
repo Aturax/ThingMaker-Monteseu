@@ -31,11 +31,14 @@
 //! - [`attachments`]: sniffed, bounded, content-addressed prompt media and
 //!   file mentions.
 //! - [`artifacts`]: versioned references to produced content with provenance.
+//! - [`catalogs`]: team catalogs, git repositories of shareable teams,
+//!   helpers and skills, fetched with the computer's own git.
 
 pub mod artifacts;
 pub mod attachments;
 pub mod documents;
 pub mod c2pa;
+pub mod catalogs;
 pub mod continuity;
 pub mod delegation;
 pub mod error;
