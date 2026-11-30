@@ -76,26 +76,36 @@ export function CrewWidget() {
   if (folded) {
     return (
       <div className="crew-widget" ref={root}>
-        <button aria-label={t("Show the crew: {summary}", { summary: headline.text })} className={`crew-pill crew-pill-${headline.tone}`} onClick={() => setFolded(false)} type="button">
-          <span className="crew-pill-bots">
+        {/* Dragged anywhere on its face; the arrow, or a double-click, opens it. */}
+        <div className={`crew-pill crew-pill-${headline.tone}`} data-tauri-drag-region onDoubleClick={() => setFolded(false)} title={t("Drag to move it")}>
+          <span className="crew-pill-bots" data-tauri-drag-region>
             {sessions.slice(0, 4).map((session) => (
               <TinyBot key={session.id} provider={session.provider} size={16} state={botState(session.state)} />
             ))}
           </span>
-          <span className="crew-pill-text">{headline.text}</span>
-        </button>
+          <span className="crew-pill-text" data-tauri-drag-region>
+            {headline.text}
+          </span>
+          <button aria-label={t("Show the crew: {summary}", { summary: headline.text })} className="icon-button icon-button-xs crew-pill-open" onClick={() => setFolded(false)} title={t("Show the crew")} type="button">
+            <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" viewBox="0 0 24 24" width="14">
+              <path d="M6 9l6 6 6-6" />
+            </svg>
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
     <div className="crew-widget" ref={root}>
-      <header className="crew-widget-head">
+      {/* The header is the handle: drag it to put the widget anywhere. */}
+      <header className="crew-widget-head" data-tauri-drag-region title={t("Drag to move it")}>
         <button className="crew-widget-title" onClick={() => void api.crewOpen(HOME).catch(() => undefined)} title={t("Open Home in ThingMaker")} type="button">
           <img alt="" className="crew-widget-logo" draggable={false} src={`${import.meta.env.BASE_URL}thingmaker-icon.png`} />
           <span>{t("Crew")}</span>
           <span className="crew-widget-count">{total}</span>
         </button>
+        <span className="crew-widget-grip" data-tauri-drag-region />
         <button aria-label={t("Fold the widget")} className="icon-button icon-button-xs" onClick={() => setFolded(true)} title={t("Fold the widget")} type="button">
           <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" viewBox="0 0 24 24" width="14">
             <path d="M6 15l6-6 6 6" />

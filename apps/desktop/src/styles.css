@@ -11838,8 +11838,21 @@ html.crew-widget-window #root {
   border-bottom: 1px solid var(--border);
 }
 
-.crew-widget-title {
+.crew-widget-grip {
   flex: 1;
+  align-self: stretch;
+}
+
+.crew-widget-head {
+  cursor: grab;
+}
+
+.crew-widget-head button {
+  cursor: pointer;
+}
+
+.crew-widget-title {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -11991,12 +12004,16 @@ html.crew-widget-window #root {
   gap: 8px;
   width: 100%;
   height: 42px;
-  padding: 0 12px 0 8px;
-  border: none;
+  padding: 0 6px 0 8px;
   background: var(--sidebar);
   color: var(--text);
-  font: inherit;
-  cursor: pointer;
+  cursor: grab;
+  box-sizing: border-box;
+}
+
+.crew-pill-open {
+  margin-left: auto;
+  flex: none;
 }
 
 .crew-pill-bots {
@@ -12005,6 +12022,7 @@ html.crew-widget-window #root {
 }
 
 .crew-pill-text {
+  min-width: 0;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;

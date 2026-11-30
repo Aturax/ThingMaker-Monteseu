@@ -611,7 +611,7 @@ function NotificationsTab({ settings, update }: TabProps) {
             />
           </SettingRow>
           {(settings.crewWidget ?? "off") !== "off" && (
-            <SettingRow name={t("Corner")} sub>
+            <SettingRow info={t("Drag its header anywhere; it stays where you leave it. Choosing a corner here puts it back.")} name={t("Corner")} sub>
               <Select
                 choices={[
                   { value: "top_right", label: t("Top right") },
@@ -623,6 +623,9 @@ function NotificationsTab({ settings, update }: TabProps) {
                 onChange={(crewWidgetCorner) => update({ crewWidgetCorner })}
                 value={settings.crewWidgetCorner ?? "top_right"}
               />
+              <button className="set-link" onClick={() => void api.crewWidgetReset().catch(() => undefined)} type="button">
+                {t("Put it back")}
+              </button>
             </SettingRow>
           )}
           <SettingRow hint={quiet ? t("Silent during quiet hours") : undefined} name={t("Chime when a session needs you or finishes")}>

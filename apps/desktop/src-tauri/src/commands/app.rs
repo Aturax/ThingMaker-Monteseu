@@ -145,6 +145,8 @@ pub fn settings_get(state: State<'_, AppState>) -> CommandResult<NotificationSet
 
 #[tauri::command]
 pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>, app: AppHandle) -> CommandResult<NotificationSettings> {
+    // Choosing a corner puts a dragged widget back in it.
+    let corner_changed = load_settings(&state).crew_widget_corner != settings.crew_widget_corner;
     if !valid_clock(&settings.quiet_hours_start) || !valid_clock(&settings.quiet_hours_end) {
         return Err(DesktopError::io("quiet hours must be HH:MM (24-hour)"));
     }
@@ -171,6 +173,9 @@ pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>, 
         .with_storage(|storage| storage.setting_set(SETTINGS_KEY, GLOBAL_SCOPE, &settings))
         .map_err(storage_error)?;
     // The widget follows its setting at once.
+    if corner_changed {
+        super::crew::forget_position(&app);
+    }
     super::crew::apply_widget(&app);
     Ok(settings)
 }

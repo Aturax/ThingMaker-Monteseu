@@ -1,11 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2/capability",
   "identifier": "crew",
-  "description": "The crew widget: a small always-on-top window that shows the latest crew digest and asks the main window to open a session. It needs only events; everything else goes through the narrow crew commands.",
+  "description": "The crew widget: a small always-on-top window that shows the latest crew digest, can be dragged by its header, and asks the main window to open a session. Everything else goes through the narrow crew commands.",
   "webviews": [
     "crew"
   ],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-start-dragging"
   ]
 }

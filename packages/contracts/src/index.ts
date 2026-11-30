@@ -1929,6 +1929,7 @@ export const COMMANDS = {
   crewSummary: "crew_summary",
   crewOpen: "crew_open",
   crewWidgetFit: "crew_widget_fit",
+  crewWidgetReset: "crew_widget_reset",
   sessionArchive: "session_archive",
   sessionPin: "session_pin",
   sessionRename: "session_rename",

@@ -258,6 +258,8 @@ export const api = {
   /** From the crew widget: the main window opens this session. */
   crewOpen: (sessionId: string) => call<void>(COMMANDS.crewOpen, { sessionId }),
   crewWidgetFit: (height: number) => call<void>(COMMANDS.crewWidgetFit, { height }),
+  /** Forgets where the widget was dragged: back to its corner. */
+  crewWidgetReset: () => call<void>(COMMANDS.crewWidgetReset),
   /**
    * Retained events after `after`, fetched a page at a time: a long session's
    * whole history in one reply is tens of megabytes, more than the Android

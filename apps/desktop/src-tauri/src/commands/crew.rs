@@ -9,10 +9,12 @@
 //! renderer bug cannot flood the phone.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use thingmaker_supervisor::DesktopError;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
+use thingmaker_supervisor::{DesktopError, storage::settings::GLOBAL_SCOPE};
 
 use super::CommandResult;
 use super::app::{CrewWidgetCorner, CrewWidgetMode, load_settings, show_main_window};
@@ -35,6 +37,50 @@ const MAX_HEIGHT: f64 = 640.0;
 const MARGIN: f64 = 14.0;
 
 static LATEST: Mutex<Option<String>> = Mutex::new(None);
+/// Until when a move is ours (placing it in its corner or following its
+/// height), not the person dragging it somewhere.
+static PLACING_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Where the person dragged the widget, in screen pixels; kept apart from
+/// the notification settings so saving those never forgets it.
+const POSITION_KEY: &str = "crew_widget_position";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+fn saved_position(app: &AppHandle) -> Option<WidgetPosition> {
+    app.try_state::<AppState>()?.with_storage(|storage| storage.setting_get::<WidgetPosition>(POSITION_KEY, GLOBAL_SCOPE)).ok().flatten()
+}
+
+/// Forgets where the widget was dragged: it goes back to its corner.
+pub fn forget_position(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let _ = state.with_storage(|storage| storage.setting_delete(POSITION_KEY, GLOBAL_SCOPE));
+    }
+    if let Some(window) = app.get_webview_window(WIDGET_LABEL) {
+        let height = window.inner_size().ok().zip(window.scale_factor().ok()).map(|(size, scale)| f64::from(size.height) / scale).unwrap_or(MIN_HEIGHT);
+        place(&window, load_settings(&state_of(app)).crew_widget_corner, height);
+    }
+}
+
+fn state_of(app: &AppHandle) -> tauri::State<'_, AppState> {
+    app.state::<AppState>()
+}
+
+/// The widget window's own events: a move the person made is remembered.
+pub fn window_event(window: &Window, event: &WindowEvent) {
+    let WindowEvent::Moved(position) = event else { return };
+    let ours = PLACING_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|until| Instant::now() < until);
+    if ours {
+        return;
+    }
+    if let Some(state) = window.app_handle().try_state::<AppState>() {
+        let _ = state.with_storage(|storage| storage.setting_set(POSITION_KEY, GLOBAL_SCOPE, &WidgetPosition { x: position.x, y: position.y }));
+    }
+}
 
 /// The latest digest, serialized, for a phone that has just connected.
 pub fn latest() -> Option<String> {
@@ -96,6 +142,12 @@ pub async fn crew_widget_fit(height: f64, app: AppHandle) -> CommandResult<()> {
     let corner = app.try_state::<AppState>().map(|state| load_settings(&state).crew_widget_corner).unwrap_or_default();
     place(&window, corner, height);
     Ok(())
+}
+
+/// From Settings: put the widget back in its corner.
+#[tauri::command]
+pub fn crew_widget_reset(app: AppHandle) {
+    forget_position(&app);
 }
 
 /// Shows, hides or closes the widget to match the setting and the latest
@@ -172,6 +224,25 @@ fn open_widget(app: &AppHandle, corner: CrewWidgetCorner) -> tauri::Result<Webvi
 /// Puts the widget in its corner of the work area (the screen less the menu
 /// bar, Dock or taskbar) of the monitor it is on, or the primary one.
 fn place(window: &WebviewWindow, corner: CrewWidgetCorner, logical_height: f64) {
+    *PLACING_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_millis(600));
+    // Where the person left it, while that is still on a screen; kept
+    // inside the screen as it grows.
+    if let Some(saved) = saved_position(window.app_handle()) {
+        let monitors = window.available_monitors().unwrap_or_default();
+        let holder = monitors.iter().find(|monitor| {
+            let area = monitor.work_area();
+            let (x, y) = (i64::from(saved.x), i64::from(saved.y));
+            x >= i64::from(area.position.x) - 40 && y >= i64::from(area.position.y) - 40 && x < i64::from(area.position.x) + i64::from(area.size.width) && y < i64::from(area.position.y) + i64::from(area.size.height)
+        });
+        if let Some(monitor) = holder {
+            let area = monitor.work_area();
+            let height = (logical_height * monitor.scale_factor()).round() as i32;
+            let bottom = area.position.y + area.size.height as i32;
+            let y = saved.y.min(bottom - height).max(area.position.y);
+            let _ = window.set_position(PhysicalPosition::new(saved.x, y));
+            return;
+        }
+    }
     let monitor = window.current_monitor().ok().flatten().or_else(|| window.primary_monitor().ok().flatten());
     let Some(monitor) = monitor else { return };
     let scale = monitor.scale_factor();
