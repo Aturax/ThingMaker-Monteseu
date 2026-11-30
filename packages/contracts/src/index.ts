@@ -551,7 +551,14 @@ export type WorkerSlot = {
   prompt?: string;
   /** Absent inherits; present with empty arrays enables no optional resources. */
   resources?: MemberResourceSelection;
+  /** Skills and MCP servers, by name, that a team installed from a catalog
+   *  asked for and this computer did not have. Each joins `resources` once
+   *  one of that name appears. Kept by the interface; the host ignores it. */
+  wanted?: WantedResources;
 };
+
+/** Resources named by a catalog team, missing when it was installed. */
+export type WantedResources = { skills: string[]; mcps: string[] };
 
 /** `skills` and `mcps` are what the person ticked. `referencedSkills` also
  *  loads the skills those refer to (a catalog entry's `skillDependencies`,
@@ -600,7 +607,7 @@ export function withAgentChat(combo: Combo, agentChat: AgentChat): Combo {
 export const EMPTY_COMBO: Combo = { workers: [], nativeSubagents: false };
 
 /** Who leads a team: a provider, and optionally its model and effort. */
-export type OrchestratorChoice = { resources?: MemberResourceSelection; provider: Provider; model?: string; effort?: string };
+export type OrchestratorChoice = { resources?: MemberResourceSelection; provider: Provider; model?: string; effort?: string; wanted?: WantedResources };
 
 /** A saved team: an orchestrator and its workers, ready to start a session with or apply to one. */
 export type TeamPreset = {
@@ -609,7 +616,66 @@ export type TeamPreset = {
   orchestrator: OrchestratorChoice;
   combo: Combo;
   updatedAt: number;
+  /** Where a team installed from a catalog came from. */
+  source?: TeamSource;
 };
+
+/** A catalog team as it was installed: what to compare a newer version with,
+ *  and how to tell the person changed it since (`contentHash` is of the team
+ *  as installed, in the form `teamContentHash` computes). */
+export type TeamSource = { catalogId: string; catalogName: string; entryId: string; version: string; contentHash: string };
+
+// ---------------------------------------------------------------------------
+// Team catalogs: git repositories of teams, helpers and skills
+// ---------------------------------------------------------------------------
+
+/** The catalog every ThingMaker starts with; the person may remove it. */
+export const DEFAULT_CATALOG_LOCATION = "Monteseu/thingmaker-teams";
+export const DEFAULT_CATALOG_ID = "default";
+
+/**
+ * A catalog the person added: any git repository, fetched with the git on
+ * this computer, so a private one works for whoever can clone it.
+ * `location` is as typed: `owner/name` (GitHub), an https URL, or an SSH one
+ * (`git@host:path` or `ssh://`). A token, when the person stored one for a
+ * server their git cannot sign in to, stays in the system keychain: only
+ * `hasToken` says it exists.
+ */
+export type CatalogSource = { id: string; location: string; branch?: string; isDefault: boolean; hasToken: boolean };
+
+/** Why a catalog could not be read. `detail` is git's own words, when it said any. */
+export type CatalogProblem = {
+  kind: "noAccess" | "notFound" | "gitMissing" | "network" | "invalid" | "other";
+  message: string;
+  detail: string | null;
+};
+
+/** A catalog as it was last fetched. `name`, `description`, `maintainer` and
+ *  `allowsSkills` come from its `thingmaker-catalog.json`. `refreshedAt` is unix ms. */
+export type CatalogStatus = {
+  source: CatalogSource;
+  name: string | null;
+  description: string | null;
+  maintainer: string | null;
+  allowsSkills: boolean;
+  refreshedAt: number | null;
+  counts: { teams: number; helpers: number; skills: number };
+  problem: CatalogProblem | null;
+};
+
+/** A skill a catalog carries: its folder under `skills/`, and its SKILL.md front matter. */
+export type CatalogSkill = { name: string; description: string; files: number; bytes: number };
+
+/**
+ * One thing a catalog offers. A team or helper file is passed on as `text`
+ * (its JSON, read and checked by the interface's team-file reader, the same
+ * one Import uses); a skill as `skill`. `path` is relative to the catalog's
+ * root, such as `teams/unity-crew.team.json` or `skills/unity-scene-tools`.
+ */
+export type CatalogItem = { catalogId: string; kind: "team" | "helper" | "skill"; path: string; text?: string; skill?: CatalogSkill };
+
+/** What `catalogSkillRead` shows before a skill is installed: its SKILL.md and the files beside it. */
+export type CatalogSkillPreview = { name: string; skillMd: string; files: string[] };
 
 export type JobStatus = "starting" | "running" | "waiting" | "succeeded" | "failed" | "cancelled";
 
@@ -2107,6 +2173,15 @@ export const COMMANDS = {
   remoteSendApk: "remote_send_apk",
   /** Phone only: the original of a picture it was sent as a thumbnail. */
   remoteImage: "remote_image",
+  /** Team catalogs. None of these is reachable from the phone. */
+  catalogSources: "catalog_sources",
+  catalogSourceAdd: "catalog_source_add",
+  catalogSourceRemove: "catalog_source_remove",
+  catalogRefresh: "catalog_refresh",
+  catalogTokenSet: "catalog_token_set",
+  catalogItems: "catalog_items",
+  catalogSkillRead: "catalog_skill_read",
+  catalogSkillInstall: "catalog_skill_install",
 } as const;
 
 export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
