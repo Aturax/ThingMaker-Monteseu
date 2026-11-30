@@ -42,7 +42,7 @@ export function EntryByline({ entry }: { entry: CatalogEntry }) {
   );
 }
 
-function MemberRow({ plan, choice, onChoice }: { plan: MemberPlan; choice: "keep" | "leaveOut"; onChoice: (choice: "keep" | "leaveOut") => void }) {
+function MemberRow({ plan, choice, onChoice, canLeaveOut }: { plan: MemberPlan; choice: "keep" | "leaveOut"; onChoice: (choice: "keep" | "leaveOut") => void; canLeaveOut: boolean }) {
   const catalogs = useStore((s) => s.providerModels);
   const issue = memberIssue(plan, catalogs[plan.provider]);
   const asked = [PROVIDER_LABELS[plan.provider], modelName(catalogs, plan.provider, plan.askedModel), plan.askedEffort].filter(Boolean).join(" · ");
@@ -60,7 +60,7 @@ function MemberRow({ plan, choice, onChoice }: { plan: MemberPlan; choice: "keep
           <span className="small catalog-warn">
             <IconAlertCircle aria-hidden="true" /> {issue}
           </span>
-          {plan.status === "providerMissing" && plan.ref !== "lead" && (
+          {plan.status === "providerMissing" && plan.ref !== "lead" && canLeaveOut && (
             <label className="small">
               {t("Then")}{" "}
               <select className="input" onChange={(event) => onChoice(event.target.value === "leaveOut" ? "leaveOut" : "keep")} value={choice}>
@@ -181,6 +181,36 @@ function Instructions({ workers }: { workers: readonly FileWorker[] }) {
   );
 }
 
+/** Helpers the person chose to leave out, by index. */
+export type MemberChoices = Record<number, "keep" | "leaveOut">;
+
+export const leftOut = (choices: MemberChoices) => new Set(Object.entries(choices).filter(([, choice]) => choice === "leaveOut").map(([index]) => Number(index)));
+
+/**
+ * Each member as it will be on this computer: what the file asked for, and
+ * a model it falls back from or a provider that is not set up, with the
+ * choice to keep a helper for later or leave it out. The lead is never left
+ * out, and neither is a helper installed on its own (`canLeaveOut` false).
+ */
+export function MemberList({ members, choices, onChoices, canLeaveOut = true }: { members: readonly MemberPlan[]; choices: MemberChoices; onChoices: (choices: MemberChoices) => void; canLeaveOut?: boolean }) {
+  return (
+    <section aria-label={t("Members on this computer")} className="catalog-section">
+      <h3>{t("Members on this computer")}</h3>
+      <ul className="catalog-list">
+        {members.map((member) => (
+          <MemberRow
+            canLeaveOut={canLeaveOut}
+            choice={typeof member.ref === "number" ? (choices[member.ref] ?? "keep") : "keep"}
+            key={String(member.ref)}
+            onChoice={(choice) => typeof member.ref === "number" && onChoices({ ...choices, [member.ref]: choice })}
+            plan={member}
+          />
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /** “I trust …”: required before installing from any catalog but the default. */
 export function TrustCheck({ name, checked, onChange }: { name: string; checked: boolean; onChange: (checked: boolean) => void }) {
   return (
@@ -200,7 +230,7 @@ export function CatalogInstall({ entry, onClose, onInstalled }: { entry: Catalog
   const members = useMemo(() => (entry.team ? [entry.team.orchestrator, ...entry.team.combo.workers] : entry.helper ? [entry.helper] : []), [entry]);
   const { catalogs: resourceCatalogs, reload } = useResourceCatalogs(harnessesFor(members));
   const context = useInstallContext(entry.catalogId, resourceCatalogs);
-  const [choices, setChoices] = useState<Record<number, "keep" | "leaveOut">>({});
+  const [choices, setChoices] = useState<MemberChoices>({});
   const [skills, setSkills] = useState<Set<string>>(new Set());
   const [trusted, setTrusted] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -225,8 +255,7 @@ export function CatalogInstall({ entry, onClose, onInstalled }: { entry: Catalog
       }
       const ctx = { ...context, resourceCatalogs: catalogsNow, installedSkills };
       if (entry.team) {
-        const leaveOut = new Set(Object.entries(choices).filter(([, choice]) => choice === "leaveOut").map(([index]) => Number(index)));
-        const preset = await installCatalogTeam(entry, resolveInstall(entry.team, ctx, leaveOut));
+        const preset = await installCatalogTeam(entry, resolveInstall(entry.team, ctx, leftOut(choices)));
         if (!preset) throw new Error(t("The team could not be saved."));
         onInstalled?.(preset.id);
       } else if (entry.helper) {
@@ -262,14 +291,7 @@ export function CatalogInstall({ entry, onClose, onInstalled }: { entry: Catalog
     >
       <EntryByline entry={entry} />
       {(entry.team?.catalog?.description ?? entry.helper?.catalog?.description) && <p>{entry.team?.catalog?.description ?? entry.helper?.catalog?.description}</p>}
-      <section aria-label={t("Members on this computer")} className="catalog-section">
-        <h3>{t("Members on this computer")}</h3>
-        <ul className="catalog-list">
-          {plan.members.map((member) => (
-            <MemberRow choice={typeof member.ref === "number" ? (choices[member.ref] ?? "keep") : "keep"} key={String(member.ref)} onChoice={(choice) => typeof member.ref === "number" && setChoices({ ...choices, [member.ref]: choice })} plan={member} />
-          ))}
-        </ul>
-      </section>
+      <MemberList canLeaveOut={isTeam} choices={choices} members={plan.members} onChoices={setChoices} />
       {plan.resources.length > 0 && (
         <section aria-label={t("Skills and MCP servers")} className="catalog-section">
           <h3>{t("Skills and MCP servers")}</h3>

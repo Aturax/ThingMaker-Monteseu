@@ -7193,8 +7193,16 @@ button.odyssey-task-title svg {
   right: 5px;
   opacity: 0;
 }
+.chart-preset-export {
+  position: absolute;
+  top: 5px;
+  right: 27px;
+  opacity: 0;
+}
 .chart-preset:hover .chart-preset-delete,
-.chart-preset-delete:focus-visible {
+.chart-preset-delete:focus-visible,
+.chart-preset:hover .chart-preset-export,
+.chart-preset-export:focus-visible {
   opacity: 1;
 }
 

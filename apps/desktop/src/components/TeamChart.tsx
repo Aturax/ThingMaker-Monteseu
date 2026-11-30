@@ -13,7 +13,9 @@ import { MemberResources } from "./MemberResources";
 import { workerFromPreset, type HelperPreset } from "../team";
 import { ROLE_IDS, modelName, roleEffort, roleOf, roleWorker, suggestModel, usableProviders, withRole, type Catalogs, type RoleId } from "../teamRoles";
 import { ProviderLogo } from "./ProviderLogo";
-import { IconAgents, IconBolt, IconCode, IconDoc, IconEyeCheck, IconPalette, IconPlus, IconSearch, IconX } from "./icons";
+import { IconAgents, IconBolt, IconCode, IconDoc, IconExport, IconEyeCheck, IconPalette, IconPlus, IconSearch, IconX } from "./icons";
+import { CatalogExport } from "./CatalogExport";
+import { IS_REMOTE } from "../remote/mode";
 import { t } from "../i18n";
 
 export function roleLabel(role: RoleId | null): string {
@@ -251,6 +253,7 @@ function ModelPicker({
 function HelperPresets({ catalogs, usable, onPick }: { catalogs: Catalogs; usable: Provider[]; onPick: (preset: HelperPreset) => void }) {
   const presets = useStore((s) => s.helperPresets);
   const deleteHelperPreset = useStore((s) => s.deleteHelperPreset);
+  const [exporting, setExporting] = useState<HelperPreset | null>(null);
   if (presets.length === 0) return null;
   const remove = async (preset: HelperPreset) => {
     const confirmed = await api.confirmDialog({
@@ -296,6 +299,11 @@ function HelperPresets({ catalogs, usable, onPick }: { catalogs: Catalogs; usabl
                   )}
                 </span>
               </button>
+              {!IS_REMOTE && (
+                <button aria-label={t("Export the helper preset “{name}” for a catalog", { name: preset.name })} className="icon-button chart-preset-export" onClick={() => setExporting(preset)} title={t("Export for a catalog…")} type="button">
+                  <IconExport size={12} />
+                </button>
+              )}
               <button aria-label={t("Delete the helper preset “{name}”", { name: preset.name })} className="icon-button chart-preset-delete" onClick={() => void remove(preset)} title={t("Delete preset")} type="button">
                 <IconX size={12} />
               </button>
@@ -303,6 +311,7 @@ function HelperPresets({ catalogs, usable, onPick }: { catalogs: Catalogs; usabl
           );
         })}
       </div>
+      {exporting && <CatalogExport helper={exporting} onClose={() => setExporting(null)} />}
     </div>
   );
 }

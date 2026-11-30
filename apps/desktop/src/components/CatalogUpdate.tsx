@@ -9,9 +9,10 @@ import { t } from "../i18n";
 import { useStore } from "../store";
 import { modelName } from "../teamRoles";
 import { catalogName, isDefaultCatalog, isEdited, isHelperEdited, teamChanges, versionedName, type CatalogEntry, type TeamChange } from "../catalog";
-import { harnessesFor, resolveHelperInstall, resolveInstall } from "../catalogInstall";
+import { harnessesFor, planHelperInstall, planInstall, resolveHelperInstall, resolveInstall } from "../catalogInstall";
 import { teamUses, type FileWorker, type ResourceNames } from "../teamFile";
 import { CatalogDialog } from "./CatalogDialog";
+import { MemberList, leftOut, type MemberChoices } from "./CatalogInstall";
 import { errorText, useInstallContext, useResourceCatalogs } from "./catalogShared";
 
 function ChangeLine({ change }: { change: TeamChange }) {
@@ -87,6 +88,7 @@ export function CatalogUpdate({ entry, targetId, onClose }: { entry: CatalogEntr
   const context = useInstallContext(entry.catalogId, resourceCatalogs);
   const edited = preset ? isEdited(preset) : helper ? isHelperEdited(helper) : false;
   const [keep, setKeep] = useState(true);
+  const [choices, setChoices] = useState<MemberChoices>({});
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   if (!current || !next) return null;
@@ -108,7 +110,7 @@ export function CatalogUpdate({ entry, targetId, onClose }: { entry: CatalogEntr
     try {
       const addNew = edited && keep;
       if (entry.team && preset) {
-        const team = resolveInstall(entry.team, context);
+        const team = resolveInstall(entry.team, context, leftOut(choices));
         const saved = addNew ? await installCatalogTeam(entry, team, copyName) : await replaceWithCatalogTeam(preset.id, entry, team);
         if (!saved) throw new Error(t("The team could not be saved."));
       } else if (entry.helper && helper) {
@@ -180,6 +182,9 @@ export function CatalogUpdate({ entry, targetId, onClose }: { entry: CatalogEntr
           </div>
         ))}
       </section>
+      {(entry.team || entry.helper) && (
+        <MemberList canLeaveOut={entry.kind === "team"} choices={choices} members={entry.team ? planInstall(entry.team, context).members : planHelperInstall(entry.helper!, context).members} onChoices={setChoices} />
+      )}
       {edited && (
         <section aria-labelledby="catalog-yours" className="catalog-section">
           <h3 id="catalog-yours">{t("Your changes")}</h3>
