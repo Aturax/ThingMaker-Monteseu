@@ -1,4 +1,4 @@
-import { VoiceInput } from "./VoiceInput";
+import { useVoiceInput } from "./VoiceInput";
 /**
  * A project's home: one box to start a session, the recent sessions under
  * it, and the rest (what agents read here, the workspace's details) folded
@@ -243,6 +243,7 @@ export function StartBox({
   const receiveAttachments = useCallback((files: AttachmentSnapshot[]) => addAttachments(attachmentKey, files), [attachmentKey, addAttachments]);
   const fileDrop = useFileDrop(receiveAttachments, trusted);
   const ready = (candidate: Provider) => !!providers?.find((entry) => entry.provider === candidate)?.resolved;
+  const voice = useVoiceInput({ target: workspaceId, draft: text, input, localOnly: (preset?.orchestrator.provider ?? chosen) === "local", onChange: setText, disabled: !trusted });
 
   useEffect(() => {
     input.current?.focus();
@@ -288,7 +289,7 @@ export function StartBox({
       {localAgent && selectedModel && <details><summary>{t("Skills and connections")}</summary>
         <MemberResources initialWorkspace={workspaceId} worker={{ name, provider: "local", model: selectedModel, capabilities: [], ...(resources ? { resources } : {}) }} onChange={(worker) => { setModel(worker.model ?? null); setResources(worker.resources); }} />
       </details>}
-      <VoiceInput key={workspaceId} target={workspaceId} draft={text} input={input} localOnly={(preset?.orchestrator.provider ?? chosen) === "local"} onChange={setText} disabled={!trusted} />
+      {voice.panel}
       <div className="home-start-bar">
         {preset ? (
           <span className="model-chip home-chip-static" title={t("The team decides who leads")}>
@@ -307,6 +308,7 @@ export function StartBox({
         )}
         {quick ? <span className="composer-spacer" /> : <TeamChoice onEdit={() => setView({ kind: "teams" })} onPick={setPresetChoice} preset={preset} presets={presets} />}
         {quick && <TemporaryChatButton workspaceId={workspaceId} />}
+        {voice.mic}
         <button aria-label={t("Start session")} className="send-button send-round home-start-send" disabled={!canStart} onClick={start} title={t("Start session")} type="button">
           <IconArrowUp size={14} />
         </button>

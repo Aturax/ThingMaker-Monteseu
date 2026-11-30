@@ -61,6 +61,36 @@ pub struct NotificationSettings {
     /// ...and on battery too. Off by default: an overnight run on battery
     /// is a flat battery in the morning.
     pub keep_awake_on_battery: bool,
+    /// The crew widget: a small always-on-top window outside the app. Off
+    /// until turned on; it is a window on someone's screen.
+    pub crew_widget: CrewWidgetMode,
+    pub crew_widget_corner: CrewWidgetCorner,
+    /// A short chime when a session needs you or finishes its turn. The
+    /// renderer plays it and keeps to the quiet hours above.
+    pub crew_chime: bool,
+}
+
+/// When the crew widget shows (Settings › Notifications).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewWidgetMode {
+    /// Whenever ThingMaker runs.
+    Always,
+    /// Only while a session needs you, stopped, or finished its turn.
+    Needs,
+    #[default]
+    Off,
+}
+
+/// Which corner of the screen the crew widget sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewWidgetCorner {
+    #[default]
+    TopRight,
+    BottomRight,
+    TopLeft,
+    BottomLeft,
 }
 
 impl Default for NotificationSettings {
@@ -85,6 +115,9 @@ impl Default for NotificationSettings {
             voice_input_device: None,
             keep_awake: true,
             keep_awake_on_battery: false,
+            crew_widget: CrewWidgetMode::Off,
+            crew_widget_corner: CrewWidgetCorner::TopRight,
+            crew_chime: true,
         }
     }
 }
@@ -111,7 +144,7 @@ pub fn settings_get(state: State<'_, AppState>) -> CommandResult<NotificationSet
 }
 
 #[tauri::command]
-pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>) -> CommandResult<NotificationSettings> {
+pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>, app: AppHandle) -> CommandResult<NotificationSettings> {
     if !valid_clock(&settings.quiet_hours_start) || !valid_clock(&settings.quiet_hours_end) {
         return Err(DesktopError::io("quiet hours must be HH:MM (24-hour)"));
     }
@@ -137,6 +170,8 @@ pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>) 
     state
         .with_storage(|storage| storage.setting_set(SETTINGS_KEY, GLOBAL_SCOPE, &settings))
         .map_err(storage_error)?;
+    // The widget follows its setting at once.
+    super::crew::apply_widget(&app);
     Ok(settings)
 }
 

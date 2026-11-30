@@ -4,6 +4,7 @@
 //! validated in Rust even though the TypeScript client is typed.
 
 pub mod app;
+pub mod crew;
 pub mod screen;
 pub mod web;
 pub mod screen_stream;

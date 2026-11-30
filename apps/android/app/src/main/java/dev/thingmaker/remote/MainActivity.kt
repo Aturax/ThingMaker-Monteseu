@@ -67,6 +67,9 @@ class MainActivity : Activity() {
     private lateinit var coverAction: Button
     private lateinit var coverSecond: Button
     private var unlocked = false
+    /** A session a crew widget asked to open, until the screens can. */
+    private var crewSession: String? = null
+    private var pageReady = false
     private var loaded = false
     private var backgroundedAt = 0L
     /** The page's file requests waiting on Android's pickers. */
@@ -80,6 +83,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         pairing = Pairing.load(this) ?: return pairAgain(intent.getStringExtra(DEV_OFFER))
         Notifier.channels(this)
+        crewSession = intent.getStringExtra(CrewWidgets.EXTRA_SESSION)
 
         val assets = WebViewAssetLoader.Builder().addPathHandler("/app/", WebViewAssetLoader.AssetsPathHandler(this)).build()
         web = WebView(this).apply {
@@ -127,6 +131,29 @@ class MainActivity : Activity() {
         }
         setContentView(root)
         unlock()
+    }
+
+    /** A tap on a crew widget while the app was already running: open that session. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(CrewWidgets.EXTRA_SESSION)?.let {
+            crewSession = it
+            openCrewSession()
+        }
+    }
+
+    /**
+     * Hands the session a crew widget asked for to the screens, once they are
+     * loaded and unlocked. They open it when its session has arrived, or
+     * keep it until they are ready to.
+     */
+    private fun openCrewSession() {
+        val session = crewSession ?: return
+        if (!::web.isInitialized || !unlocked || !pageReady) return
+        crewSession = null
+        val quoted = JSONObject.quote(session)
+        toPage("window.__thingmakerOpenSession ? window.__thingmakerOpenSession($quoted) : (window.__thingmakerPendingSession = $quoted)")
     }
 
     override fun onResume() {
@@ -177,6 +204,7 @@ class MainActivity : Activity() {
             startBridge()
         } else {
             hideCover()
+            openCrewSession()
         }
     }
 
@@ -238,6 +266,10 @@ class MainActivity : Activity() {
     private inner class Client(private val assets: WebViewAssetLoader) : WebViewClient() {
         override fun onPageFinished(view: WebView, url: String) {
             if (unlocked && url.startsWith(ORIGIN)) hideCover()
+            if (url.startsWith(ORIGIN)) {
+                pageReady = true
+                openCrewSession()
+            }
         }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {

@@ -16,6 +16,8 @@ import { AttentionBanner, CloseRequestDialog, LockedResumeDialog } from "./compo
 import { useKeyboardShortcuts } from "./shortcuts";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { TeamsView } from "./components/TeamsView";
+import { HomeView } from "./components/HomeView";
+import { useCrewPublisher } from "./crewPublisher";
 import { CommandPalette } from "./components/CommandPalette";
 import { IconFolder, IconKey } from "./components/icons";
 import { t } from "./i18n";
@@ -116,6 +118,45 @@ export function App() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+  // The desktop widget and a paired phone follow the crew from here.
+  useCrewPublisher(!IS_REMOTE);
+
+  // On the phone, a crew widget on the home screen opens the app on a
+  // session (CrewWidgets.kt), or on Home. The session may not have arrived
+  // yet after a cold start, so it waits for it a little.
+  useEffect(() => {
+    if (!IS_REMOTE) return;
+    const page = window as unknown as { __thingmakerOpenSession?: (id: string) => void; __thingmakerPendingSession?: string };
+    const openFromWidget = (id: string) => {
+      const go = () => {
+        const state = useStore.getState();
+        if (id === "home") {
+          state.setView({ kind: "home" });
+          return true;
+        }
+        if (!state.sessions[id]) return false;
+        state.selectSession(id);
+        return true;
+      };
+      if (go()) return;
+      const stop = useStore.subscribe(() => {
+        if (go()) {
+          stop();
+          clearTimeout(timer);
+        }
+      });
+      const timer = setTimeout(() => {
+        stop();
+        useStore.getState().setView({ kind: "home" });
+      }, 20_000);
+    };
+    page.__thingmakerOpenSession = openFromWidget;
+    const pending = page.__thingmakerPendingSession;
+    if (pending) {
+      delete page.__thingmakerPendingSession;
+      openFromWidget(pending);
+    }
+  }, []);
 
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   useKeyboardShortcuts();
@@ -192,6 +233,7 @@ export function App() {
               {view.kind === "signin" && <SignInPanel />}
               {view.kind === "settings" && <SettingsPanel />}
               {view.kind === "teams" && <TeamsView />}
+              {view.kind === "home" && <HomeView />}
             </ErrorBoundary>
           </div>
         </section>

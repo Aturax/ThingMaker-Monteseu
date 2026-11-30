@@ -40,7 +40,8 @@ const PAIRING_ATTEMPTS: u32 = 5;
 /// How often the bridge checks what it should be listening on.
 const ADDRESS_CHECK: Duration = Duration::from_secs(30);
 /// The events a phone's screens listen to, as the desktop's do.
-const FORWARDED: [&str; 2] = [crate::commands::delegation::JOB_EVENT, crate::commands::bigthing::BIGTHING_EVENT];
+/// The crew digest also feeds the phone's home-screen widgets.
+const FORWARDED: [&str; 3] = [crate::commands::delegation::JOB_EVENT, crate::commands::bigthing::BIGTHING_EVENT, crate::commands::crew::CREW_EVENT];
 
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default()

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { api } from "../ipc";
 import { useStore } from "../store";
 import { t } from "../i18n";
@@ -8,8 +8,25 @@ import { insertDictation, voiceError, type VoiceSnapshot, type VoiceEvent } from
 type Result = { raw: string; text: string; edited: boolean; final: boolean; snapshot: VoiceSnapshot };
 type Props = { target: string; draft: string; onChange: (text: string) => void; input: RefObject<HTMLTextAreaElement | null>; disabled?: boolean; localOnly?: boolean };
 
-/** Review first: a transcript or late cleanup can never send or overwrite a live draft. */
+/**
+ * Dictation as one block: the mic button above the panel it opens. Composers
+ * with a send button use `useVoiceInput` instead, to put the mic next to it.
+ */
 export function VoiceInput(props: Props) {
+  const voice = useVoiceInput(props);
+  if (IS_REMOTE) return null;
+  return <div className="voice-input" aria-label={t("Voice dictation")}>
+    <div className="row wrap">{voice.mic}{voice.status}</div>
+    {voice.details}
+  </div>;
+}
+
+/**
+ * Review first: a transcript or late cleanup can never send or overwrite a live draft.
+ * Returns the mic button and the panel separately, so a composer can put the
+ * button beside Send and keep the recording status and review above its bar.
+ */
+export function useVoiceInput(props: Props): { mic: ReactNode; status: ReactNode; details: ReactNode; panel: ReactNode } {
   const [phase, setPhase] = useState("idle");
   const [seconds, setSeconds] = useState(0);
   const [level, setLevel] = useState(0);
@@ -100,20 +117,23 @@ export function VoiceInput(props: Props) {
     window.addEventListener("keydown", key); return () => window.removeEventListener("keydown", key);
   });
 
-  if (IS_REMOTE) return null;
-  return <div className="voice-input" aria-label={t("Voice dictation")}>
-    <div className="row wrap">
-      <button type="button" className={`button small ${phase === "recording" ? "voice-recording" : ""}`} disabled={phase !== "recording" && (props.disabled || busy)}
-        onClick={() => { if (phase === "recording") void stop(); else void start(); }} title={t("Dictate with Ctrl/Cmd+Shift+D")}>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg>
-        {phase === "recording" ? t("Stop dictation") : t("Dictate")}
-      </button>
-      {busy && <button type="button" className="button small" onClick={cancel}>{t("Cancel")}</button>}
-      {busy && <span className="small muted" role="status">
-        {phase === "permission" ? t("Waiting for microphone permission…") : phase === "preparing" ? t("Preparing voice model…") : phase === "recording" ? t("Recording {seconds}s / 120s", { seconds: Math.floor(seconds) }) : phase === "transcribing" ? t("Transcribing on this computer…") : phase === "cleaning" ? t("Cleaning dictation…") : ""}
-      </span>}
-      {phase === "recording" && <meter min={0} max={1} value={Math.min(1, level * 5)} aria-label={t("Microphone level")} />}
-    </div>
+  if (IS_REMOTE) return { mic: null, status: null, details: null, panel: null };
+  const recording = phase === "recording";
+  const mic = <button type="button" aria-label={recording ? t("Stop dictation") : t("Dictate")} className={`icon-button voice-mic ${recording ? "voice-recording" : ""}`} disabled={!recording && (props.disabled || busy)}
+    onClick={() => { if (recording) void stop(); else void start(); }} title={recording ? t("Stop dictation") : t("Dictate with Ctrl/Cmd+Shift+D")}>
+    {recording
+      ? <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+      : <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg>}
+  </button>;
+  const status = busy ? <>
+    <button type="button" className="button small" onClick={cancel}>{t("Cancel")}</button>
+    <span className="small muted" role="status">
+      {phase === "permission" ? t("Waiting for microphone permission…") : phase === "preparing" ? t("Preparing voice model…") : phase === "recording" ? t("Recording {seconds}s / 120s", { seconds: Math.floor(seconds) }) : phase === "transcribing" ? t("Transcribing on this computer…") : phase === "cleaning" ? t("Cleaning dictation…") : ""}
+    </span>
+    {recording && <meter min={0} max={1} value={Math.min(1, level * 5)} aria-label={t("Microphone level")} />}
+  </> : null;
+  const showUndo = !!undo && props.draft === undo.after;
+  const details = (needsModel || error || warning || result || showUndo) ? <>
     {needsModel && <p className="small">{t("Download the local voice model in Settings to start dictating.")} <button type="button" className="button small" onClick={() => setView({ kind: "settings", tab: "chat" })}>{t("Settings")}</button></p>}
     {error && <p className="small" role="alert">{error}</p>}
     {warning && <p className="small" role="alert">{warning}</p>}
@@ -131,6 +151,11 @@ export function VoiceInput(props: Props) {
         <button type="button" className="button small" onClick={cancel}>{t("Discard")}</button>
       </div>
     </div>}
-    {undo && props.draft === undo.after && <button type="button" className="button small" onClick={() => { props.onChange(undo.before); setUndo(null); }}>{t("Undo dictation insertion")}</button>}
-  </div>;
+    {showUndo && <button type="button" className="button small" onClick={() => { props.onChange(undo!.before); setUndo(null); }}>{t("Undo dictation insertion")}</button>}
+  </> : null;
+  const panel = (status || details) ? <div className="voice-input" aria-label={t("Voice dictation")}>
+    {status && <div className="row wrap">{status}</div>}
+    {details}
+  </div> : null;
+  return { mic, status, details, panel };
 }
