@@ -26,7 +26,7 @@ export function listNames(names: readonly string[]): string {
 
 const words = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
-/** `v1.3 by Monteseu · from ThingMaker teams (default)`. */
+/** `v1.3 by Example Author · from Team repo (default)`. */
 export function EntryByline({ entry }: { entry: CatalogEntry }) {
   const status = useStore((s) => s.catalogs?.find((catalog) => catalog.source.id === entry.catalogId));
   const author = entry.team?.catalog?.author ?? entry.helper?.catalog?.author;
