@@ -12,6 +12,7 @@ pub mod suggestions;
 pub mod voice;
 pub mod artifacts;
 pub mod attachments;
+pub mod catalogs;
 pub mod delegation;
 pub mod continuity;
 pub mod forks;
