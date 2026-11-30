@@ -5,7 +5,7 @@
  * Advanced at the bottom.
  */
 import { TeamsTransfer } from "./TeamsTransfer";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { type JobRetryPolicy, type TeamPreset } from "@thingmaker/contracts";
 import { api } from "../ipc";
 import { useStore } from "../store";
@@ -14,6 +14,13 @@ import { STARTERS, modelName, starterCombo, starterLead, usableProviders, type C
 import { TeamChart, roleNames, useCatalogs } from "./TeamChart";
 import { ProviderBadge } from "./ProviderMark";
 import { t } from "../i18n";
+import { IS_REMOTE } from "../remote/mode";
+import { readCatalogItems, teamUpdates, type CatalogEntry } from "../catalog";
+import { harnessesFor, loadResourceCatalogs, waitsForResources } from "../catalogInstall";
+import type { ResourceHarness } from "../memberResourceDependencies";
+import { CatalogBrowse } from "./CatalogBrowse";
+import { CatalogExport } from "./CatalogExport";
+import { CatalogUpdate } from "./CatalogUpdate";
 
 /** `Opus 5.5 leads · 2 helpers`, under a team's name in the list. */
 export function describe(preset: Pick<TeamPreset, "orchestrator" | "combo">, catalogs: Catalogs): string {
@@ -47,12 +54,14 @@ function starterLabel(starter: StarterId): string {
   }
 }
 
-function PresetEditor({ preset }: { preset: TeamPreset }) {
+function PresetEditor({ preset, update }: { preset: TeamPreset; update?: CatalogEntry | undefined }) {
   const saveTeamPreset = useStore((s) => s.saveTeamPreset);
   const deleteTeamPreset = useStore((s) => s.deleteTeamPreset);
   const presets = useStore((s) => s.teamPresets);
   const [draft, setDraft] = useState(preset);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [updating, setUpdating] = useState(false);
   useEffect(() => {
     setDraft(preset);
     setConfirmDelete(false);
@@ -63,6 +72,16 @@ function PresetEditor({ preset }: { preset: TeamPreset }) {
       <div className="row wrap teams-head">
         <input aria-label={t("Team name")} className="teams-name" onChange={(e) => setDraft({ ...draft, name: e.target.value })} value={draft.name} />
       </div>
+      {!IS_REMOTE && preset.source && (
+        <div className="row wrap small muted teams-source">
+          <span>{t("From {catalog} · v{version}", { catalog: preset.source.catalogName, version: preset.source.version })}</span>
+          {update && (
+            <button className="button button-small button-primary" onClick={() => setUpdating(true)} type="button">
+              {t("Update to v{version}…", { version: update.version })}
+            </button>
+          )}
+        </div>
+      )}
 
       <TeamChart combo={draft.combo} onChange={(orchestrator, combo) => setDraft({ ...draft, orchestrator, combo })} orchestrator={draft.orchestrator} />
 
@@ -83,6 +102,11 @@ function PresetEditor({ preset }: { preset: TeamPreset }) {
         >
           {t("Duplicate")}
         </button>
+        {!IS_REMOTE && (
+          <button className="button" disabled={dirty} onClick={() => setExporting(true)} title={dirty ? t("Save the team first") : t("Write a file to share this team in a catalog")} type="button">
+            {t("Export for a catalog…")}
+          </button>
+        )}
         {confirmDelete ? (
           <button className="button button-warn" onClick={() => void deleteTeamPreset(preset.id)} type="button">
             {t("Delete “{name}”", { name: preset.name })}
@@ -93,6 +117,8 @@ function PresetEditor({ preset }: { preset: TeamPreset }) {
           </button>
         )}
       </div>
+      {exporting && <CatalogExport onClose={() => setExporting(false)} preset={preset} />}
+      {updating && update && <CatalogUpdate entry={update} onClose={() => setUpdating(false)} targetId={preset.id} />}
     </div>
   );
 }
@@ -195,9 +221,25 @@ export function TeamsView() {
   const catalogs = useCatalogs();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [tab, setTab] = useState<"mine" | "browse">("mine");
+  const catalogItems = useStore((s) => s.catalogItems);
+  const catalogStatuses = useStore((s) => s.catalogs);
+  const dismissed = useStore((s) => s.catalogDismissed);
+  const loadCatalogs = useStore((s) => s.loadCatalogs);
+  const attachWantedResources = useStore((s) => s.attachWantedResources);
   useEffect(() => {
     void loadTeamPresets();
   }, [loadTeamPresets]);
+  useEffect(() => {
+    if (!IS_REMOTE && catalogStatuses === null) void loadCatalogs();
+  }, [catalogStatuses, loadCatalogs]);
+  const updates = useMemo(() => (IS_REMOTE ? new Map<string, CatalogEntry>() : teamUpdates(presets, readCatalogItems(catalogItems).entries, dismissed)), [presets, catalogItems, dismissed]);
+  // Skills and MCP servers a catalog team waited for join it once they are here.
+  const waitingKey = harnessesFor(presets.filter(waitsForResources).flatMap((preset) => [preset.orchestrator, ...preset.combo.workers])).sort().join(",");
+  useEffect(() => {
+    if (IS_REMOTE || !waitingKey) return;
+    void loadResourceCatalogs(waitingKey.split(",") as ResourceHarness[], api.memberResources).then(attachWantedResources);
+  }, [waitingKey, attachWantedResources]);
   const selected = presets.find((preset) => preset.id === selectedId) ?? presets[0];
 
   const create = async (starter: StarterId) => {
@@ -230,6 +272,20 @@ export function TeamsView() {
         <h2>{t("Teams")}</h2>
         <TeamsTransfer onImported={setSelectedId} />
       </header>
+      {!IS_REMOTE && (
+        <div aria-label={t("Teams")} className="tablist teams-tabs" role="tablist">
+          <button aria-selected={tab === "mine"} className={`tab ${tab === "mine" ? "tab-on" : ""}`} onClick={() => setTab("mine")} role="tab" type="button">
+            {t("My teams")}
+            {updates.size > 0 && <span aria-label={t("Updates available")} className="tab-dot" />}
+          </button>
+          <button aria-selected={tab === "browse"} className={`tab ${tab === "browse" ? "tab-on" : ""}`} onClick={() => setTab("browse")} role="tab" type="button">
+            {t("Browse")}
+          </button>
+        </div>
+      )}
+      {tab === "browse" && !IS_REMOTE ? (
+        <CatalogBrowse onInstalled={(id) => presets.some((preset) => preset.id === id) && setSelectedId(id)} />
+      ) : (
       <div className="teams-layout">
         <nav aria-label={t("Teams")} className="teams-list">
           <button aria-expanded={starting} className="button button-primary" onClick={() => setStarting(!starting)} type="button">
@@ -246,6 +302,7 @@ export function TeamsView() {
                   </span>
                   <Faces preset={preset} />
                   <span className="small muted">{describe(preset, catalogs)}</span>
+                  {updates.has(preset.id) && <span className="chip small chip-accent">{t("Update available")}</span>}
                 </button>
               </li>
             ))}
@@ -253,7 +310,7 @@ export function TeamsView() {
         </nav>
         <div className="teams-detail">
           {selected ? (
-            <PresetEditor key={selected.id} preset={selected} />
+            <PresetEditor key={selected.id} preset={selected} update={updates.get(selected.id)} />
           ) : (
             <div className="teams-empty">
               <p>{t("Make your first team: someone who leads, and helpers it can hand work to.")}</p>
@@ -262,6 +319,7 @@ export function TeamsView() {
           )}
         </div>
       </div>
+      )}
       <details className="teams-advanced">
         <summary>{t("Advanced")}</summary>
         <RetrySettings />
