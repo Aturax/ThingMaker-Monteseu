@@ -71,6 +71,9 @@ import {
   type McpInstallOutcome,
   type McpOverview,
   type MemberResourceCatalog,
+  type CatalogItem,
+  type CatalogSkillPreview,
+  type CatalogStatus,
   type MemberResourceSelection,
   type ImportedSkillsProvider,
   type ImportedSkillsStatus,
@@ -561,6 +564,20 @@ export const api = {
   worktreePin: (worktreeId: string, pinned: boolean) => call<void>(COMMANDS.worktreePin, { request: { worktreeId, pinned } }),
   openInEditor: (workspaceId: string, relative: string, editor: EditorProfile, line?: number) =>
     call<void>(COMMANDS.openInEditor, { request: { workspaceId, relative, editor, line: line ?? null } }),
+  /** Team catalogs (desktop only). Every catalog the person has, as last fetched. */
+  catalogSources: () => call<CatalogStatus[]>(COMMANDS.catalogSources),
+  /** Adds a catalog (`owner/name` or a git URL) and fetches it; the new catalog's status. */
+  catalogSourceAdd: (location: string, branch?: string) => call<CatalogStatus>(COMMANDS.catalogSourceAdd, { location, branch: branch ?? null }),
+  catalogSourceRemove: (id: string) => call<void>(COMMANDS.catalogSourceRemove, { id }),
+  /** Fetches one catalog again, or all of them; their statuses. */
+  catalogRefresh: (id?: string) => call<CatalogStatus[]>(COMMANDS.catalogRefresh, { id: id ?? null }),
+  /** Stores (or with null removes) an access token for a catalog, in the system keychain. */
+  catalogTokenSet: (id: string, token: string | null) => call<void>(COMMANDS.catalogTokenSet, { id, token }),
+  /** What one catalog, or every catalog, offers. */
+  catalogItems: (id?: string) => call<CatalogItem[]>(COMMANDS.catalogItems, { id: id ?? null }),
+  catalogSkillRead: (catalogId: string, path: string) => call<CatalogSkillPreview>(COMMANDS.catalogSkillRead, { catalogId, path }),
+  /** Installs a catalog's skill; the new skill's member-resource id. */
+  catalogSkillInstall: (catalogId: string, path: string) => call<string>(COMMANDS.catalogSkillInstall, { catalogId, path }),
 };
 
 export { toDesktopError };

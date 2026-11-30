@@ -56,16 +56,22 @@ import type {
 } from "@thingmaker/contracts";
 import { EMPTY_COMBO, JOB_EVENT, TEAM_CHAT_EVENT, type TeamChatView, ULTRA_REVIEW_EVENT, type UltraReview, type UrDecision, type UrStartRequest, SESSION_TITLE_EVENT, type SessionTitleChange, ODYSSEY_STATE_NOTE, PROVIDERS, PROVIDER_LABELS, BIGTHING_EVENT, asConfigOptions, ACCOUNT_PROVIDERS, isEffortOption, isRetiredModel, localAgentHarness, parseLocalModel, type LocalSessionSetup, type AccountView, type Combo, type JobView, type ProviderModel, type BigThingEvent, type BigThingRuntime, type NestedReport, type TeamPreset, type RenameReport, type WipeReport, type WorkerSlot } from "@thingmaker/contracts";
 import { isLocalChat } from "./localModels";
-import { HANDOFF_SPLIT, handoffBrief, hasConversation, helperPresetFrom, readHelperPresets, readPresets, upsertHelperPreset, upsertJob, upsertPreset, withoutHandoff, type HelperPreset } from "./team";
+import { HANDOFF_SPLIT, handoffBrief, hasConversation, helperPresetFrom, newPreset, readHelperPresets, readPresets, uniqueName, upsertHelperPreset, upsertJob, upsertPreset, withoutHandoff, type HelperPreset } from "./team";
 import { copiesItself, forkBranch, forkTitle, type ForkPoint } from "./fork";
 import { sessionUsesActiveAccount } from "./quotaRecovery";
 import { continuityBrief, continuityMarkdown } from "./continuity";
+import type { CatalogItem, CatalogStatus, OrchestratorChoice } from "@thingmaker/contracts";
+import { sourceFor, type CatalogEntry } from "./catalog";
+import { attachWanted, attachWantedToTeam, type ResourceCatalogs } from "./catalogInstall";
+import { helperContentHash, teamContentHash } from "./teamFile";
 
 /** Preference keys (scope `ui`) for saved teams. */
 const TEAM_PRESETS_KEY = "teamPresets";
 const HELPER_PRESETS_KEY = "helperPresets";
 const DEFAULT_PRESET_KEY = "defaultTeamPreset";
 const PROJECT_TEAM_PRESETS_KEY = "projectTeamPresets";
+/** Catalog update versions the person asked not to be reminded about, by team or helper id. */
+const CATALOG_DISMISSED_KEY = "catalogDismissedUpdates";
 let projectTeamWrite = Promise.resolve();
 import { t } from "./i18n";
 import { api } from "./ipc";
@@ -486,6 +492,35 @@ type State = {
   addHelperPresets: (presets: HelperPreset[]) => Promise<boolean>;
   /** Saves teams read from a file, all at once. */
   addTeamPresets: (presets: TeamPreset[]) => Promise<boolean>;
+  /** Team catalogs as last fetched; null until loaded (and on the phone, always). */
+  catalogs: CatalogStatus[] | null;
+  /** What the catalogs offer, as the host passed it on. */
+  catalogItems: CatalogItem[];
+  /** The catalog being fetched again, or "" for all of them, while it is. */
+  catalogRefreshing: string | null;
+  /** Update versions the person asked not to be reminded about, by team or helper id. */
+  catalogDismissed: Record<string, string>;
+  /** Reads the catalogs and what they offer as last fetched. */
+  loadCatalogs: () => Promise<void>;
+  /** Fetches one catalog, or all, again. */
+  refreshCatalog: (id?: string) => Promise<void>;
+  /** Adds a catalog source; its status, or null when it could not be added. */
+  addCatalog: (location: string, branch?: string) => Promise<CatalogStatus | null>;
+  removeCatalog: (id: string) => Promise<boolean>;
+  /** Stores an access token for a catalog (null removes it) and fetches it again. */
+  setCatalogToken: (id: string, token: string | null) => Promise<boolean>;
+  /** Saves a catalog team, already resolved for this computer, as a new team. */
+  installCatalogTeam: (entry: CatalogEntry, team: { orchestrator: OrchestratorChoice; combo: Combo }, name?: string) => Promise<TeamPreset | null>;
+  /** Replaces a team with a catalog version, keeping its id and name. */
+  replaceWithCatalogTeam: (presetId: string, entry: CatalogEntry, team: { orchestrator: OrchestratorChoice; combo: Combo }) => Promise<TeamPreset | null>;
+  /** Saves a catalog helper, already resolved, as a new helper preset (named `name` when given). */
+  installCatalogHelper: (entry: CatalogEntry, worker: WorkerSlot, name?: string) => Promise<HelperPreset | null>;
+  /** Replaces a saved helper with a catalog version, keeping its id and name. */
+  replaceWithCatalogHelper: (helperId: string, entry: CatalogEntry, worker: WorkerSlot) => Promise<HelperPreset | null>;
+  /** Stops reminding about this version of an update for a team or helper. */
+  dismissCatalogUpdate: (id: string, version: string) => Promise<void>;
+  /** Gives members the resources they waited for that these catalogs now have. */
+  attachWantedResources: (catalogs: ResourceCatalogs) => Promise<void>;
   /** Makes a preset (or none) what a new session starts with. */
   setDefaultPreset: (id: string | null) => Promise<void>;
   /** Starts a session led by the preset's orchestrator, with its workers. */
@@ -1308,6 +1343,10 @@ export const useStore = create<State>((set, get) => ({
   continuationHistory: {},
   teamPresets: [],
   helperPresets: [],
+  catalogs: null,
+  catalogItems: [],
+  catalogRefreshing: null,
+  catalogDismissed: {},
   defaultPresetId: null,
   projectTeamPresetIds: {},
   signIn: null,
@@ -3603,6 +3642,141 @@ export const useStore = create<State>((set, get) => ({
     } catch (error) {
       set({ error: asError(error) });
       return false;
+    }
+  },
+
+  async loadCatalogs() {
+    try {
+      const [catalogs, catalogItems, dismissed] = await Promise.all([api.catalogSources(), api.catalogItems(), api.prefGet<unknown>(CATALOG_DISMISSED_KEY).catch(() => undefined)]);
+      const catalogDismissed = dismissed && typeof dismissed === "object" && !Array.isArray(dismissed) ? Object.fromEntries(Object.entries(dismissed).filter((entry): entry is [string, string] => typeof entry[1] === "string")) : {};
+      set({ catalogs, catalogItems: Array.isArray(catalogItems) ? catalogItems : [], catalogDismissed });
+    } catch (error) {
+      set({ error: asError(error) });
+    }
+  },
+
+  async refreshCatalog(id) {
+    set({ catalogRefreshing: id ?? "" });
+    try {
+      await api.catalogRefresh(id);
+      await get().loadCatalogs();
+    } catch (error) {
+      set({ error: asError(error) });
+    } finally {
+      set({ catalogRefreshing: null });
+    }
+  },
+
+  async addCatalog(location, branch) {
+    try {
+      const added = await api.catalogSourceAdd(location.trim(), branch?.trim() || undefined);
+      await get().loadCatalogs();
+      return added;
+    } catch (error) {
+      set({ error: asError(error) });
+      return null;
+    }
+  },
+
+  async removeCatalog(id) {
+    try {
+      await api.catalogSourceRemove(id);
+      set({ catalogs: (get().catalogs ?? []).filter((status) => status.source.id !== id), catalogItems: get().catalogItems.filter((item) => item.catalogId !== id) });
+      await get().loadCatalogs();
+      return true;
+    } catch (error) {
+      set({ error: asError(error) });
+      return false;
+    }
+  },
+
+  async setCatalogToken(id, token) {
+    try {
+      await api.catalogTokenSet(id, token);
+    } catch (error) {
+      set({ error: asError(error) });
+      return false;
+    }
+    await get().refreshCatalog(id);
+    return true;
+  },
+
+  async installCatalogTeam(entry, team, name) {
+    const status = get().catalogs?.find((catalog) => catalog.source.id === entry.catalogId);
+    const preset: TeamPreset = {
+      ...newPreset(uniqueName(name ?? entry.name, get().teamPresets.map((existing) => existing.name)), []),
+      orchestrator: team.orchestrator,
+      combo: team.combo,
+      source: sourceFor(entry, status, teamContentHash(team)),
+    };
+    return (await get().addTeamPresets([preset])) ? preset : null;
+  },
+
+  async replaceWithCatalogTeam(presetId, entry, team) {
+    const existing = get().teamPresets.find((preset) => preset.id === presetId);
+    if (!existing) return null;
+    const status = get().catalogs?.find((catalog) => catalog.source.id === entry.catalogId);
+    const preset: TeamPreset = { ...existing, orchestrator: team.orchestrator, combo: team.combo, source: sourceFor(entry, status, teamContentHash(team)) };
+    await get().saveTeamPreset(preset);
+    return get().teamPresets.find((saved) => saved.id === presetId) ?? null;
+  },
+
+  async replaceWithCatalogHelper(helperId, entry, worker) {
+    const existing = get().helperPresets.find((preset) => preset.id === helperId);
+    if (!existing) return null;
+    const status = get().catalogs?.find((catalog) => catalog.source.id === entry.catalogId);
+    const preset: HelperPreset = { ...existing, worker: { ...worker, name: existing.name }, updatedAt: Date.now(), source: sourceFor(entry, status, helperContentHash(worker)) };
+    return (await get().addHelperPresets([preset])) ? preset : null;
+  },
+
+  async installCatalogHelper(entry, worker, named) {
+    const status = get().catalogs?.find((catalog) => catalog.source.id === entry.catalogId);
+    const name = uniqueName(named ?? worker.name, get().helperPresets.map((existing) => existing.name));
+    const preset: HelperPreset = {
+      id: `helper-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      worker: { ...worker, name },
+      updatedAt: Date.now(),
+      source: sourceFor(entry, status, helperContentHash(worker)),
+    };
+    return (await get().addHelperPresets([preset])) ? preset : null;
+  },
+
+  async dismissCatalogUpdate(id, version) {
+    const catalogDismissed = { ...get().catalogDismissed, [id]: version };
+    set({ catalogDismissed });
+    try {
+      await api.prefSet(CATALOG_DISMISSED_KEY, catalogDismissed);
+    } catch (error) {
+      set({ error: asError(error) });
+    }
+  },
+
+  async attachWantedResources(catalogs) {
+    // A resource arriving is not the person editing the team: an unedited
+    // team's hash follows it, so it still reads as unedited.
+    const teams = get().teamPresets.map((preset) => {
+      const next = attachWantedToTeam(preset, catalogs);
+      if (next === preset || !preset.source || teamContentHash(preset) !== preset.source.contentHash) return next;
+      return { ...next, source: { ...preset.source, contentHash: teamContentHash(next) } };
+    });
+    const helpers = get().helperPresets.map((preset) => {
+      const worker = attachWanted(preset.worker, catalogs);
+      if (worker === preset.worker) return preset;
+      const unedited = preset.source && helperContentHash(preset.worker) === preset.source.contentHash;
+      return { ...preset, worker, ...(unedited && preset.source ? { source: { ...preset.source, contentHash: helperContentHash(worker) } } : {}) };
+    });
+    try {
+      if (teams.some((preset, index) => preset !== get().teamPresets[index])) {
+        await api.prefSet(TEAM_PRESETS_KEY, teams);
+        set({ teamPresets: teams });
+      }
+      if (helpers.some((preset, index) => preset !== get().helperPresets[index])) {
+        await api.prefSet(HELPER_PRESETS_KEY, helpers);
+        set({ helperPresets: helpers });
+      }
+    } catch (error) {
+      set({ error: asError(error) });
     }
   },
 
