@@ -308,6 +308,71 @@ describe("the update dialog", () => {
     await waitFor(() => expect(api.prefSet).toHaveBeenCalledWith("catalogDismissedUpdates", { mine: "1.3" }));
     expect(useStore.getState().catalogDismissed).toEqual({ mine: "1.3" });
   });
+
+  it("maps members onto this computer as the install preview does, and leaves out a helper the person chose to", async () => {
+    setup({ teamPresets: [installedOld()], providers: [{ provider: "claude", label: "Claude Code", resolved: { program: "claude" } as never, auth: { provider: "claude", loggedIn: true } }] });
+    render(<CatalogUpdate entry={entryOf("default")} onClose={() => undefined} targetId="mine" />);
+    const members = screen.getByRole("region", { name: "Members on this computer" });
+    expect(within(members).getAllByText("Codex isn’t set up and signed in on this computer")).toHaveLength(2);
+    const choices = within(members).getAllByRole("combobox");
+    expect(choices).toHaveLength(2);
+    fireEvent.change(choices[1]!, { target: { value: "leaveOut" } });
+    const update = screen.getByRole("button", { name: "Update" });
+    await waitFor(() => expect(update.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(update);
+    await waitFor(() => expect(useStore.getState().teamPresets[0]?.source?.version).toBe("1.3"));
+    expect(useStore.getState().teamPresets[0]?.combo.workers.map((worker) => worker.name)).toEqual(["Coder"]);
+  });
+
+  it("shows the model fallback per member, and never offers to leave out the lead", async () => {
+    setup({ teamPresets: [installedOld()] });
+    const { unmount } = render(<CatalogUpdate entry={entryOf("default")} onClose={() => undefined} targetId="mine" />);
+    const members = screen.getByRole("region", { name: "Members on this computer" });
+    expect(within(members).getByText("gpt-6-luna isn’t on your Codex plan. It uses the Codex default model.")).toBeTruthy();
+    unmount();
+    setup({ teamPresets: [installedOld()], providers: [{ provider: "codex", label: "Codex", resolved: { program: "codex" } as never, auth: { provider: "codex", loggedIn: true } }] });
+    render(<CatalogUpdate entry={entryOf("default")} onClose={() => undefined} targetId="mine" />);
+    const lead = screen.getByRole("region", { name: "Members on this computer" });
+    expect(within(lead).getByText("Claude Code isn’t set up and signed in on this computer. This team needs it to lead.")).toBeTruthy();
+    expect(within(lead).queryAllByRole("combobox")).toHaveLength(0);
+  });
+});
+
+describe("Export for a catalog for a saved helper", () => {
+  it("opens from the helper presets, checks the helper and saves <id>.helper.json for helpers/", async () => {
+    const helper = { id: "h1", name: "Luna Artist", worker: { name: "Luna Artist", provider: "codex" as const, model: "gpt-6-luna", capabilities: ["image"], note: "Images only", prompt: "Mail drafts to someone@example.com first.", resources: { skills: ["skill:user:playtest"], mcps: [] } }, updatedAt: 1 };
+    const loadHelperPresets = useStore.getState().loadHelperPresets;
+    useStore.setState({ helperPresets: [helper], loadHelperPresets: vi.fn(async () => undefined), quotas: {} } as never);
+    vi.mocked(api.saveTextFile).mockResolvedValue("/tmp/luna-artist.helper.json");
+    const { TeamChart } = await import("./components/TeamChart");
+    try {
+      render(<TeamChart combo={{ workers: [], nativeSubagents: false }} onChange={() => undefined} orchestrator={{ provider: "claude" }} />);
+      fireEvent.click(screen.getByRole("button", { name: /Add a helper/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Export the helper preset “Luna Artist” for a catalog" }));
+      const dialog = screen.getByRole("dialog", { name: "Export “Luna Artist” for a catalog" });
+      expect(within(dialog).getByRole("heading", { name: "About this helper" })).toBeTruthy();
+      expect(await within(dialog).findByText("playtest")).toBeTruthy();
+      expect(within(dialog).getByText("Luna Artist’s instructions contains an email address")).toBeTruthy();
+      expect(within(dialog).getByText("Then add helpers/luna-artist.helper.json to the catalog in a pull request.")).toBeTruthy();
+      const save = within(dialog).getByRole("button", { name: "Save catalog file…" });
+      expect(save.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Keep it" }));
+      fireEvent.change(within(dialog).getByLabelText("Where to get it"), { target: { value: "Bundled with the engine" } });
+      fireEvent.change(within(dialog).getByLabelText("Version"), { target: { value: "2.0" } });
+      fireEvent.click(save);
+      await waitFor(() => expect(api.saveTextFile).toHaveBeenCalled());
+      const [name, content] = vi.mocked(api.saveTextFile).mock.calls[0] as [string, string];
+      expect(name).toBe("luna-artist.helper.json");
+      const file = JSON.parse(content);
+      expect(Object.keys(file)).toEqual(["format", "version", "helpers"]);
+      expect(file.helpers).toHaveLength(1);
+      expect(file.helpers[0]).toMatchObject({ name: "Luna Artist", model: "gpt-6-luna", uses: { skills: ["playtest"], mcps: [] }, catalog: { id: "luna-artist", version: "2.0" }, requires: [{ kind: "skill", name: "playtest", hint: "Bundled with the engine" }] });
+      expect(content).not.toContain('"resources"');
+      expect(await within(dialog).findByText("Saved /tmp/luna-artist.helper.json. Then add helpers/luna-artist.helper.json to the catalog in a pull request.")).toBeTruthy();
+    } finally {
+      useStore.setState({ loadHelperPresets } as never);
+    }
+  });
 });
 
 describe("Export for a catalog", () => {
