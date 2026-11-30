@@ -376,6 +376,19 @@ mod tests {
         assert!(detail.contains("https://git.example.com/a.git/"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fetch_over_its_time_is_stopped_with_the_helpers_it_started() {
+        let temp = tempfile::tempdir().unwrap();
+        // The "SSH" git starts just waits, so nothing reaches the network.
+        let args: Vec<OsString> = ["clone", "--", "git@example.invalid:a/b.git"].into_iter().map(OsString::from).chain([temp.path().join("x").into_os_string()]).collect();
+        let started = Instant::now();
+        let run = run_git(&args, &[("GIT_SSH_COMMAND".into(), "sleep 30; :".into())], Duration::from_millis(500)).unwrap();
+        assert!(run.timed_out);
+        assert!(!run.success);
+        assert!(started.elapsed() < Duration::from_secs(10), "stopped promptly, not after the helper finished");
+    }
+
     #[test]
     fn refusing_git_reports_git_missing_or_a_problem_without_touching_the_copy() {
         let temp = tempfile::tempdir().unwrap();
