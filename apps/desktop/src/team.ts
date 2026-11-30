@@ -6,7 +6,7 @@
  * handoff. The host owns the team and runs the jobs; nothing here decides
  * where work goes.
  */
-import { DEFAULT_AGENT_CHAT, PROVIDER_LABELS, type Combo, type JobView, type Provider, type ProviderModel, type TeamPreset, type WorkerSlot } from "@thingmaker/contracts";
+import { DEFAULT_AGENT_CHAT, PROVIDER_LABELS, type Combo, type JobView, type Provider, type ProviderModel, type TeamPreset, type TeamSource, type WorkerSlot } from "@thingmaker/contracts";
 import { t } from "./i18n";
 import type { Card } from "./projection";
 
@@ -167,7 +167,7 @@ export function upsertPreset(list: TeamPreset[], preset: TeamPreset): TeamPreset
 
 /** A saved helper: everything a team's helper is (model, effort, what it
  *  does, when to use it, its own instructions), ready to add to any team. */
-export type HelperPreset = { id: string; name: string; worker: WorkerSlot; updatedAt: number };
+export type HelperPreset = { id: string; name: string; worker: WorkerSlot; updatedAt: number; source?: TeamSource };
 
 /** A helper saved as a preset under its own name; saving a name that is
  *  already a preset updates that one. */
