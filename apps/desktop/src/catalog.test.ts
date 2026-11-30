@@ -64,7 +64,7 @@ describe("updates and edits", () => {
   it("tells a team the person edited from one as installed", () => {
     const mine = installed(file("reviewers", "1.0"));
     expect(isEdited(mine)).toBe(false);
-    expect(isEdited({ ...mine, name: "Renamed" })).toBe(false);
+    expect(isEdited({ ...mine, name: "Renamed" } as TeamPreset)).toBe(false);
     expect(isEdited({ ...mine, combo: { ...mine.combo, workers: [{ ...mine.combo.workers[0]!, effort: "low" }] } })).toBe(true);
     expect(isEdited({ ...mine, source: undefined as never })).toBe(false);
   });
