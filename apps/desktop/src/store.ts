@@ -635,6 +635,12 @@ function restorePrompt(state: State, sessionId: string, prompt: NonNullable<Live
   };
 }
 
+/** Whether this window is the one the person is using. */
+export function windowFocused(): boolean {
+  if (typeof document === "undefined") return true;
+  return IS_REMOTE ? document.visibilityState === "visible" : document.hasFocus();
+}
+
 function attentionFor(event: EventEnvelope, current: AttentionKind): AttentionKind {
   const payload = event.payload;
   // Permission requests are answered by the workspace's trust, with nobody
@@ -1173,7 +1179,9 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
     const current = get().sessions[id];
     if (!current || events.length === 0) return;
     const view = get().view;
-    const viewing = view.kind === "session" && view.sessionId === id;
+    // Open on screen and actually looked at: a turn that ends while ThingMaker
+    // is in the background is still the user's turn, for Home and the widgets.
+    const viewing = view.kind === "session" && view.sessionId === id && windowFocused();
     let attention = current.attention;
     let announcement: string | null = null;
     let turnStartedAt = current.turnStartedAt;
@@ -1418,6 +1426,21 @@ export const useStore = create<State>((set, get) => ({
       void listen<{ handle: string }>(TEAM_CHAT_EVENT, (event) => void get().loadTeamChat(event.payload.handle));
       void listen<UltraReview>(ULTRA_REVIEW_EVENT, (event) => get().noteUltraReview(event.payload));
       void listen<BigThingEvent>(BIGTHING_EVENT, (event) => get().noteBigThing(event.payload));
+      // Coming back to the window settles the session in view: its finished
+      // turn has been seen, so Home and the widgets stop calling for it.
+      const seen = () => {
+        const state = get();
+        if (state.view.kind !== "session" || !windowFocused()) return;
+        const id = state.view.sessionId;
+        const session = state.sessions[id];
+        if (session && session.attention !== "none") set({ sessions: { ...state.sessions, [id]: { ...session, attention: "none" } } });
+        if (state.crewNotes[id]) {
+          const { [id]: _seen, ...notes } = state.crewNotes;
+          set({ crewNotes: notes });
+        }
+      };
+      window.addEventListener("focus", seen);
+      document.addEventListener("visibilitychange", seen);
       // The crew widget asks for a session: the host has already brought this window forward.
       if (!IS_REMOTE) void listen<string>(CREW_OPEN_EVENT, (event) => {
         if (get().sessions[event.payload]) get().selectSession(event.payload);

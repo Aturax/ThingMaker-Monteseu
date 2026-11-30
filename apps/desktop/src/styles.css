@@ -11903,6 +11903,16 @@ html.crew-widget-window #root {
   background: rgba(230, 181, 102, 0.08);
 }
 
+/* A finished turn waits for a reply: it stands out until ThingMaker is looked at. */
+.crew-widget-row-turn {
+  border-color: rgba(143, 211, 161, 0.35);
+  background: rgba(143, 211, 161, 0.08);
+}
+
+.crew-widget-row-failed {
+  border-color: rgba(240, 138, 138, 0.3);
+}
+
 .crew-widget-bot {
   position: relative;
   display: grid;
@@ -12008,3 +12018,4 @@ html.crew-widget-window #root {
 
 html.crew-widget-window .crew-widget:has(.crew-pill-needs) { border-color: rgba(230, 181, 102, 0.6); }
 html.crew-widget-window .crew-widget:has(.crew-pill-failed) { border-color: rgba(240, 138, 138, 0.55); }
+html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(143, 211, 161, 0.55); }

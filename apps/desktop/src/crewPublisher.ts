@@ -11,7 +11,7 @@ import type { CrewState } from "@thingmaker/contracts";
 import { api } from "./ipc";
 import { chime } from "./chime";
 import { crewCards, crewDigest, digestKey, needsChime } from "./crewOverview";
-import { isWorkerIn, sessionTitle, useStore } from "./store";
+import { isWorkerIn, sessionTitle, useStore, windowFocused } from "./store";
 
 const THROTTLE_MS = 1000;
 
@@ -40,7 +40,7 @@ export function useCrewPublisher(enabled: boolean) {
       const states = new Map(cards.map((card) => [card.id, card.state] as const));
       // The first pass only learns where everything stands: a restart does not ring.
       if (lastStates) {
-        const viewing = state.view.kind === "session" ? state.view.sessionId : null;
+        const viewing = state.view.kind === "session" && windowFocused() ? state.view.sessionId : null;
         const rang = cards.some((card) => card.id !== viewing && needsChime(lastStates!.get(card.id), card.state));
         if (rang) chime(state.settings);
       }
