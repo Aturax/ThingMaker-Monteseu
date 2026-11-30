@@ -196,4 +196,14 @@ export const catalogs: Record<string, string> = {
   "Changes here go only into the file, not into your team.": "Los cambios de aquí solo van al archivo, no a tu equipo.",
   "Accounts, project folders and local model names never go in the file.": "Las cuentas, las carpetas de proyecto y los nombres de modelos locales nunca van en el archivo.",
   "Saved {path}. Then add teams/{file} to the catalog in a pull request.": "Guardado en {path}. Después añade teams/{file} al catálogo en un pull request.",
+  // Export for a catalog, for a saved helper
+  "The helper’s name": "El nombre del ayudante",
+  "Then add helpers/{file} to the catalog in a pull request.": "Después añade helpers/{file} al catálogo en un pull request.",
+  "About this helper": "Sobre este ayudante",
+  "This helper doesn’t pick any skills or MCP servers of its own.": "Este ayudante no elige skills ni servidores MCP propios.",
+  "They go in the file by name, so people who install the helper are told what they’re missing. Add a line on where to get each one.": "Van en el archivo por su nombre, para que quien instale el ayudante sepa qué le falta. Añade una línea sobre dónde conseguir cada uno.",
+  "Some resources this helper picks aren’t on this computer any more, so they can’t be named and are left out: {ids}": "Algunos recursos que elige este ayudante ya no están en este ordenador, así que no se pueden nombrar y se dejan fuera: {ids}",
+  "Changes here go only into the file, not into your saved helper.": "Los cambios de aquí solo van al archivo, no a tu ayudante guardado.",
+  "Saved {path}. Then add helpers/{file} to the catalog in a pull request.": "Guardado en {path}. Después añade helpers/{file} al catálogo en un pull request.",
+  "Export the helper preset “{name}” for a catalog": "Exportar el preajuste de ayudante “{name}” para un catálogo",
 };
