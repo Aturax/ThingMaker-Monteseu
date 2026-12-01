@@ -282,6 +282,12 @@ export const IconUpdate = (p: IconProps) => (
   </Svg>
 );
 /** A new quick chat: a speech bubble with a plus. */
+/** Home: every open session at a glance. */
+export const IconHome = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z" />
+  </Svg>
+);
 export const IconQuickChat = (p: IconProps) => (
   <Svg {...p}>
     <path d="M20 11.5a7.5 7.5 0 0 1-11.2 6.5L4 19.2l1.2-4.4A7.5 7.5 0 1 1 20 11.5Z" />

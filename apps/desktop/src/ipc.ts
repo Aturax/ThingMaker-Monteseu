@@ -149,6 +149,7 @@ import {
   type ProviderLocation,
   type ProviderModel,
   type QuotaSnapshot,
+  type CrewDigest,
 } from "@thingmaker/contracts";
 import { t } from "./i18n";
 
@@ -251,6 +252,14 @@ export const api = {
   continuityAttach: (source: SessionHandle, target: SessionHandle, archiveId: string) => call<void>(COMMANDS.continuityAttach, { source, target, archiveId }),
   continuityRead: (handle: SessionHandle, archiveId: string, offset = 0, limit = 12000) => call<ContinuityPage>(COMMANDS.continuityRead, { handle, archiveId, offset, limit }),
   sessionListOpen: () => call<OpenSessionEntry[]>(COMMANDS.sessionListOpen),
+  /** The crew digest for the desktop widget and the phone (crew.rs). */
+  crewPublish: (digest: CrewDigest) => call<void>(COMMANDS.crewPublish, { digest }),
+  crewSummary: () => call<CrewDigest | null>(COMMANDS.crewSummary),
+  /** From the crew widget: the main window opens this session. */
+  crewOpen: (sessionId: string) => call<void>(COMMANDS.crewOpen, { sessionId }),
+  crewWidgetFit: (height: number) => call<void>(COMMANDS.crewWidgetFit, { height }),
+  /** Forgets where the widget was dragged: back to its corner. */
+  crewWidgetReset: () => call<void>(COMMANDS.crewWidgetReset),
   /**
    * Retained events after `after`, fetched a page at a time: a long session's
    * whole history in one reply is tens of megabytes, more than the Android

@@ -54,7 +54,7 @@ import type {
   ProviderVersion,
   TurnPhase,
 } from "@thingmaker/contracts";
-import { EMPTY_COMBO, JOB_EVENT, TEAM_CHAT_EVENT, type TeamChatView, ULTRA_REVIEW_EVENT, type UltraReview, type UrDecision, type UrStartRequest, SESSION_TITLE_EVENT, type SessionTitleChange, ODYSSEY_STATE_NOTE, PROVIDERS, PROVIDER_LABELS, BIGTHING_EVENT, asConfigOptions, ACCOUNT_PROVIDERS, isEffortOption, isRetiredModel, localAgentHarness, parseLocalModel, type LocalSessionSetup, type AccountView, type Combo, type JobView, type ProviderModel, type BigThingEvent, type BigThingRuntime, type NestedReport, type TeamPreset, type RenameReport, type WipeReport, type WorkerSlot } from "@thingmaker/contracts";
+import { CREW_OPEN_EVENT, EMPTY_COMBO, JOB_EVENT, TEAM_CHAT_EVENT, type TeamChatView, ULTRA_REVIEW_EVENT, type UltraReview, type UrDecision, type UrStartRequest, SESSION_TITLE_EVENT, type SessionTitleChange, ODYSSEY_STATE_NOTE, PROVIDERS, PROVIDER_LABELS, BIGTHING_EVENT, asConfigOptions, ACCOUNT_PROVIDERS, isEffortOption, isRetiredModel, localAgentHarness, parseLocalModel, type LocalSessionSetup, type AccountView, type Combo, type JobView, type ProviderModel, type BigThingEvent, type BigThingRuntime, type NestedReport, type TeamPreset, type RenameReport, type WipeReport, type WorkerSlot } from "@thingmaker/contracts";
 import { isLocalChat } from "./localModels";
 import { HANDOFF_SPLIT, handoffBrief, hasConversation, helperPresetFrom, readHelperPresets, readPresets, upsertHelperPreset, upsertJob, upsertPreset, withoutHandoff, type HelperPreset } from "./team";
 import { copiesItself, forkBranch, forkTitle, type ForkPoint } from "./fork";
@@ -149,7 +149,9 @@ export type View =
   | { kind: "starting" }
   | { kind: "signin" }
   | { kind: "settings"; tab?: SettingsTab }
-  | { kind: "teams" };
+  | { kind: "teams" }
+  /** Every open session at a glance (the house button). */
+  | { kind: "home" };
 
 /** Settings' tabs, in bar order. Integrations is one of them (⌘I). */
 export type SettingsTab = "general" | "chat" | "continuity" | "models" | "notifications" | "integrations" | "phone" | "data";
@@ -363,6 +365,8 @@ type State = {
   clearJumpFocus: () => void;
   /** A document on its way to a session's Big Thing tab, by absolute path. */
   bigThingDoc: Record<string, string>;
+  /** What a Big Thing last asked for, by session, until the session is opened. Home's cards show it. */
+  crewNotes: Record<string, string>;
   /** Opens Big Thing with this document: a new goal planned from it, or a change to the running one. */
   sendDocToBigThing: (sessionId: string, path: string) => void;
   /** The document waiting for this session's Big Thing tab, taken once. */
@@ -629,6 +633,12 @@ function restorePrompt(state: State, sessionId: string, prompt: NonNullable<Live
     attachments: { ...state.attachments, [sessionId]: [...prompt.attachments.filter((a) => !attachments.some((b) => a.id === b.id)), ...attachments] },
     mentions: { ...state.mentions, [sessionId]: [...prompt.mentions.filter((a) => !mentions.some((b) => JSON.stringify(a) === JSON.stringify(b))), ...mentions] },
   };
+}
+
+/** Whether this window is the one the person is using. */
+export function windowFocused(): boolean {
+  if (typeof document === "undefined") return true;
+  return IS_REMOTE ? document.visibilityState === "visible" : document.hasFocus();
 }
 
 function attentionFor(event: EventEnvelope, current: AttentionKind): AttentionKind {
@@ -1169,7 +1179,9 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
     const current = get().sessions[id];
     if (!current || events.length === 0) return;
     const view = get().view;
-    const viewing = view.kind === "session" && view.sessionId === id;
+    // Open on screen and actually looked at: a turn that ends while ThingMaker
+    // is in the background is still the user's turn, for Home and the widgets.
+    const viewing = view.kind === "session" && view.sessionId === id && windowFocused();
     let attention = current.attention;
     let announcement: string | null = null;
     let turnStartedAt = current.turnStartedAt;
@@ -1335,6 +1347,7 @@ export const useStore = create<State>((set, get) => ({
   uiPrefs: DEFAULT_UI_PREFS,
   appUpdate: { current: null, available: null, checking: false, checkedAt: null, error: null, installing: null, prompt: false },
   bigThingDoc: {},
+  crewNotes: {},
   // On the phone the sidebar is a drawer, closed until asked for.
   sidebarCollapsed: IS_REMOTE,
   sessionDefaults: {},
@@ -1413,6 +1426,26 @@ export const useStore = create<State>((set, get) => ({
       void listen<{ handle: string }>(TEAM_CHAT_EVENT, (event) => void get().loadTeamChat(event.payload.handle));
       void listen<UltraReview>(ULTRA_REVIEW_EVENT, (event) => get().noteUltraReview(event.payload));
       void listen<BigThingEvent>(BIGTHING_EVENT, (event) => get().noteBigThing(event.payload));
+      // Coming back to the window settles the session in view: its finished
+      // turn has been seen, so Home and the widgets stop calling for it.
+      const seen = () => {
+        const state = get();
+        if (state.view.kind !== "session" || !windowFocused()) return;
+        const id = state.view.sessionId;
+        const session = state.sessions[id];
+        if (session && session.attention !== "none") set({ sessions: { ...state.sessions, [id]: { ...session, attention: "none" } } });
+        if (state.crewNotes[id]) {
+          const { [id]: _seen, ...notes } = state.crewNotes;
+          set({ crewNotes: notes });
+        }
+      };
+      window.addEventListener("focus", seen);
+      document.addEventListener("visibilitychange", seen);
+      // The crew widget asks for a session: the host has already brought this window forward.
+      if (!IS_REMOTE) void listen<string>(CREW_OPEN_EVENT, (event) => {
+        if (get().sessions[event.payload]) get().selectSession(event.payload);
+        else get().setView({ kind: "home" });
+      });
       void listen<SessionTitleChange>(SESSION_TITLE_EVENT, (event) => get().noteSessionTitle(event.payload));
       void listen(CLOSE_REQUESTED_EVENT, async () => {
         let activity: { id: string; active: boolean; detachedCalls: number }[] = [];
@@ -1500,6 +1533,10 @@ export const useStore = create<State>((set, get) => ({
       if (session?.projection && !IS_REMOTE) saveTouches(touch(loadTouches(), view.sessionId, session.projection.lastSequence, Date.now()));
       if (session && session.attention !== "none") {
         set({ sessions: { ...get().sessions, [view.sessionId]: { ...session, attention: "none" } } });
+      }
+      if (get().crewNotes[view.sessionId]) {
+        const { [view.sessionId]: _seen, ...notes } = get().crewNotes;
+        set({ crewNotes: notes });
       }
     }
   },
@@ -2072,6 +2109,16 @@ export const useStore = create<State>((set, get) => ({
         const settings = state.settings;
         const kind: AttentionKind = event.attention === "needs_input" ? "needs_input" : event.attention === "blocked" ? "failed" : "completed";
         const workspace = state.workspaces.find((entry) => entry.id === event.workspaceId);
+        // The session the goal runs in shows it too (sidebar dot, Home), until it is opened.
+        const key = sessionKeyForGoal(state, event.goalId);
+        const live = key ? state.sessions[key] : undefined;
+        const viewing = state.view.kind === "session" && state.view.sessionId === key;
+        if (key && live && !viewing && event.attention !== "done") {
+          set({
+            sessions: { ...get().sessions, [key]: { ...live, attention: kind } },
+            crewNotes: { ...get().crewNotes, [key]: event.text },
+          });
+        }
         if (settings && shouldNotify(settings, kind, event.workspaceId)) void notify(kind, workspace ? basenameOf(workspace.displayPath) : t("a workspace"));
         return;
       }

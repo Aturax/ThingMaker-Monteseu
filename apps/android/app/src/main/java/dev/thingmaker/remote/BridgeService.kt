@@ -100,6 +100,7 @@ class BridgeService : Service() {
                 "welcome" -> {
                     retry = 2_000L
                     status(getString(R.string.service_connected, pairing.macName))
+                    CrewWidgets.online(this@BridgeService, true)
                     // Reports made while there was no line, an update of this
                     // app included: it could only say so now.
                     val prefs = getSharedPreferences("install", MODE_PRIVATE)
@@ -124,11 +125,13 @@ class BridgeService : Service() {
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            CrewWidgets.online(this@BridgeService, false)
             status(getString(R.string.service_waiting, pairing.macName))
             reconnect()
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            CrewWidgets.online(this@BridgeService, false)
             status(getString(R.string.service_waiting, pairing.macName))
             reconnect()
         }
@@ -147,7 +150,13 @@ class BridgeService : Service() {
 
     /** What reaches the phone while the app is closed. */
     private fun event(name: String, payload: JSONObject?) {
-        if (payload == null || App.foreground) return
+        if (payload == null) return
+        // The home-screen widgets follow the crew whether or not the app is open.
+        if (name == "thingmaker://crew") {
+            CrewWidgets.store(this, payload)
+            return
+        }
+        if (App.foreground) return
         when (name) {
             "thingmaker://bigthing" -> if (payload.optString("kind") == "notify") {
                 val title = when (payload.optString("attention")) {

@@ -3,8 +3,9 @@
 //!
 //! The socket speaks the renderer's own protocol: `call` a command and get
 //! its `result`; a `Channel` argument becomes a stream of `channel` frames;
-//! the host's `thingmaker://job` and `thingmaker://bigthing` events arrive as
-//! `event` frames. The first frame must be `hello` with the phone's token.
+//! the host's `thingmaker://job`, `thingmaker://bigthing` and `thingmaker://crew`
+//! events arrive as `event` frames (the latest crew digest right after
+//! `welcome`, so a phone's widgets are current as soon as it connects). The first frame must be `hello` with the phone's token.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -376,6 +377,9 @@ pub(super) async fn converse(app: AppHandle, mut incoming: mpsc::UnboundedReceiv
     let remote = app.state::<RemoteState>();
     remote.connected(&app, &device.id, true);
     let _ = outgoing.send(json!({ "t": "welcome", "device": device.id, "name": remote.host_name.clone(), "version": env!("CARGO_PKG_VERSION") }).to_string());
+    if let Some(digest) = crate::commands::crew::latest() {
+        let _ = outgoing.send(event_frame(crate::commands::crew::CREW_EVENT, &digest).to_string());
+    }
 
     let mut events = remote.events.subscribe();
     let mut revoked = remote.revoked.subscribe();

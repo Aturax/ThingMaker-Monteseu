@@ -69,4 +69,20 @@
     <string name="done">Done</string>
     <string name="close">Close</string>
     <string name="the_computer">the computer</string>
+    <!-- Crew widgets (CrewWidgets.kt) -->
+    <string name="crew_widget_large">ThingMaker crew</string>
+    <string name="crew_widget_small">ThingMaker crew, small</string>
+    <string name="crew_widget_large_about">Your open sessions, the ones that need you first</string>
+    <string name="crew_widget_small_about">How your sessions stand, in one line</string>
+    <string name="crew_title">Crew</string>
+    <string name="crew_none">No sessions open</string>
+    <string name="crew_now">now</string>
+    <string name="crew_as_of">as of %1$s</string>
+    <string name="crew_more">+ %1$d more</string>
+    <string name="crew_needs_one">1 needs you</string>
+    <string name="crew_needs_many">%1$d need you</string>
+    <string name="crew_turn_one">Your turn</string>
+    <string name="crew_turn_many">%1$d waiting on you</string>
+    <string name="crew_working">%1$d working</string>
+    <string name="crew_idle">%1$d idle</string>
 </resources>

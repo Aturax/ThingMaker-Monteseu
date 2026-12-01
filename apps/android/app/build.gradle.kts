@@ -12,8 +12,8 @@ android {
         // Android 11: the device-credential fallback for the fingerprint unlock.
         minSdk = 30
         targetSdk = 35
-        versionCode = 12
-        versionName = "3.0.6"
+        versionCode = 13
+        versionName = "3.1.0"
     }
 
     buildTypes {

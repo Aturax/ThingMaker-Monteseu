@@ -154,6 +154,8 @@ pub fn run() {
             keep_awake::start(app.handle());
             // Phone access through the Cloudflare relay; off until turned on in Settings.
             remote::start(app.handle(), data_dir.clone());
+            // The crew widget, if Settings ask for it always.
+            commands::crew::apply_widget(app.handle());
 
             let show = MenuItem::with_id(app, "show", "Show ThingMaker", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit and stop local tasks", true, None::<&str>)?;
@@ -189,6 +191,10 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
+            if window.label() == commands::crew::WIDGET_LABEL {
+                commands::crew::window_event(window, event);
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
@@ -462,6 +468,11 @@ pub fn run() {
             commands::voice::voice_cleanup,
             commands::app::settings_get,
             commands::app::settings_set,
+            commands::crew::crew_publish,
+            commands::crew::crew_summary,
+            commands::crew::crew_open,
+            commands::crew::crew_widget_fit,
+            commands::crew::crew_widget_reset,
             commands::app::app_hide_to_tray,
             commands::app::app_quit,
             commands::app::confirm_dialog,

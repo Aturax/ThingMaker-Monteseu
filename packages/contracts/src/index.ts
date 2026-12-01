@@ -1184,6 +1184,45 @@ export type BigThingEvent =
 export const BIGTHING_EVENT = "thingmaker://bigthing";
 
 // ---------------------------------------------------------------------------
+// Crew: every open session at a glance (Home, the desktop widget and the
+// phone's home-screen widgets). The main window works the summary out from
+// the sessions it holds and publishes it; the host keeps the latest, shows it
+// in the widget window and forwards it to a paired phone. Titles and one-line
+// activity only: never transcripts, commands or file contents.
+// ---------------------------------------------------------------------------
+
+/** How a session stands, most urgent first. */
+export type CrewState = "needs" | "failed" | "working" | "turn" | "idle";
+
+export type CrewDigestSession = {
+  id: string;
+  workspaceId: string;
+  title: string;
+  project: string;
+  provider: Provider;
+  state: CrewState;
+  /** One line: what it is doing now, or why it stopped. */
+  line: string;
+  done: number;
+  total: number;
+  /** Helpers working beside the lead. */
+  helpers: number;
+};
+
+export type CrewDigest = {
+  /** Milliseconds since the epoch when it was worked out. */
+  at: number;
+  counts: { needs: number; failed: number; working: number; turn: number; idle: number };
+  /** The most urgent first, at most twelve. */
+  sessions: CrewDigestSession[];
+};
+
+/** The latest crew digest, from the host. */
+export const CREW_EVENT = "thingmaker://crew";
+/** The crew widget asked the main window to open a session. */
+export const CREW_OPEN_EVENT = "thingmaker://crew-open";
+
+// ---------------------------------------------------------------------------
 // Ultra-Review: a panel of models from several providers reviews one change,
 // then cross-examines its own findings (crates/.../ultrareview).
 // ---------------------------------------------------------------------------
@@ -1720,7 +1759,16 @@ export type NotificationSettings = {
   keepAwake: boolean;
   /** ...on battery too (off by default). */
   keepAwakeOnBattery: boolean;
+  /** The crew widget, a small always-on-top window outside the app. Off by default. */
+  crewWidget?: CrewWidgetMode;
+  /** Which corner of the screen it sits in. */
+  crewWidgetCorner?: CrewWidgetCorner;
+  /** A short chime when a session comes to need you or finishes its turn; follows quiet hours. On by default. */
+  crewChime?: boolean;
 };
+
+export type CrewWidgetMode = "always" | "needs" | "off";
+export type CrewWidgetCorner = "top_right" | "bottom_right" | "top_left" | "bottom_left";
 
 /** What renaming a project's folder updated besides the folder itself. */
 export type RenameReport = {
@@ -1877,6 +1925,11 @@ export const COMMANDS = {
   continuityAttach: "continuity_attach",
   continuityRead: "continuity_read",
   sessionListOpen: "session_list_open",
+  crewPublish: "crew_publish",
+  crewSummary: "crew_summary",
+  crewOpen: "crew_open",
+  crewWidgetFit: "crew_widget_fit",
+  crewWidgetReset: "crew_widget_reset",
   sessionArchive: "session_archive",
   sessionPin: "session_pin",
   sessionRename: "session_rename",

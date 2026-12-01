@@ -3,7 +3,7 @@ import { IS_REMOTE } from "../remote/mode";
 import { PhoneAppSettings } from "../remote/PhoneAppSettings";
 import type { Provider, QuickChat } from "@thingmaker/contracts";
 import { PROVIDERS, PROVIDER_LABELS } from "@thingmaker/contracts";
-import { useStore, sessionTitle, basenameOf as basename } from "../store";
+import { useStore, sessionTitle, basenameOf as basename, isWorkerIn } from "../store";
 import { api } from "../ipc";
 import { ProviderBadge } from "./ProviderMark";
 import { NavArrows } from "./TopBar";
@@ -24,6 +24,7 @@ import {
   IconPlus,
   IconRefresh,
   IconQuickChat,
+  IconHome,
   IconSidebar,
   IconTemporaryChat,
   IconX,
@@ -629,6 +630,23 @@ function remember(key: string, value: unknown) {
 const PROJECT_ORDER_KEY = "thingmaker.sidebar.projectOrder";
 const SESSION_ORDERS_KEY = "thingmaker.sidebar.sessionOrders";
 
+/**
+ * The house: Home, every open session at a glance. Its dot says something is
+ * waiting on you (a Big Thing's question, or a session that stopped).
+ */
+function HomeButton() {
+  const active = useStore((s) => s.view.kind === "home");
+  const waiting = useStore((s) => Object.entries(s.sessions).filter(([id, session]) => (session.attention === "needs_input" || session.attention === "failed") && !isWorkerIn(s, id, session)).length);
+  const setView = useStore((s) => s.setView);
+  const label = waiting > 0 ? t("Home: {n} need you", { n: waiting }) : t("Home: your crew");
+  return (
+    <button aria-current={active ? "page" : undefined} aria-label={label} className={`icon-button home-button ${active ? "home-button-active" : ""}`} onClick={() => setView({ kind: "home" })} title={label} type="button">
+      <IconHome />
+      {waiting > 0 && <span aria-hidden="true" className="home-button-dot" />}
+    </button>
+  );
+}
+
 export function Sidebar() {
   const workspaces = useStore((s) => s.workspaces);
   const inspections = useStore((s) => s.inspections);
@@ -899,6 +917,7 @@ export function Sidebar() {
     <nav aria-label={t("Workspaces and sessions")} className="sidebar" style={IS_REMOTE ? undefined : { width }}>
       {!IS_REMOTE && <SidebarResizer onResize={resize} width={width} />}
       <div className="sidebar-top" data-tauri-drag-region>
+        <HomeButton />
         <button aria-label={t("Hide sidebar (⌘B)")} className="icon-button remote-hidden" onClick={toggleSidebar} title={t("Hide sidebar (⌘B)")} type="button">
           <IconSidebar />
         </button>
