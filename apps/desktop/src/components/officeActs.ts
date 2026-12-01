@@ -1,8 +1,10 @@
 /**
  * What the crew does when it is not working. A robot that is ready or done
  * stays at its desk; every IDLE_MS it may get up (ACT_CHANCE) and do
- * something in the office: pet the witch, nap on the sofa, get a drink or a
- * coffee, dance. It walks there through the aisles, does it for a while, and
+ * something in the office: pet the witch (or the tió), nap on the sofa, get a
+ * drink or a coffee, dance. The season adds its own (see SEASON_ACTS): at
+ * Christmas, a snowball fight, trying on the Santa hat, hitting the tió with a
+ * stick for presents, and hanging a bauble on the tree. It walks there through the aisles, does it for a while, and
  * walks back. The moment it has work again, it drops what it is doing and
  * goes back to its desk.
  *
@@ -13,7 +15,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { CrewMember } from "./crew";
 
-export type Act = "pet" | "siesta" | "drink" | "coffee" | "dance";
+export type Act = "pet" | "siesta" | "drink" | "coffee" | "dance" | "snowball" | "hat" | "tio" | "tree";
 export type Point = { x: number; y: number };
 /** Where a robot is when it is off its desk: walking to the next point (taking `leg` seconds), or doing `act`.
  *  `depth` is the floor line it is drawn at for the whole leg (see `depthOf`): a desk whose front meets the
@@ -29,8 +31,15 @@ const DESK_WIDTH = 44;
 export const IDLE_MS = 5000;
 export const ACT_CHANCE = 0.6;
 /** How long each act lasts. */
-export const ACT_MS: Record<Act, number> = { pet: 3500, siesta: 7000, drink: 3000, coffee: 3500, dance: 5000 };
+export const ACT_MS: Record<Act, number> = { pet: 3500, siesta: 7000, drink: 3000, coffee: 3500, dance: 5000, snowball: 5500, hat: 6000, tio: 4500, tree: 4000 };
+/** What the crew does all year round. */
 export const ACTS: readonly Act[] = ["pet", "siesta", "drink", "coffee", "dance"];
+/** What each season adds to it, for the props its decor puts in the room (see officeDecor). */
+export const SEASON_ACTS: Record<"halloween" | "christmas" | "none", readonly Act[]> = {
+  halloween: [],
+  christmas: ["snowball", "hat", "tio", "tree"],
+  none: [],
+};
 /** Room units a robot walks in a second. */
 const SPEED = 30;
 
@@ -47,6 +56,18 @@ export function actSpots(act: Act, dy: number): Point[] {
       return [{ x: 134, y: 249 + dy }, { x: 144, y: 255 + dy }];
     case "dance":
       return [{ x: 80, y: 272 + dy }, { x: 50, y: 276 + dy }, { x: 110, y: 272 + dy }, { x: 25, y: 268 + dy }];
+    // Christmas: across the open floor between the lead's desk and the first row, facing each other.
+    case "snowball":
+      return [{ x: 44, y: 104 }, { x: 118, y: 104 }, { x: 80, y: 102 }];
+    // By the sofa, where the hat lies.
+    case "hat":
+      return [{ x: 58, y: 244 + dy }];
+    // Beside the tió, stick in hand.
+    case "tio":
+      return [{ x: 38, y: 95 }];
+    // In front of the tree by the TV.
+    case "tree":
+      return [{ x: 116, y: 74 }, { x: 134, y: 77 }];
   }
 }
 
@@ -113,7 +134,8 @@ export function depthOf(from: Point, to: Point): number {
 }
 
 type Latest = { crew: CrewMember[]; seats: Point[]; dy: number; aisleXs: number[] };
-type Options = { rng?: () => number; idleMs?: number; chance?: number; enabled?: boolean };
+/** `acts`: what the crew may get up to (ACTS by default; the scene adds the season's). */
+type Options = { rng?: () => number; idleMs?: number; chance?: number; enabled?: boolean; acts?: readonly Act[] };
 
 /** Runs the idle timers and the walks; publishes a robot's move, or null when it is back at its desk. */
 class Director {
@@ -183,12 +205,12 @@ class Director {
   private roll(key: string): void {
     const member = this.latest().crew.find((entry) => entry.key === key);
     if (!member || member.state === "working") return;
-    const { rng, chance } = this.options();
-    if (rng() >= chance) return this.wait(key);
+    const { rng, chance, acts } = this.options();
+    if (rng() >= chance || acts.length === 0) return this.wait(key);
     const { dy } = this.latest();
-    const first = Math.floor(rng() * ACTS.length);
-    for (let i = 0; i < ACTS.length; i += 1) {
-      const act = ACTS[(first + i) % ACTS.length] as Act;
+    const first = Math.floor(rng() * acts.length);
+    for (let i = 0; i < acts.length; i += 1) {
+      const act = acts[(first + i) % acts.length] as Act;
       const used = this.taken.get(act) ?? new Set<number>();
       const slot = actSpots(act, dy).findIndex((_, index) => !used.has(index));
       if (slot < 0) continue;
@@ -272,8 +294,8 @@ export function useIdleActs(crew: CrewMember[], seats: Point[], dy: number, xs: 
   const aisleXs = aisles(xs);
   const latest = useRef<Latest>({ crew, seats, dy, aisleXs });
   latest.current = { crew, seats, dy, aisleXs };
-  const settings = useRef<Required<Options>>({ rng: Math.random, idleMs: IDLE_MS, chance: ACT_CHANCE, enabled: true });
-  settings.current = { rng: options.rng ?? Math.random, idleMs: options.idleMs ?? IDLE_MS, chance: options.chance ?? ACT_CHANCE, enabled: options.enabled ?? true };
+  const settings = useRef<Required<Options>>({ rng: Math.random, idleMs: IDLE_MS, chance: ACT_CHANCE, enabled: true, acts: ACTS });
+  settings.current = { rng: options.rng ?? Math.random, idleMs: options.idleMs ?? IDLE_MS, chance: options.chance ?? ACT_CHANCE, enabled: options.enabled ?? true, acts: options.acts ?? ACTS };
   const director = useRef<Director | null>(null);
   const enabled = settings.current.enabled;
 
