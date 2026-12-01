@@ -8,7 +8,7 @@
  * "move to…" and no way back: the desktop had created a state it could not
  * show, which is worse than any single bug in it.
  */
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -177,6 +177,26 @@ describe("manual session order", () => {
     view.unmount();
     seed([older, newer, record({ agentSessionId: "latest", autoTitle: "Latest", createdAt: 3 })]);
     expect(titles(render(<Sidebar />).container)).toEqual(["Latest", "Newer", "Older"]);
+  });
+
+  it("follows the general setting until a project chooses otherwise", () => {
+    const initial = useStore.getState().uiPrefs;
+    seed([record({ agentSessionId: "older", autoTitle: "Older", createdAt: 1 }), record({ agentSessionId: "newer", autoTitle: "Newer", createdAt: 2 })]);
+    useStore.setState({ uiPrefs: { ...initial, newSessionsAtTop: true } });
+    const { container } = render(<Sidebar />);
+    expect(titles(container)).toEqual(["Newer", "Older"]);
+
+    const toggle = () => {
+      fireEvent.contextMenu(screen.getByText("P3"));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /New sessions at the top/ }));
+    };
+    toggle();
+    expect(titles(container)).toEqual(["Older", "Newer"]);
+    // Back to what the general setting says: the project follows it again.
+    toggle();
+    act(() => useStore.setState({ uiPrefs: { ...initial, newSessionsAtTop: false } }));
+    expect(titles(container)).toEqual(["Older", "Newer"]);
+    act(() => useStore.setState({ uiPrefs: initial }));
   });
 
   it("reorders the pinned list independently of project sessions", () => {
