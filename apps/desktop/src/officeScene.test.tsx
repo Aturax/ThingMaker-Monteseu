@@ -4,7 +4,7 @@
  */
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { OfficeScene, layoutFor, placeCrew } from "./components/OfficeScene";
+import { OfficeScene, botOrder, deskOrder, layoutFor, placeCrew } from "./components/OfficeScene";
 import type { CrewMember } from "./components/crew";
 
 const member = (key: string, state: CrewMember["state"], role: CrewMember["role"] = "coder"): CrewMember => ({ key, provider: "claude", role, name: key, state, status: state, title: `${key} task`, kind: role === "lead" ? "lead" : "helper", model: null, task: `${key} task` });
@@ -54,5 +54,25 @@ describe("OfficeScene", () => {
     const custom = render(<OfficeScene crew={crew} logo="data:image/png;base64,AAAA" wall="data:image/png;base64,BBBB" />);
     const hrefs = [...custom.container.querySelectorAll("image")].map((node) => node.getAttribute("href"));
     expect(hrefs).toEqual(["data:image/png;base64,BBBB", "data:image/png;base64,AAAA"]);
+  });
+
+  it("draws a robot behind a desk it is behind, and in front of one it has passed", () => {
+    const desk = 124;
+    expect(botOrder(desk - 8)).toBeLessThan(deskOrder(desk)); // seated, half behind its desk
+    expect(botOrder(desk)).toBeGreaterThan(deskOrder(desk)); // on the desk's line, stepping out past it
+    expect(botOrder(desk - 1)).toBeLessThan(deskOrder(desk));
+    expect(botOrder(desk - 8)).toBeGreaterThan(deskOrder(desk - 44)); // in front of the row above
+  });
+
+  it("gives each desk front its own layer at its desk's depth", () => {
+    const crew = [member("lead", "working", "lead"), ...["a", "b", "c", "d"].map((key) => member(key, "working"))];
+    const { container } = render(<OfficeScene crew={crew} />);
+    const fronts = [...container.querySelectorAll<SVGElement>(".office-desk-front")];
+    expect(fronts).toHaveLength(crew.length);
+    const orders = placeCrew(crew).map((place) => String(deskOrder(place.desk.y)));
+    expect(fronts.map((front) => front.style.zIndex).sort()).toEqual(orders.sort());
+    // Every seated robot is under its own desk's front.
+    const bots = [...container.querySelectorAll<HTMLElement>(".office-bot")];
+    placeCrew(crew).forEach((place, index) => expect(Number(bots[index]!.style.zIndex)).toBeLessThan(deskOrder(place.desk.y)));
   });
 });

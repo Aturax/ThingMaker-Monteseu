@@ -10,19 +10,19 @@
  * runtime reports as the activity strip's row — nothing is invented to look
  * busy.
  *
- * The room is a 160 pixel wide grid, 290 tall for three rows of desks (see officeArt), drawn in two layers
- * with the robots between them: the back (walls, floor, chairs, monitors) and
- * the front (the desks' tops and drawers, so a seated robot is half behind
- * its desk). Names, bubbles and plates sit in a third layer above both, so no
- * desk can cover what the room is there to say. Scaled with CSS, so every
- * pixel stays crisp.
+ * The room is a 160 pixel wide grid, 290 tall for three rows of desks (see officeArt). The back (walls,
+ * floor, chairs, monitors) is drawn first. Then each desk's top and drawers, and each robot, are drawn
+ * by depth: by the line where the desk meets the floor and where the robot's feet are. A seated robot is
+ * half behind its desk, one walking past behind a desk is hidden by it, and one walking past in front
+ * covers it. Names, bubbles and plates sit in a layer above everything, so no desk can cover what the
+ * room is there to say. Scaled with CSS, so every pixel stays crisp.
  */
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { PlanContent } from "@thingmaker/contracts";
 import { t } from "../i18n";
 import { TinyBot } from "./TinyBot";
 import type { CrewMember } from "./crew";
-import { ACTS, SEASON_ACTS, useIdleActs, type Act, type Move } from "./officeActs";
+import { ACTS, SEASON_ACTS, SEAT_DEPTH, useIdleActs, type Act, type Move } from "./officeActs";
 import { SeasonDecor, SeasonOverlay, WornSantaHat, officeTheme } from "./officeDecor";
 import { Backdrop, CHAIR, CHAIR_COLORS, DESK_FRONT, DESK_H, DESK_ITEMS, DESK_W, MONITOR, ROOM, drawSprite } from "./officeArt";
 import { OfficeBoard } from "./OfficeBoard";
@@ -61,13 +61,18 @@ export function placeCrew(crew: CrewMember[]): Place[] {
     const slot = helper;
     if (!lead) helper += 1;
     const desk: Desk = lead ? LEAD_DESK : { x: layout.xs[slot % layout.columns] as number, y: FIRST_ROW + Math.floor(slot / layout.columns) * ROW_GAP };
-    return { x: desk.x, y: desk.y - 8, desk };
+    return { x: desk.x, y: desk.y - SEAT_DEPTH, desk };
   });
 }
 
 /* ---------- The room ---------- */
 
 const pct = (value: number, of: number) => `${(value / of) * 100}%`;
+
+/** Stacking order for a floor line: the lower in the room, the nearer. A robot on a desk's own line is in
+ *  front of it (it has stepped out past it). Kept under the notes layer (see office.css). */
+export const deskOrder = (line: number) => 1 + Math.round(line) * 2;
+export const botOrder = (depth: number) => 2 + Math.round(depth) * 2;
 
 /** A helper is this fraction of the room's width tall; the lead a little more. */
 const BOT_SCALE = 0.13;
@@ -195,7 +200,7 @@ export const OfficeScene = memo(function OfficeScene({ crew, wall = null, logo =
         const lead = member.kind === "lead";
         const move = moves[member.key];
         const at = move ?? place;
-        const style: CSSProperties = { left: pct(at.x, ROOM.w), top: pct(at.y, layout.h), zIndex: Math.round(at.y), ...(move?.walking ? { transition: `left ${move.leg}s linear, top ${move.leg}s linear` } : {}) };
+        const style: CSSProperties = { left: pct(at.x, ROOM.w), top: pct(at.y, layout.h), zIndex: botOrder(move ? move.depth : place.y), ...(move?.walking ? { transition: `left ${move.leg}s linear, top ${move.leg}s linear` } : {}) };
         return (
           <div className={`office-bot office-bot-${member.state} ${move ? "office-standing" : "office-seated"}`} key={member.key} style={style}>
             <div className={`office-body ${move?.walking ? "office-walking" : ""} ${move?.act ? `office-doing-${move.act}` : ""}`}>
@@ -209,11 +214,12 @@ export const OfficeScene = memo(function OfficeScene({ crew, wall = null, logo =
           </div>
         );
       })}
-      <svg {...layer} className="office-layer office-front">
-        {desks.map((desk) => (
-          <g key={desk.key}>{drawSprite(DESK_FRONT, desk.x - DESK_W / 2, desk.y - DESK_H, `d${desk.key}`)}</g>
-        ))}
-      </svg>
+      {/* Each desk's top and drawers at its own depth, so it is in front of the robots behind it only. */}
+      {desks.map((desk) => (
+        <svg {...layer} className="office-layer office-desk-front" key={`front-${desk.key}`} style={{ zIndex: deskOrder(desk.y) }}>
+          {drawSprite(DESK_FRONT, desk.x - DESK_W / 2, desk.y - DESK_H, `d${desk.key}`)}
+        </svg>
+      ))}
       <SeasonOverlay h={layout.h} theme={theme} />
       {/* Above everything: what each robot is, and what it is doing. */}
       <div className="office-notes">

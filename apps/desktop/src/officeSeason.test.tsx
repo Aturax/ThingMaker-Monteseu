@@ -53,7 +53,7 @@ describe("Christmas acts", () => {
 describe("snowballs", () => {
   const crew = [member("a"), member("b"), member("c")];
   const places = placeCrew(crew);
-  const standing = (act: Move["act"], x: number, y: number): Move => ({ x, y, act, walking: false, leg: 0 });
+  const standing = (act: Move["act"], x: number, y: number): Move => ({ x, y, act, walking: false, leg: 0, depth: y });
 
   it("fly between two robots in the fight", () => {
     const shots = snowballs(crew, places, { a: standing("snowball", 44, 104), b: standing("snowball", 118, 104) });
