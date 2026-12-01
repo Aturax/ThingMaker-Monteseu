@@ -1,7 +1,7 @@
 /** What the crew does when it is not working: wait, get up, do something, walk back. */
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ACT_MS, IDLE_MS, actSpots, aisles, routeFromDesk, routeToDesk, useIdleActs } from "./components/officeActs";
+import { ACT_MS, IDLE_MS, SEAT_DEPTH, actSpots, aisles, depthOf, routeFromDesk, routeToDesk, throughRows, useIdleActs } from "./components/officeActs";
 import type { CrewMember } from "./components/crew";
 
 const member = (key: string, state: CrewMember["state"]): CrewMember => ({ key, provider: "claude", role: "coder", name: key, state, status: "", title: "", kind: "helper", model: null, task: "" });
@@ -13,19 +13,62 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 describe("routes", () => {
-  it("leave by the front of the desk, go down an aisle and end at the spot", () => {
+  it("leave sideways behind the desk to the nearest aisle, go down it and end at the spot", () => {
     const spot = actSpots("siesta", 0)[0]!;
     const route = routeFromDesk(seat(0), spot, aisles([28, 80, 132]));
-    expect(route[0]).toEqual({ x: 28, y: 136 });
+    expect(route[0]).toEqual({ x: 54, y: seat(0).y });
+    expect(route[1]).toEqual({ x: 54, y: spot.y });
     expect(route.at(-1)).toEqual(spot);
-    // The aisle is between desk columns or at a side, never through a desk.
-    expect([14, 54, 106, 146]).toContain(route[1]!.x);
   });
 
-  it("come back in through the front of the desk and end on the seat", () => {
+  it("come back up the aisle beside the desk and in behind it to the seat", () => {
     const route = routeToDesk({ x: 100, y: 250 }, seat(1), aisles([28, 80, 132]));
     expect(route.at(-1)).toEqual(seat(1));
-    expect(route.at(-2)).toEqual({ x: 80, y: 136 });
+    expect(route.at(-2)).toEqual({ x: 54, y: seat(1).y });
+  });
+
+  it("never run an aisle through a desk, however many desks a row has", () => {
+    for (const xs of [[80], [52, 108], [28, 80, 132]]) {
+      const found = aisles(xs);
+      expect(found.length).toBeGreaterThan(0);
+      for (const aisle of found) for (const desk of xs) expect(Math.abs(aisle - desk)).toBeGreaterThanOrEqual(22);
+    }
+    expect(aisles([28, 80, 132])).toEqual([54, 106]);
+  });
+
+  it("stop at every row of desks an aisle leg crosses, so each leg has one depth", () => {
+    const lines = [86, 124, 168, 212];
+    const from = { x: 54, y: 116 };
+    expect(throughRows(from, [{ x: 54, y: 240 }, { x: 22, y: 240 }], lines)).toEqual([
+      { x: 54, y: 124 }, { x: 54, y: 168 }, { x: 54, y: 212 }, { x: 54, y: 240 }, { x: 22, y: 240 },
+    ]);
+    // Going up, the rows come in the other order; a level leg is never split.
+    expect(throughRows({ x: 54, y: 240 }, [{ x: 54, y: 116 }], lines)).toEqual([{ x: 54, y: 212 }, { x: 54, y: 168 }, { x: 54, y: 124 }, { x: 54, y: 116 }]);
+    expect(throughRows(from, [{ x: 100, y: 116 }], lines)).toEqual([{ x: 100, y: 116 }]);
+  });
+
+  it("draw a walking robot at the upper end of its leg", () => {
+    expect(depthOf({ x: 54, y: 124 }, { x: 54, y: 168 })).toBe(124);
+    expect(depthOf({ x: 54, y: 168 }, { x: 54, y: 124 })).toBe(124);
+  });
+});
+
+describe("a walking robot's depth", () => {
+  it("is behind its row of desks until it has passed it, and in front after", () => {
+    // 0.25 gets it up, for its second act: a nap on the sofa, below every desk.
+    const { result } = run([member("a", "idle")], () => 0.25);
+    const line = seat(0).y + SEAT_DEPTH;
+    const depths: number[] = [];
+    for (let t = 0; t < 20_000; t += 50) {
+      tick(50);
+      const move = result.current.a;
+      if (move?.walking && depths.at(-1) !== move.depth) depths.push(move.depth);
+      if (move?.act) break;
+    }
+    expect(result.current.a?.act).toBe("siesta");
+    // Sideways out of its seat and down to its row's line, behind its desk; then in front of it down
+    // the aisle; then across the lounge.
+    expect(depths).toEqual([seat(0).y, line, actSpots("siesta", 0)[0]!.y]);
   });
 });
 
