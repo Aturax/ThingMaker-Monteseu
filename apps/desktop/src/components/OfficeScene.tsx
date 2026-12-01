@@ -17,13 +17,13 @@
  * desk can cover what the room is there to say. Scaled with CSS, so every
  * pixel stays crisp.
  */
-import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { PlanContent } from "@thingmaker/contracts";
 import { t } from "../i18n";
 import { TinyBot } from "./TinyBot";
 import type { CrewMember } from "./crew";
-import { useIdleActs, type Act, type Move } from "./officeActs";
-import { HalloweenDecor, OFFICE_THEME } from "./officeDecor";
+import { ACTS, SEASON_ACTS, useIdleActs, type Act, type Move } from "./officeActs";
+import { SeasonDecor, SeasonOverlay, WornSantaHat, officeTheme } from "./officeDecor";
 import { Backdrop, CHAIR, CHAIR_COLORS, DESK_FRONT, DESK_H, DESK_ITEMS, DESK_W, MONITOR, ROOM, drawSprite } from "./officeArt";
 import { OfficeBoard } from "./OfficeBoard";
 import "./office.css";
@@ -104,6 +104,27 @@ function ActIcon({ act }: { act: Act }) {
       );
     case "siesta":
       return <span className="office-act-text">z Z</span>;
+    case "hat":
+      return <span className="office-act-text">Ho ho!</span>;
+    case "snowball":
+      return null;
+    case "tio":
+      // Hitting the tió for presents: one pops out.
+      return (
+        <svg aria-hidden="true" height="14" shapeRendering="crispEdges" viewBox="0 0 7 7" width="14">
+          <path d="M2 0h1v1H2zM4 0h1v1H4zM3 1h1v6H3zM0 4h7v1H0z" fill="#ffcf33" />
+          <path d="M0 2h3v2H0zM4 2h3v2H4zM0 5h3v2H0zM4 5h3v2H4z" fill="#e0313b" />
+        </svg>
+      );
+    case "tree":
+      // A bauble for the tree.
+      return (
+        <svg aria-hidden="true" height="14" shapeRendering="crispEdges" viewBox="0 0 5 6" width="12">
+          <path d="M2 0h1v1H2z" fill="#ffcf33" />
+          <path d="M1 1h3v1H1zM0 2h5v2H0zM1 4h3v1H1z" fill="#e0313b" />
+          <path d="M1 2h1v1H1z" fill="#ff9aa0" />
+        </svg>
+      );
     case "dance":
       return <span className="office-act-text">♪ ♫</span>;
     default:
@@ -118,23 +139,48 @@ function ActIcon({ act }: { act: Act }) {
   }
 }
 
+/** Where a robot is now: off its desk if it has a move, else in its seat. */
+const whereIs = (place: Place, move: Move | undefined) => (move ? { x: move.x, y: move.y } : { x: place.x, y: place.y });
+
+/**
+ * The snowball fight: every robot standing at a snowball spot throws at a colleague, another robot in the
+ * fight when there is one, else the nearest one in the room. Points are at chest height, in room units.
+ */
+export function snowballs(crew: CrewMember[], places: Place[], moves: Record<string, Move>) {
+  const at = crew.map((member, index) => ({ member, ...whereIs(places[index] as Place, moves[member.key]) }));
+  const chest = (member: CrewMember, y: number) => y - (member.kind === "lead" ? LEAD_SCALE : BOT_SCALE) * ROOM.w * 0.55;
+  const fighting = at.filter(({ member }) => moves[member.key]?.act === "snowball" && !moves[member.key]?.walking);
+  return fighting.flatMap((thrower) => {
+    const others = at.filter((other) => other.member.key !== thrower.member.key);
+    if (!others.length) return [];
+    const rivals = others.filter((other) => fighting.includes(other));
+    const pool = rivals.length ? rivals : others;
+    const target = pool.reduce((best, other) => (Math.hypot(other.x - thrower.x, other.y - thrower.y) < Math.hypot(best.x - thrower.x, best.y - thrower.y) ? other : best));
+    return [{ key: thrower.member.key, target: target.member.key, from: { x: thrower.x, y: chest(thrower.member, thrower.y) }, to: { x: target.x, y: chest(target.member, target.y) } }];
+  });
+}
+
 /** `wall` and `logo` are a person's own images for the big screen and the framed picture, when they chose any.
  *  `plan` is the lead's plan of steps, written on a whiteboard in the lounge while it is out (see OfficeBoard). */
 export const OfficeScene = memo(function OfficeScene({ crew, wall = null, logo = null, plan = null }: { crew: CrewMember[]; wall?: string | null; logo?: string | null; plan?: Extract<PlanContent, { planType: "items" }> | null }) {
   const places = placeCrew(crew);
   const layout = layoutFor(crew.filter((member) => member.kind !== "lead").length);
   const { ref, width } = useWidth();
-  const moves = useIdleActs(crew, places.map((place) => ({ x: place.x, y: place.y })), layout.dy, layout.xs, { enabled: !prefersReducedMotion() });
+  const theme = officeTheme();
+  const acts = useMemo(() => [...ACTS, ...SEASON_ACTS[theme]], [theme]);
+  const moves = useIdleActs(crew, places.map((place) => ({ x: place.x, y: place.y })), layout.dy, layout.xs, { enabled: !prefersReducedMotion(), acts });
+  const doing = (act: Act) => crew.filter((member) => moves[member.key]?.act === act && !moves[member.key]?.walking);
+  const throws = snowballs(crew, places, moves);
   const working = crew.filter((member) => member.state === "working").length;
   // Desks that have a robot to call theirs, lit while it works.
   const desks = places.map((place, index) => ({ ...place.desk, key: crew[index]?.key ?? String(index), on: crew[index]?.state === "working", role: (crew[index]?.role ?? "none") as keyof typeof DESK_ITEMS }));
   const layer = { shapeRendering: "crispEdges" as const, viewBox: `0 0 ${ROOM.w} ${layout.h}`, preserveAspectRatio: "none" as const, "aria-hidden": true };
 
   return (
-    <div aria-label={t("The crew's office: {working} of {total} at work", { working, total: crew.length })} className="office-scene" ref={ref} role="img" style={{ aspectRatio: `${ROOM.w} / ${layout.h}` }}>
+    <div aria-label={t("The crew's office: {working} of {total} at work", { working, total: crew.length })} className={`office-scene office-theme-${theme}${doing("hat").length ? " office-hat-taken" : ""}`} ref={ref} role="img" style={{ aspectRatio: `${ROOM.w} / ${layout.h}` }}>
       <svg {...layer} className="office-layer office-back">
         <Backdrop board={!!plan} dy={layout.dy} h={layout.h} logo={logo} wall={wall} />
-        {OFFICE_THEME === "halloween" && <HalloweenDecor columns={layout.columns} dy={layout.dy} rows={layout.rows} />}
+        <SeasonDecor columns={layout.columns} dy={layout.dy} h={layout.h} rows={layout.rows} theme={theme} />
         {desks.map((desk) => (
           <g className={desk.on ? "office-desk-on" : undefined} key={desk.key}>
             {drawSprite({ ...CHAIR, colors: CHAIR_COLORS[desk.role] }, desk.x - 7, desk.y - DESK_H - 9, `c${desk.key}`)}
@@ -154,6 +200,11 @@ export const OfficeScene = memo(function OfficeScene({ crew, wall = null, logo =
           <div className={`office-bot office-bot-${member.state} ${move ? "office-standing" : "office-seated"}`} key={member.key} style={style}>
             <div className={`office-body ${move?.walking ? "office-walking" : ""} ${move?.act ? `office-doing-${move.act}` : ""}`}>
               <TinyBot provider={member.provider} role={member.role} size={Math.round(width * (lead ? LEAD_SCALE : BOT_SCALE))} state={member.state} />
+              {move?.act === "hat" && !move.walking && (
+                <span className="office-worn-hat-wrap">
+                  <WornSantaHat />
+                </span>
+              )}
             </div>
           </div>
         );
@@ -163,8 +214,21 @@ export const OfficeScene = memo(function OfficeScene({ crew, wall = null, logo =
           <g key={desk.key}>{drawSprite(DESK_FRONT, desk.x - DESK_W / 2, desk.y - DESK_H, `d${desk.key}`)}</g>
         ))}
       </svg>
+      <SeasonOverlay h={layout.h} theme={theme} />
       {/* Above everything: what each robot is, and what it is doing. */}
       <div className="office-notes">
+        {/* Snowballs, each thrown from a robot in the fight at a colleague, with a splat where it lands. */}
+        {throws.map((shot) => {
+          const vars = { "--x0": pct(shot.from.x, ROOM.w), "--y0": pct(shot.from.y, layout.h), "--x1": pct(shot.to.x, ROOM.w), "--y1": pct(shot.to.y, layout.h) } as CSSProperties;
+          return (
+            <span className="office-snowball-shot" key={`ball${shot.key}`}>
+              <span className="office-snowball" style={vars}>
+                <span className="office-snowball-ball" />
+              </span>
+              <span className="office-splat" style={{ left: pct(shot.to.x, ROOM.w), top: pct(shot.to.y, layout.h) }} />
+            </span>
+          );
+        })}
         {crew.map((member, index) => {
           const place = places[index] as Place;
           const lead = member.kind === "lead";

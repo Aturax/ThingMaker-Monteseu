@@ -150,13 +150,18 @@
   z-index: 0;
 }
 
-/* Halloween: a dusky vignette over the room, jack-o'-lanterns that glow and bats that drift. */
-.office-scene::after {
+/* The season's vignette over the room (see officeDecor). */
+.office-theme-halloween::after,
+.office-theme-christmas::after {
   content: "";
   position: absolute;
   inset: 0;
   z-index: 3000;
   pointer-events: none;
+}
+
+/* Halloween: a dusky vignette over the room, jack-o'-lanterns that glow and bats that drift. */
+.office-theme-halloween::after {
   box-shadow: inset 0 0 36px rgba(70, 20, 100, 0.5);
 }
 
@@ -189,6 +194,107 @@
   }
   50% {
     transform: translate(3px, 2px);
+  }
+}
+
+/* Christmas: a warm, happy glow, fairy lights that blink in three phases, a twinkling tree,
+   swaying snowflakes and snow falling over everything. */
+.office-theme-christmas::after {
+  box-shadow: inset 0 0 30px rgba(255, 190, 90, 0.35);
+}
+
+.office-bulb {
+  filter: drop-shadow(0 0 1.5px currentColor) brightness(1.15);
+  animation: office-blink 1.8s steps(1) infinite;
+}
+
+.office-bulb-1 {
+  animation-delay: -0.6s;
+}
+
+.office-bulb-2 {
+  animation-delay: -1.2s;
+}
+
+@keyframes office-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  66% {
+    opacity: 0.3;
+  }
+}
+
+.office-sparkle {
+  animation: office-blink 1.1s steps(1) infinite;
+}
+
+.office-tree {
+  filter: drop-shadow(0 0 2px rgba(255, 220, 90, 0.6));
+}
+
+.office-star {
+  filter: drop-shadow(0 0 2px #ffe680);
+  animation: office-flicker-star 1.5s ease-in-out infinite;
+}
+
+@keyframes office-flicker-star {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.office-sway {
+  transform-box: view-box;
+  animation: office-sway 4s ease-in-out infinite;
+}
+
+.office-sway-1 {
+  animation-delay: -2s;
+}
+
+@keyframes office-sway {
+  0%,
+  100% {
+    transform: rotate(-3deg);
+  }
+  50% {
+    transform: rotate(3deg);
+  }
+}
+
+.office-snowfall {
+  z-index: 1500;
+}
+
+.office-flake {
+  animation: office-fall 12s linear infinite;
+}
+
+@keyframes office-fall {
+  from {
+    transform: translate(0, 0);
+  }
+  to {
+    transform: translate(0, var(--fall, 300px));
+  }
+}
+
+.office-flake-sway {
+  animation: office-flake-sway 3s ease-in-out infinite alternate;
+}
+
+@keyframes office-flake-sway {
+  from {
+    transform: translateX(-2px);
+  }
+  to {
+    transform: translateX(2px);
   }
 }
 
@@ -397,6 +503,162 @@
   transform: rotate(-5deg);
 }
 
+/* Christmas acts. Throwing: wind up, let go, every 1.2 s, in step with the snowball. */
+.office-doing-snowball {
+  animation: office-throw-arm 1.2s ease-out infinite;
+}
+
+@keyframes office-throw-arm {
+  0% {
+    transform: rotate(-10deg);
+  }
+  15% {
+    transform: rotate(10deg) translateY(-3%);
+  }
+  35%,
+  100% {
+    transform: rotate(0);
+  }
+}
+
+/* Hitting the tió with a stick: a quick bounce, over and over. */
+.office-doing-tio {
+  animation: office-whack 0.5s ease-in-out infinite;
+}
+
+@keyframes office-whack {
+  0%,
+  100% {
+    transform: rotate(0) translateY(0);
+  }
+  40% {
+    transform: rotate(8deg) translateY(-6%);
+  }
+}
+
+/* Reaching up to hang a bauble. */
+.office-doing-tree {
+  animation: office-reach 1.4s ease-in-out infinite;
+}
+
+@keyframes office-reach {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(1.08) rotate(4deg);
+  }
+}
+
+/* Trying on the Santa hat: a little proud wiggle. */
+.office-doing-hat {
+  animation: office-dance 1.2s ease-in-out infinite;
+}
+
+.office-worn-hat-wrap {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  width: 58%;
+  transform: translate(-45%, -62%) rotate(-8deg);
+  pointer-events: none;
+}
+
+.office-worn-hat {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.office-hat-taken .office-sofa-hat {
+  display: none;
+}
+
+.office-snowball {
+  position: absolute;
+  animation: office-snowball-fly 1.2s linear infinite;
+}
+
+.office-snowball-ball {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px rgba(120, 140, 170, 0.6);
+  transform: translate(-50%, -50%);
+  animation: office-snowball-arc 1.2s linear infinite;
+}
+
+@keyframes office-snowball-fly {
+  0%,
+  15% {
+    left: var(--x0);
+    top: var(--y0);
+    opacity: 0;
+  }
+  16% {
+    left: var(--x0);
+    top: var(--y0);
+    opacity: 1;
+  }
+  70% {
+    left: var(--x1);
+    top: var(--y1);
+    opacity: 1;
+  }
+  71%,
+  100% {
+    left: var(--x1);
+    top: var(--y1);
+    opacity: 0;
+  }
+}
+
+@keyframes office-snowball-arc {
+  0%,
+  16% {
+    margin-top: 0;
+  }
+  43% {
+    margin-top: -16px;
+  }
+  70%,
+  100% {
+    margin-top: 0;
+  }
+}
+
+.office-splat {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(circle, #ffffff 0 30%, rgba(255, 255, 255, 0.7) 31% 45%, transparent 46%);
+  opacity: 0;
+  animation: office-splat 1.2s ease-out infinite;
+}
+
+@keyframes office-splat {
+  0%,
+  69% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.4);
+  }
+  72% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(0.8);
+  }
+  95% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.6);
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
 @keyframes office-walk {
   0%,
   100% {
@@ -445,6 +707,10 @@
 @media (prefers-reduced-motion: reduce) {
   .office-walking,
   .office-doing-dance,
+  .office-doing-snowball,
+  .office-doing-tio,
+  .office-doing-tree,
+  .office-doing-hat,
   .office-act {
     animation: none;
   }
@@ -453,6 +719,12 @@
   }
   .office-glow,
   .office-bats,
+  .office-bulb,
+  .office-sparkle,
+  .office-star,
+  .office-sway,
+  .office-flake,
+  .office-flake-sway,
   .office-desk-on .office-screen {
     animation: none;
   }
