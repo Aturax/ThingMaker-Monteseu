@@ -689,6 +689,9 @@ export function Sidebar() {
   const [pinnedCollapsed, setPinnedCollapsed] = useState(() => remembered("thingmaker.sidebar.pinnedCollapsed", false));
   const [menu, setMenu] = useState<SessionMenuTarget | null>(null);
   const closeSessionMenu = useCallback(() => setMenu(null), []);
+  // A project's own choice of where new sessions go; one with none follows the
+  // general setting.
+  const newestFirstByDefault = useStore((s) => s.uiPrefs.newSessionsAtTop === true);
   const [newestFirstByProject, setNewestFirstByProject] = useState(() =>
     remembered<Record<string, boolean>>("thingmaker.sidebar.newestFirst", {}),
   );
@@ -844,7 +847,7 @@ export function Sidebar() {
     const activeIds = new Set(active.map((row) => row.id));
     const hasParent = (row: Row) => row.parent !== null && activeIds.has(row.parent);
     const children = active.filter(hasParent);
-    const newestFirst = newestFirstByProject[workspace.id] ?? false;
+    const newestFirst = newestFirstByProject[workspace.id] ?? newestFirstByDefault;
     const chronological = active.filter((row) => !hasParent(row)).sort((a, b) =>
       ((a.createdAt ?? 0) - (b.createdAt ?? 0)) * (newestFirst ? -1 : 1),
     );
@@ -1236,9 +1239,13 @@ export function Sidebar() {
       {projectMenu && projectMenuIndex >= 0 && (
         <ProjectMenu
           at={projectMenu.at}
-          newestFirst={newestFirstByProject[projectMenu.id] ?? false}
+          newestFirst={newestFirstByProject[projectMenu.id] ?? newestFirstByDefault}
           togglePlacement={() => {
-            const next = { ...newestFirstByProject, [projectMenu.id]: !newestFirstByProject[projectMenu.id] };
+            const chosen = !(newestFirstByProject[projectMenu.id] ?? newestFirstByDefault);
+            const next = { ...newestFirstByProject };
+            // Choosing what the general setting already says goes back to following it.
+            if (chosen === newestFirstByDefault) delete next[projectMenu.id];
+            else next[projectMenu.id] = chosen;
             setNewestFirstByProject(next);
             remember("thingmaker.sidebar.newestFirst", next);
           }}

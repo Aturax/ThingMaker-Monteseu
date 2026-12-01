@@ -1704,6 +1704,9 @@ export type UiPrefs = {
   updateReminder?: boolean;
   /** Save a private, readable context archive on a leader change. Absent means on. */
   autoContinuity?: boolean;
+  /** Which end of a project's list receives new sessions, unless that project
+   *  chose its own from its menu. Absent means the end. */
+  newSessionsAtTop?: boolean;
 };
 
 /**
