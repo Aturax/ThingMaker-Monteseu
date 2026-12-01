@@ -125,8 +125,8 @@
   --screen: #2a2f3a;
   --code: #2a2f3a;
   position: relative;
-  /* Its layers stack in the thousands (desks, notes, vignette): keep them inside
-     the room so they never paint over the app's popovers. */
+  /* Its layers stack high (desks and robots by depth, then the notes and the
+     vignette): keep them inside the room so they never paint over the app's popovers. */
   isolation: isolate;
   width: 100%;
   aspect-ratio: 160 / 290;
@@ -155,7 +155,7 @@
   content: "";
   position: absolute;
   inset: 0;
-  z-index: 3000;
+  z-index: 100001;
   pointer-events: none;
   box-shadow: inset 0 0 36px rgba(70, 20, 100, 0.5);
 }
@@ -192,10 +192,8 @@
   }
 }
 
-/* The desks' tops and fronts, over the robots, so a seated one is half behind its desk. */
-.office-front {
-  z-index: 1000;
-}
+/* Each desk's top and front is its own layer, stacked by depth with the robots (OfficeScene: deskOrder,
+   botOrder): over a robot seated or passing behind it, under one passing in front. */
 
 /* A lit desk: the screen flickers between greens while its robot works. */
 .office-desk-on {
@@ -237,11 +235,11 @@
   opacity: 0.85;
 }
 
-/* Names, bubbles and plates: above the desks and the robots. */
+/* Names, bubbles and plates: above the desks and the robots, however deep the room. */
 .office-notes {
   position: absolute;
   inset: 0;
-  z-index: 2000;
+  z-index: 100000;
   pointer-events: none;
 }
 
