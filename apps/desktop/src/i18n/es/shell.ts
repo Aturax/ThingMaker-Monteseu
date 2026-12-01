@@ -509,4 +509,8 @@ export const shell: Record<string, string> = {
   "Add a project (⌘O)": "Añadir un proyecto (⌘O)",
   "Exited": "Terminada",
   "Last activity: {when}": "Última actividad: {when}",
+  "Zoom": "Zoom",
+  "Reset": "Restablecer",
+  "Back to 100% ({key})": "Volver al 100% ({key})",
+  "zoom in or out ({key} goes back to 100%)": "ampliar o reducir ({key} vuelve al 100%)",
 };

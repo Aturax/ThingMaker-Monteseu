@@ -12,6 +12,7 @@ import {
 } from "../artifactView";
 import { t } from "../i18n";
 import { useStore } from "../store";
+import { subscribeZoom } from "../zoom";
 import { IconExternal, IconSpark, IconX } from "./icons";
 
 function useViewportWidth(): number {
@@ -49,9 +50,16 @@ export function ArtifactPanel() {
     const observer = new ResizeObserver(follow);
     observer.observe(node);
     window.addEventListener("resize", follow);
+    // A new zoom moves the panel in the window's points even when its CSS box stays put.
+    // The page lays itself out again only after the webview has zoomed, so follow once more then.
+    const stopZoom = subscribeZoom(() => {
+      follow();
+      setTimeout(follow, 150);
+    });
     return () => {
       observer.disconnect();
       window.removeEventListener("resize", follow);
+      stopZoom();
       void nativeView.hide().catch(() => undefined);
     };
   }, [open]);

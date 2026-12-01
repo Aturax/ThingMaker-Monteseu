@@ -137,33 +137,6 @@ export function BlockImage({ data, mimeType, uri, workspaceId, full }: { data: s
 }
 
 /**
- * Thumbnail of an attachment that has not been sent yet, read from the stored
- * blob. Non-image or oversized attachments simply render nothing, leaving the
- * chip's name and size to describe them.
- */
-export function AttachmentThumb({ id, name }: { id: string; name: string }) {
-  const [preview, setPreview] = useState<{ mime: string; dataBase64: string } | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .attachmentPreview(id)
-      .then((result) => {
-        if (!cancelled) setPreview({ mime: result.mime, dataBase64: result.dataBase64 });
-      })
-      .catch(() => {
-        if (!cancelled) setPreview(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [id]);
-
-  if (!preview) return null;
-  return <img alt={name} className="attachment-thumb" src={imageSource(preview.dataBase64, preview.mime)} />;
-}
-
-/**
  * `generated` is an absolute path under Codex's `generated_images`, read
  * through its own command; `local` is an absolute or `~/` path an agent's
  * reply named; otherwise `relative` is inside the workspace.

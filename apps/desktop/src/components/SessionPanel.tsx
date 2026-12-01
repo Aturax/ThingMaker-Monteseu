@@ -35,7 +35,9 @@ import { bigThingTurnOf, splitSideNotes, userMessageText } from "../bigThingTurn
 import { DocumentWarnings } from "./DocumentWarnings";
 import { DocumentText } from "./DocumentText";
 import { useFileDrop } from "../fileDrop";
-import { AttachmentThumb, BlockImage, InlineImage, workspaceImageRenderer } from "./InlineImage";
+import { BlockImage, InlineImage, workspaceImageRenderer } from "./InlineImage";
+import { AttachmentTiles, bytesLabel } from "./AttachmentChips";
+import { subscribeZoom } from "../zoom";
 import { remoteFull } from "../toolImages";
 import { Markdown, type PathHandler } from "../markdown";
 import { copiesItself, forkPointAt, splitNestedReports } from "../fork";
@@ -542,8 +544,19 @@ export function placeDocs(groups: CardGroup[], tools: Map<string, ToolPatch>, ro
   return placed;
 }
 
-function bytesLabel(n: number): string {
-  return n < 1024 * 1024 ? `${(n / 1024).toFixed(0)} KiB` : `${(n / 1024 / 1024).toFixed(1)} MiB`;
+/**
+ * Sizes the composer to its text and lets it scroll only past its tallest.
+ * At a zoom such as 110% the measured height comes out a fraction of a pixel
+ * short of the text, which used to show scrollbars around a single line.
+ */
+export function fitComposer(element: HTMLTextAreaElement): void {
+  element.style.height = "auto";
+  const needed = element.scrollHeight;
+  element.style.height = `${needed}px`;
+  const tallest = Number.parseFloat(getComputedStyle(element).maxHeight);
+  // A whole line more than fits, not a rounding sliver.
+  const scrolls = Number.isFinite(tallest) && needed - tallest > 4;
+  element.style.overflowY = scrolls ? "auto" : "hidden";
 }
 
 /** The views kept behind one menu so the bar stays quiet. */
@@ -913,8 +926,15 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     const element = composerRef.current;
     if (!element) return;
-    element.style.height = "auto";
-    element.style.height = `${element.scrollHeight}px`;
+    fitComposer(element);
+    // A narrower window or a new zoom wraps the text again.
+    const refit = () => fitComposer(element);
+    window.addEventListener("resize", refit);
+    const stopZoom = subscribeZoom(refit);
+    return () => {
+      window.removeEventListener("resize", refit);
+      stopZoom();
+    };
   }, [draft, sessionId]);
 
   // Mention autocomplete: `@token` before the caret searches the workspace.
@@ -1300,7 +1320,8 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
         <div className="composer-card">
         {fileDrop.uploading && <span className="small muted" role="status">{t("Reading files…")}</span>}
         {fileDrop.dropping && <span className="small" role="status">{t("Drop files to attach them")}</span>}
-        {(attachments.length > 0 || mentions.length > 0) && (
+        <AttachmentTiles files={attachments} onRemove={(id) => removeAttachment(sessionId, id)} warning={mediaOk.image ? undefined : t("runtime did not advertise image prompts")} />
+        {(attachments.some((a) => a.kind !== "image") || mentions.length > 0) && (
           <div className="attachment-strip">
             {mentions.map((m, index) => (
               <span
@@ -1321,18 +1342,16 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
                 </button>
               </span>
             ))}
-            {attachments.map((a) => (
+            {attachments.filter((a) => a.kind !== "image").map((a) => (
               <span className={`attachment-chip${a.kind === "document" ? " attachment-chip-document" : ""}`} key={a.id} title={`${a.mime} · ${a.bytes} bytes · ${a.id.slice(0, 12)}`}>
-                {a.kind === "image" && <AttachmentThumb id={a.id} name={a.name} />}
                 <span className="small">
                   {a.name}
                   <span className="muted">
                     {" "}
                     · {bytesLabel(a.bytes)}
-                    {a.kind === "image" && a.width && a.height ? ` · ${a.width}×${a.height}` : ""}
                   </span>
                 </span>
-                {a.kind !== "document" && !mediaOk[a.kind] && <span className="chip small chip-warn">{a.kind === "image" ? t("runtime did not advertise image prompts") : t("runtime did not advertise audio prompts")}</span>}
+                {a.kind === "audio" && !mediaOk.audio && <span className="chip small chip-warn">{t("runtime did not advertise audio prompts")}</span>}
                 <DocumentWarnings attachment={a} />
                 <button aria-label={t("remove attachment {name}", { name: a.name })} className="link small" onClick={() => removeAttachment(sessionId, a.id)} type="button">
                   ×

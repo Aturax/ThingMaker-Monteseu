@@ -613,6 +613,67 @@ body.resizing-sidebar * {
   background: var(--bg);
 }
 
+/* The zoom level, for a few seconds after it changes (ZoomIndicator). The
+   anchor takes no room: it only gives the indicator a corner to sit in. */
+.zoom-anchor {
+  position: relative;
+  height: 0;
+  flex: none;
+  z-index: 30;
+}
+
+.zoom-indicator {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 5px 5px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px);
+  transition: opacity 160ms ease, transform 160ms ease, visibility 0s linear 160ms;
+}
+
+.zoom-indicator-on {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+  transition: opacity 160ms ease, transform 160ms ease, visibility 0s;
+}
+
+.zoom-indicator-level {
+  min-width: 3.4em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.zoom-indicator-reset {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--panel-3);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.zoom-indicator-reset:hover {
+  background: #383838;
+}
+
+[data-reduce-motion="true"] .zoom-indicator {
+  transition: none;
+}
+
 .topbar {
   height: var(--titlebar);
   flex: none;
@@ -2838,9 +2899,21 @@ body.resizing-sidebar * {
   font-size: 14px;
   line-height: var(--composer-line);
   resize: none;
-  overflow-y: auto;
+  /* The text wraps, so it never scrolls sideways; it scrolls down only past
+     seven lines (fitComposer), with a thin bar. */
+  overflow-x: hidden;
+  overflow-y: hidden;
   min-height: calc(1 * var(--composer-line) + var(--composer-padding));
   max-height: calc(7 * var(--composer-line) + var(--composer-padding));
+}
+
+.composer-card .textarea::-webkit-scrollbar {
+  width: 6px;
+}
+
+.composer-card .textarea::-webkit-scrollbar-thumb {
+  border: 0;
+  background: rgba(255, 255, 255, 0.14);
 }
 
 /* At one line the hint stays on it, cut with an ellipsis when it is long. */
@@ -2931,6 +3004,155 @@ body.resizing-sidebar * {
   padding: 2px 4px;
 }
 
+/* Pictures waiting to be sent: square tiles. Pointing at one shows its
+   remove button and a magnifier; a click opens it whole. */
+.attachment-tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  /* Room for the remove button, which sits over the tile's corner. */
+  padding: 8px 8px 2px 4px;
+}
+
+.attachment-tile {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  flex: none;
+}
+
+.attachment-tile-open {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--panel-2);
+  color: inherit;
+  cursor: zoom-in;
+}
+
+.attachment-tile-open img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.attachment-tile-open:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.attachment-tile-zoom {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.32);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.attachment-tile-zoom-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: rgba(22, 22, 22, 0.82);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+
+.attachment-tile:hover .attachment-tile-zoom,
+.attachment-tile-open:focus-visible .attachment-tile-zoom {
+  opacity: 1;
+}
+
+.attachment-tile-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px;
+  color: var(--muted);
+  text-align: center;
+  overflow-wrap: anywhere;
+  cursor: default;
+}
+
+.attachment-tile-placeholder .small {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.attachment-tile-remove {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--panel-3);
+  color: var(--text);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.attachment-tile-remove:hover {
+  background: var(--panel);
+}
+
+.attachment-tile:hover .attachment-tile-remove,
+.attachment-tile:focus-within .attachment-tile-remove {
+  opacity: 1;
+}
+
+.attachment-tile-warning {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--warn);
+  color: #1a1a1a;
+  font-size: 12px;
+  font-weight: 700;
+  pointer-events: auto;
+}
+
+/* No pointer to hover with (the phone): the remove button stays in sight. */
+@media (hover: none) {
+  .attachment-tile-remove {
+    opacity: 1;
+  }
+}
+
+[data-reduce-motion="true"] .attachment-tile-zoom,
+[data-reduce-motion="true"] .attachment-tile-remove {
+  transition: none;
+}
+
 .attachment-chip {
   display: inline-flex;
   align-items: center;
@@ -2943,11 +3165,6 @@ body.resizing-sidebar * {
 
 /* A chip carrying a thumbnail is no longer a pill: square it off slightly and
    let the image sit flush against the left edge. */
-.attachment-chip:has(.attachment-thumb) {
-  border-radius: 8px;
-  padding: 3px 8px 3px 3px;
-}
-
 .attachment-chip-document {
   max-width: 100%;
   flex-wrap: wrap;
@@ -4837,15 +5054,6 @@ body.resizing-sidebar * {
 }
 
 /* Thumbnail of an attachment waiting in the composer. */
-.attachment-thumb {
-  width: 28px;
-  height: 28px;
-  border-radius: 5px;
-  object-fit: cover;
-  flex: none;
-  border: 1px solid var(--border-strong);
-  background: var(--panel-2);
-}
 
 /* ---------------------------------------------------------------------------
    Big Thing (docs/plans/odyssey.md §8). State before detail; verified and

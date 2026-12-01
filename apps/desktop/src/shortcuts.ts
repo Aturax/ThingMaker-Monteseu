@@ -4,11 +4,14 @@
  * ⌘/Ctrl+1..9 switch sessions, ⌘/Ctrl+L focus the composer, ⌘/Ctrl+, sign-in,
  * ⌘/Ctrl+; settings, ⌘/Ctrl+K command palette, ⌘/Ctrl+I integrations,
  * ⌘/Ctrl+F transcript search, ⌘/Ctrl+B toggle sidebar, ⌘/Ctrl+[ and ] back
- * and forward (also the mouse's back and forward buttons).
+ * and forward (also the mouse's back and forward buttons), ⌘ + / − / 0 zoom
+ * (Ctrl on Windows; see zoom.ts).
  * Enter / Shift+Enter inside the composer are handled by the composer itself.
  */
 import { useEffect } from "react";
+import { IS_REMOTE } from "./remote/mode";
 import { useStore } from "./store";
+import { IS_MAC, resetZoom, stepZoom, zoomKey } from "./zoom";
 
 export function useKeyboardShortcuts(): void {
   useEffect(() => {
@@ -94,9 +97,22 @@ export function useKeyboardShortcuts(): void {
       event.preventDefault();
       useStore.getState().navigate(event.button === 3 ? -1 : 1);
     };
+    // Zoom is caught before anything else sees the key, so it works the same
+    // inside the editor and the terminal.
+    const onZoomKey = (event: KeyboardEvent) => {
+      if (IS_REMOTE) return;
+      const zoom = zoomKey(event, IS_MAC);
+      if (zoom === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (zoom === 0) resetZoom();
+      else stepZoom(zoom);
+    };
+    window.addEventListener("keydown", onZoomKey, true);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("mouseup", onMouseUp);
     return () => {
+      window.removeEventListener("keydown", onZoomKey, true);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("mouseup", onMouseUp);
     };

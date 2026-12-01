@@ -20,13 +20,16 @@ const LABEL: &str = "artifact";
 #[cfg(target_os = "macos")]
 const STORE: [u8; 16] = *b"thingmaker.artif";
 
-/// Where the panel is, in CSS pixels from the window's top-left corner.
+/// Where the panel is, in the window's points from its top-left corner, and
+/// the interface's zoom, which the page takes too so it reads at the same size.
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct Bounds {
     x: f64,
     y: f64,
     width: f64,
     height: f64,
+    #[serde(default)]
+    zoom: Option<f64>,
 }
 
 impl Bounds {
@@ -34,6 +37,9 @@ impl Bounds {
         let sane = [self.x, self.y, self.width, self.height].iter().all(|v| v.is_finite() && (0.0..=20000.0).contains(v));
         if !sane || self.width < 1.0 || self.height < 1.0 {
             return Err(DesktopError::unsupported("The artifact panel has no room."));
+        }
+        if self.zoom.is_some_and(|zoom| !(zoom.is_finite() && (0.25..=5.0).contains(&zoom))) {
+            return Err(DesktopError::unsupported("That zoom level is out of range."));
         }
         Ok(self)
     }
@@ -62,7 +68,15 @@ fn sign_in_host(url: &Url) -> bool {
 
 fn place(view: &tauri::Webview, bounds: Bounds) -> Result<(), DesktopError> {
     view.set_position(LogicalPosition::new(bounds.x, bounds.y)).map_err(|e| DesktopError::io(e.to_string()))?;
-    view.set_size(LogicalSize::new(bounds.width, bounds.height)).map_err(|e| DesktopError::io(e.to_string()))
+    view.set_size(LogicalSize::new(bounds.width, bounds.height)).map_err(|e| DesktopError::io(e.to_string()))?;
+    zoom(view, bounds)
+}
+
+fn zoom(view: &tauri::Webview, bounds: Bounds) -> Result<(), DesktopError> {
+    match bounds.zoom {
+        Some(level) => view.set_zoom(level).map_err(|e| DesktopError::io(e.to_string())),
+        None => Ok(()),
+    }
 }
 
 /// Shows the artifact in the panel, creating the view the first time.
@@ -103,10 +117,10 @@ pub async fn artifact_view_show(url: String, bounds: Bounds, app: AppHandle, sta
     let builder = builder.data_directory(state.data_dir.join("artifact-view"));
     #[cfg(target_os = "macos")]
     let _ = &state;
-    window
+    let view = window
         .add_child(builder, LogicalPosition::new(bounds.x, bounds.y), LogicalSize::new(bounds.width, bounds.height))
         .map_err(|e| DesktopError::io(e.to_string()))?;
-    Ok(())
+    zoom(&view, bounds)
 }
 
 /// Follows the panel as it moves or changes size.
@@ -144,6 +158,16 @@ mod tests {
         ] {
             assert!(artifact_url(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn bounds_take_an_optional_zoom_within_range() {
+        let bounds = |zoom: serde_json::Value| serde_json::from_value::<Bounds>(serde_json::json!({ "x": 10.0, "y": 20.0, "width": 300.0, "height": 400.0, "zoom": zoom }));
+        let plain: Bounds = serde_json::from_value(serde_json::json!({ "x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0 })).unwrap();
+        assert!(plain.zoom.is_none() && plain.checked().is_ok());
+        assert!(bounds(serde_json::json!(1.25)).unwrap().checked().is_ok());
+        assert!(bounds(serde_json::json!(0.1)).unwrap().checked().is_err());
+        assert!(bounds(serde_json::json!(9.0)).unwrap().checked().is_err());
     }
 
     #[test]

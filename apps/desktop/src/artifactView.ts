@@ -8,6 +8,7 @@
 import { useSyncExternalStore } from "react";
 import { api } from "./ipc";
 import { IS_REMOTE } from "./remote/mode";
+import { zoomLevel } from "./zoom";
 
 /** A Claude artifact's page. */
 export const ARTIFACT_URL = /^https:\/\/claude\.ai\/(?:code\/)?artifact\/([\w-]+)/i;
@@ -107,8 +108,17 @@ function inOrder<T>(work: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/**
+ * The panel's place in the window's own points. The page's CSS pixels are
+ * that many points times the zoom, and the artifact takes the same zoom so it
+ * reads at the size of everything around it.
+ */
+export function windowBounds(bounds: ViewBounds, zoom: number): ViewBounds & { zoom: number } {
+  return { x: bounds.x * zoom, y: bounds.y * zoom, width: bounds.width * zoom, height: bounds.height * zoom, zoom };
+}
+
 export const nativeView = {
-  show: (url: string, bounds: ViewBounds) => inOrder(() => api.artifactViewShow(url, bounds)),
-  follow: (bounds: ViewBounds) => inOrder(() => api.artifactViewBounds(bounds)),
+  show: (url: string, bounds: ViewBounds) => inOrder(() => api.artifactViewShow(url, windowBounds(bounds, zoomLevel()))),
+  follow: (bounds: ViewBounds) => inOrder(() => api.artifactViewBounds(windowBounds(bounds, zoomLevel()))),
   hide: () => inOrder(() => api.artifactViewHide()),
 };

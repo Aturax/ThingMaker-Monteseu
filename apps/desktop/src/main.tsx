@@ -4,6 +4,7 @@ import { App } from "./App";
 import { CrewWidget } from "./components/CrewWidget";
 import "./styles.css";
 import { IS_REMOTE } from "./remote/mode";
+import { restoreZoom } from "./zoom";
 
 // Platform styles (scrollbars, fonts, the phone's drawer) key off this attribute.
 if (/Windows/i.test(navigator.userAgent)) document.documentElement.dataset.platform = "windows";
@@ -23,6 +24,8 @@ if (!container) {
 // The crew widget is a second window of this bundle (crew.rs): it shows the
 // digest the main window publishes and holds no sessions of its own.
 const label = (window as unknown as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } }).__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
+// The main window opens at the zoom it was left at; the widget keeps its own size.
+if (!IS_REMOTE && label !== "crew") restoreZoom();
 createRoot(container).render(
   <React.StrictMode>
     {!IS_REMOTE && label === "crew" ? <CrewWidget /> : <App />}

@@ -8,6 +8,7 @@ import { WorkspaceView } from "./components/WorkspaceView";
 import { SessionPanel } from "./components/SessionPanel";
 import { OfficePane } from "./components/OfficePane";
 import { ArtifactPanel } from "./components/ArtifactPanel";
+import { ZoomIndicator } from "./components/ZoomIndicator";
 import { UpdatePrompt } from "./components/AppUpdate";
 import { StartingPanel } from "./components/StartingPanel";
 import { SignInPanel } from "./components/SignInPanel";
@@ -71,6 +72,12 @@ function WelcomeCard() {
           <dd>{t("switch sessions")}</dd>
           <dt>{MOD_KEY}B</dt>
           <dd>{t("toggle sidebar")}</dd>
+          {!IS_REMOTE && (
+            <>
+              <dt>{MOD_KEY}+ / −</dt>
+              <dd>{t("zoom in or out ({key} goes back to 100%)", { key: `${MOD_KEY}0` })}</dd>
+            </>
+          )}
         </dl>
         <p className="small muted">
           {executionBefore}
@@ -201,6 +208,12 @@ export function App() {
           <ErrorBoundary label={t("top bar")}>
             <TopBar />
           </ErrorBoundary>
+          {/* Under the top bar, beside the conversation: the artifact panel is a native view and would cover anything over it. */}
+          {!IS_REMOTE && (
+            <div className="zoom-anchor">
+              <ZoomIndicator />
+            </div>
+          )}
           {error && (
             <div className="banner banner-error" role="alert">
               <strong>{error.code}</strong> {error.message}
