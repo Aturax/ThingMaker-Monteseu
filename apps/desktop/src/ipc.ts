@@ -24,6 +24,10 @@ import {
   type UrDecision,
   type UrPullRequest,
   type LocalPullEvent,
+  type LocalImagesInstallEvent,
+  type LocalImagesPullEvent,
+  type LocalImagesStatus,
+  type LocalImagesTry,
   type AccountView,
   type LocalStatus,
   type UrSeatRecord,
@@ -477,6 +481,24 @@ export const api = {
   localDelete: (name: string) => call<void>(COMMANDS.localDelete, { name }),
   localAllowLoopback: () => call<boolean>(COMMANDS.localAllowLoopback),
   localSetWindow: (name: string, tokens: number) => call<void>(COMMANDS.localSetWindow, { name, tokens }),
+  localImagesStatus: () => call<LocalImagesStatus>(COMMANDS.localImagesStatus),
+  /** Installs the image engine, streaming its steps. Resolves when the install has started. */
+  localImagesInstall: (onEvent: (event: LocalImagesInstallEvent) => void) => {
+    const channel = new Channel<LocalImagesInstallEvent>();
+    channel.onmessage = onEvent;
+    return call<void>(COMMANDS.localImagesInstall, { onEvent: channel });
+  },
+  localImagesInstallCancel: () => call<boolean>(COMMANDS.localImagesInstallCancel),
+  /** Downloads an image model by its id (`flux2-klein-4b`), streaming progress. Resolves when the download has started. */
+  localImagesPull: (id: string, onEvent: (event: LocalImagesPullEvent) => void) => {
+    const channel = new Channel<LocalImagesPullEvent>();
+    channel.onmessage = onEvent;
+    return call<void>(COMMANDS.localImagesPull, { id, onEvent: channel });
+  },
+  localImagesPullCancel: (id: string) => call<boolean>(COMMANDS.localImagesPullCancel, { id }),
+  localImagesDelete: (id: string) => call<void>(COMMANDS.localImagesDelete, { id }),
+  /** Makes one small test picture with an installed model; resolves when it is done (tens of seconds). */
+  localImagesTry: (id: string, prompt: string) => call<LocalImagesTry>(COMMANDS.localImagesTry, { id, prompt }),
   providerVersions: (askLatest: boolean) => call<ProviderVersion[]>(COMMANDS.providerVersions, { askLatest }),
   providerUpdate: (provider: Provider) => call<ProviderUpdateResult>(COMMANDS.providerUpdate, { provider }),
   providerInstall: (provider: Provider) => call<string>(COMMANDS.providerInstall, { provider }),

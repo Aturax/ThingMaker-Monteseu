@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { MemberResourceCatalog, MemberResourceEntry, WorkerSlot } from "@thingmaker/contracts";
+import { LOCAL_IMAGES_CONNECTION, type MemberResourceCatalog, type MemberResourceEntry, type WorkerSlot } from "@thingmaker/contracts";
 
 vi.mock("./ipc", () => ({ api: { memberResources: vi.fn(), importedSkillsSetup: vi.fn() } }));
 import { api } from "./ipc";
@@ -22,7 +22,22 @@ function Editor({ worker = initial }: { worker?: WorkerSlot }) {
 }
 beforeEach(() => {
   vi.mocked(api.memberResources).mockReset().mockResolvedValue(catalog);
-  useStore.setState({ workspaces: [{ id: "project", displayPath: "My project", canonicalRoot: "/project" }] } as never);
+  useStore.setState({ workspaces: [{ id: "project", displayPath: "My project", canonicalRoot: "/project" }], providerModels: {} } as never);
+});
+
+it("keeps Local images on when an agent's selection becomes custom, once pictures can be made here", async () => {
+  const flux = { id: "@image/flux2-klein-4b", name: "FLUX.2 [klein] 4B", description: "Image · 4.6 GB · Apache 2.0", needsCredits: false, efforts: [], inputImage: true, isDefault: false };
+  useStore.setState({ providerModels: { local: [flux] } } as never);
+  render(<Editor />);
+  expect(screen.getByText(/Includes Local images/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Resource mode"), { target: { value: "custom" } });
+  expect(latest.resources).toEqual({ skills: [], mcps: [LOCAL_IMAGES_CONNECTION] });
+  cleanup();
+  // A local agent's own model fills the memory: it is ticked only by hand.
+  render(<Editor worker={{ ...initial, provider: "local", model: "@agent/gemma" }} />);
+  expect(screen.queryByText(/Includes Local images/)).toBeNull();
+  fireEvent.change(screen.getByLabelText("Resource mode"), { target: { value: "custom" } });
+  expect(latest.resources).toEqual({ skills: [], mcps: [] });
 });
 afterEach(cleanup);
 

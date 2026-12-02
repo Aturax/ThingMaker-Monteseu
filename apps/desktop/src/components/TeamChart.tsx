@@ -6,12 +6,13 @@
  * hands both back.
  */
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { DEFAULT_AGENT_CHAT, ORCHESTRATOR_PROVIDERS, PROVIDERS, PROVIDER_LABELS, WORKER_CAPABILITIES, withAgentChat, type AgentChat, type Combo, type OrchestratorChoice, type Provider, type ProviderModel, type WorkerSlot } from "@thingmaker/contracts";
+import { DEFAULT_AGENT_CHAT, ORCHESTRATOR_PROVIDERS, PROVIDERS, PROVIDER_LABELS, WORKER_CAPABILITIES, isLocalImageModel, withAgentChat, type AgentChat, type Combo, type OrchestratorChoice, type Provider, type ProviderModel, type WorkerSlot } from "@thingmaker/contracts";
 import { api } from "../ipc";
 import { useStore } from "../store";
 import { MemberResources } from "./MemberResources";
 import { workerFromPreset, type HelperPreset } from "../team";
-import { ROLE_IDS, modelName, roleEffort, roleOf, roleWorker, suggestModel, usableProviders, withRole, type Catalogs, type RoleId } from "../teamRoles";
+import { ROLE_IDS, localArtistWorker, localImageModel, modelName, onModel, roleEffort, roleOf, roleWorker, suggestModel, usableProviders, withRole, type Catalogs, type RoleId } from "../teamRoles";
+import { localFacts, localKindLabel, localKindNote } from "../localModels";
 import { ProviderLogo } from "./ProviderLogo";
 import { IconAgents, IconBolt, IconCode, IconDoc, IconExport, IconEyeCheck, IconPalette, IconPlus, IconSearch, IconX } from "./icons";
 import { CatalogExport } from "./CatalogExport";
@@ -36,6 +37,7 @@ export function roleLabel(role: RoleId | null): string {
 }
 
 function roleDoes(role: RoleId | null, worker: WorkerSlot): string {
+  if (isLocalImageModel(worker.model)) return t("makes pictures");
   switch (role) {
     case "coder":
       return t("writes code");
@@ -67,6 +69,17 @@ export function RoleIcon({ role, size = 13 }: { role: RoleId | null; size?: numb
     default:
       return <IconAgents size={size} />;
   }
+}
+
+/** What a helper is, as its tag on the chart: its role, or Image when it is on a local image model. */
+function HelperTag({ worker, role }: { worker: Pick<WorkerSlot, "model">; role: RoleId | null }) {
+  const image = isLocalImageModel(worker.model);
+  return (
+    <span className="chart-role-tag">
+      {image ? <IconPalette size={12} /> : <RoleIcon role={role} size={12} />}
+      {image ? localKindLabel("image") : roleLabel(role)}
+    </span>
+  );
 }
 
 /** The role names a new helper takes, in the interface language. */
@@ -165,6 +178,7 @@ function ModelPicker({
   onPick,
   onCancel,
   onPreset,
+  onArtist,
 }: {
   picking: Picking;
   catalogs: Catalogs;
@@ -176,6 +190,7 @@ function ModelPicker({
   onPick: (provider: Provider, model: ProviderModel | undefined) => void;
   onCancel: () => void;
   onPreset: (preset: HelperPreset) => void;
+  onArtist: (model: ProviderModel) => void;
 }) {
   const providers = picking.kind === "lead" ? ORCHESTRATOR_PROVIDERS : PROVIDERS;
   const suggested = role ? suggestModel(role, catalogs, usable, lead) : null;
@@ -190,7 +205,7 @@ function ModelPicker({
           {t("Cancel")}
         </button>
       </header>
-      {picking.kind === "add" && <HelperPresets catalogs={catalogs} onPick={onPreset} usable={usable} />}
+      {picking.kind === "add" && <HelperPresets catalogs={catalogs} onArtist={onArtist} onPick={onPreset} usable={usable} />}
       {picking.kind === "add" && (
         <div aria-label={t("What it does")} className="chart-roles" role="group">
           {ROLE_IDS.map((id) => (
@@ -206,27 +221,32 @@ function ModelPicker({
           // A local lead only hires local helpers, so its work stays on this computer.
           const privateLead = picking.kind !== "lead" && lead === "local" && provider !== "local";
           const ready = usable.includes(provider) && !privateLead;
-          // Leads and helpers run as agents; a local model that only chats is not offered.
-          const catalog = (catalogs[provider] ?? []).filter((model) => provider !== "local" || model.id.startsWith("@agent/"));
+          // Leads and helpers run as agents; a local model that only chats is
+          // not offered. A local image model may be a helper, never the lead,
+          // and it needs no Ollama: it is ready whenever it is installed.
+          const catalog = (catalogs[provider] ?? []).filter((model) => provider !== "local" || model.id.startsWith("@agent/") || (picking.kind !== "lead" && isLocalImageModel(model.id)));
           const options: Array<ProviderModel | undefined> = catalog.length > 0 ? catalog : provider === "local" ? [] : [undefined];
+          const images = provider === "local" && catalog.some((model) => isLocalImageModel(model.id));
           return (
             <div className="chart-picker-col" key={provider}>
               <div className="chart-picker-provider">
                 <ProviderLogo provider={provider} size={18} />
                 {PROVIDER_LABELS[provider]}
                 {privateLead ? <span className="chip small">{t("not with a local lead")}</span> : !ready && <span className="chip small chip-warn">{provider === "local" ? t("Ollama is not running") : t("not signed in")}</span>}
-                {provider === "local" && ready && <span className="chip small chip-private">{t("free")}</span>}
+                {provider === "local" && (ready || images) && <span className="chip small chip-private">{t("free")}</span>}
               </div>
               {options.map((model) => {
                 const isCurrent = current?.provider === provider && (current.model ?? undefined) === model?.id;
                 const isSuggested = !isCurrent && suggested?.provider === provider && suggested.model?.id === model?.id;
                 const efforts = model?.efforts ?? [];
+                const image = isLocalImageModel(model?.id);
+                const on = image || ready;
                 return (
                   <button
-                    aria-disabled={!ready}
-                    className={`chart-pick ${isCurrent ? "current" : ""} ${ready ? "" : "off"}`}
+                    aria-disabled={!on}
+                    className={`chart-pick ${isCurrent ? "current" : ""} ${on ? "" : "off"}`}
                     key={model?.id ?? "default"}
-                    onClick={() => ready && onPick(provider, model)}
+                    onClick={() => on && onPick(provider, model)}
                     title={model?.description}
                     type="button"
                   >
@@ -236,11 +256,19 @@ function ModelPicker({
                       {isSuggested && <span className="chart-badge suggested">{t("suggested")}</span>}
                       {model?.needsCredits && <span className="chart-badge credits">{t("credits")}</span>}
                     </span>
-                    <span className="small muted">{efforts.length > 1 ? t("effort {low} to {high}", { low: efforts[0] ?? "", high: efforts[efforts.length - 1] ?? "" }) : t("the account's choice")}</span>
+                    <span className="small muted">
+                      {image
+                        ? [localKindLabel("image"), localFacts(model?.description)].filter(Boolean).join(" · ")
+                        : efforts.length > 1
+                          ? t("effort {low} to {high}", { low: efforts[0] ?? "", high: efforts[efforts.length - 1] ?? "" })
+                          : t("the account's choice")}
+                    </span>
                   </button>
                 );
               })}
-              {provider === "local" && options.length === 0 && ready && <span className="small muted">{t("No installed model can use tools. Get one in Providers.")}</span>}
+              {provider === "local" && options.length === 0 && ready && (
+                <span className="small muted">{picking.kind === "lead" ? t("No installed model can use tools. Get one in Providers.") : t("No installed model can use tools or make pictures. Get one in Providers.")}</span>
+              )}
             </div>
           );
         })}
@@ -249,12 +277,17 @@ function ModelPicker({
   );
 }
 
-/** The saved helpers, first in "Add a helper": one click adds one as it was saved. */
-function HelperPresets({ catalogs, usable, onPick }: { catalogs: Catalogs; usable: Provider[]; onPick: (preset: HelperPreset) => void }) {
+/**
+ * The saved helpers, first in "Add a helper": one click adds one as it was
+ * saved. The built-in Local Artist leads them whenever a local image model
+ * is installed.
+ */
+function HelperPresets({ catalogs, usable, onPick, onArtist }: { catalogs: Catalogs; usable: Provider[]; onPick: (preset: HelperPreset) => void; onArtist: (model: ProviderModel) => void }) {
   const presets = useStore((s) => s.helperPresets);
   const deleteHelperPreset = useStore((s) => s.deleteHelperPreset);
   const [exporting, setExporting] = useState<HelperPreset | null>(null);
-  if (presets.length === 0) return null;
+  const artist = localImageModel(catalogs);
+  if (presets.length === 0 && !artist) return null;
   const remove = async (preset: HelperPreset) => {
     const confirmed = await api.confirmDialog({
       title: t("Delete the helper preset “{name}”?", { name: preset.name }),
@@ -269,28 +302,42 @@ function HelperPresets({ catalogs, usable, onPick }: { catalogs: Catalogs; usabl
     <div aria-label={t("Helper presets")} className="chart-presets" role="group">
       <span className="chart-presets-cap">{t("Helper presets")}</span>
       <div className="chart-presets-grid">
+        {artist && (
+          <div className="chart-preset">
+            <button aria-label={`${t("Local Artist")} · ${artist.name} · ${t("free")}`} className="chart-pick" onClick={() => onArtist(artist)} title={localKindNote("image")} type="button">
+              <span className="chart-pick-name">
+                <ProviderLogo provider="local" size={16} />
+                {t("Local Artist")}
+                <span className="chip small chip-private">{t("free")}</span>
+              </span>
+              <span className="small muted">{artist.name}</span>
+              <span className="chart-tags-row">
+                <HelperTag role={null} worker={{ model: artist.id }} />
+              </span>
+            </button>
+          </div>
+        )}
         {presets.map((preset) => {
           const { worker } = preset;
-          const ready = usable.includes(worker.provider);
+          // A preset on a local image model needs that model, not Ollama.
+          const image = isLocalImageModel(worker.model);
+          const ready = image ? Boolean(catalogs.local?.some((model) => model.id === worker.model)) : usable.includes(worker.provider);
           const role = roleOf(worker);
           const model = modelName(catalogs, worker.provider, worker.model) ?? t("Account default");
           return (
             <div className="chart-preset" key={preset.id}>
-              <button aria-disabled={!ready} aria-label={`${preset.name} · ${model}${worker.effort ? ` · ${worker.effort}` : ""} · ${roleLabel(role)}`} className={`chart-pick ${ready ? "" : "off"}`} onClick={() => ready && onPick(preset)} title={worker.prompt ?? worker.note} type="button">
+              <button aria-disabled={!ready} aria-label={`${preset.name} · ${model}${worker.effort ? ` · ${worker.effort}` : ""} · ${image ? localKindLabel("image") : roleLabel(role)}`} className={`chart-pick ${ready ? "" : "off"}`} onClick={() => ready && onPick(preset)} title={worker.prompt ?? worker.note} type="button">
                 <span className="chart-pick-name">
                   <ProviderLogo provider={worker.provider} size={16} />
                   {preset.name}
-                  {!ready && <span className="chip small chip-warn">{t("not signed in")}</span>}
+                  {!ready && <span className="chip small chip-warn">{image ? t("not downloaded") : t("not signed in")}</span>}
                 </span>
                 <span className="small muted">
                   {model}
                   {worker.effort ? ` · ${worker.effort}` : ""}
                 </span>
                 <span className="chart-tags-row">
-                  <span className="chart-role-tag">
-                    <RoleIcon role={role} size={12} />
-                    {roleLabel(role)}
-                  </span>
+                  <HelperTag role={role} worker={worker} />
                   {worker.prompt && (
                     <span className="chart-role-tag">
                       <IconDoc size={12} />
@@ -408,6 +455,8 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
 
   const hintFor = (worker: WorkerSlot): string | null => {
     if (orchestrator.provider === "local" && worker.provider !== "local") return t("A local lead does not hire it: its work would leave this computer");
+    // A local image model needs no Ollama, only its own download.
+    if (isLocalImageModel(worker.model)) return catalogs.local && !findModel(catalogs, "local", worker.model) ? t("This image model is not downloaded. Get it in Providers.") : null;
     if (!usable.includes(worker.provider)) return worker.provider === "local" ? t("Ollama is not running") : t("{provider} is not signed in", { provider: PROVIDER_LABELS[worker.provider] });
     if (quotas[worker.provider]?.status === "rejected") return t("{provider} is out of quota", { provider: PROVIDER_LABELS[worker.provider] });
     if (worker.model && (catalogs[worker.provider]?.length ?? 0) > 0 && !findModel(catalogs, worker.provider, worker.model)) return t("Not in {provider}'s model list now", { provider: PROVIDER_LABELS[worker.provider] });
@@ -426,18 +475,22 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
       onChange({ provider, ...(provider === "local" && orchestrator.resources ? { resources: orchestrator.resources } : {}), ...(model ? { model: model.id } : {}), ...(effort ? { effort } : {}) }, combo);
       setSelected("lead");
     } else if (picking.kind === "add") {
-      const worker = roleWorker(pickRole, provider, model, workers.map((entry) => entry.name), roleLabel(pickRole));
+      // An image model only makes pictures, whatever role was picked: it joins as a Local Artist.
+      const taken = workers.map((entry) => entry.name);
+      const worker = model && isLocalImageModel(model.id) ? localArtistWorker(model.id, taken, t("Local Artist")) : roleWorker(pickRole, provider, model, taken, roleLabel(pickRole));
       setWorkers([...workers, worker]);
       setSelected(workers.length);
     } else {
       const worker = workers[picking.index];
-      if (worker) {
-        const { model: _model, effort: _effort, ...rest } = worker;
-        const effort = worker.effort && model?.efforts.includes(worker.effort) ? worker.effort : roleEffort(roleOf(worker), model);
-        setWorker(picking.index, { ...rest, provider, ...(model ? { model: model.id } : {}), ...(effort ? { effort } : {}) });
-      }
+      if (worker) setWorker(picking.index, onModel(worker, provider, model));
       setSelected(picking.index);
     }
+    setPicking(null);
+  };
+
+  const addArtist = (model: ProviderModel) => {
+    setWorkers([...workers, localArtistWorker(model.id, workers.map((entry) => entry.name), t("Local Artist"))]);
+    setSelected(workers.length);
     setPicking(null);
   };
 
@@ -521,10 +574,7 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
                   </span>
                 </span>
                 <span className="chart-tags-row">
-                  <span className="chart-role-tag">
-                    <RoleIcon role={role} size={12} />
-                    {roleLabel(role)}
-                  </span>
+                  <HelperTag role={role} worker={worker} />
                   {worker.prompt && (
                     <span className="chart-role-tag" title={worker.prompt}>
                       <IconDoc size={12} />
@@ -532,7 +582,7 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
                     </span>
                   )}
                 </span>
-                <EffortBar effort={worker.effort} model={model} />
+                {!isLocalImageModel(worker.model) && <EffortBar effort={worker.effort} model={model} />}
                 {hint && <span className="chart-hint">{hint}</span>}
               </button>
             );
@@ -558,6 +608,7 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
           catalogs={catalogs}
           current={pickingCurrent}
           lead={orchestrator.provider}
+          onArtist={addArtist}
           onCancel={() => setPicking(null)}
           onPick={pick}
           onPreset={addPreset}
@@ -615,29 +666,39 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
               {t("Model")}
               <ModelButton name={modelName(catalogs, selectedWorker.provider, selectedWorker.model) ?? t("Account default")} onClick={() => setPicking({ kind: "worker", index: selected })} provider={selectedWorker.provider} />
             </div>
+            {isLocalImageModel(selectedWorker.model) ? (
+              // An image model has no effort, and no role but making pictures.
+              <div className="field">
+                {localKindLabel("image")}
+                <span className="small muted">{localKindNote("image")}</span>
+              </div>
+            ) : (
+              <div className="field">
+                {t("Effort")}
+                <EffortSwitch
+                  model={findModel(catalogs, selectedWorker.provider, selectedWorker.model)}
+                  onChange={(effort) => {
+                    const { effort: _effort, ...rest } = selectedWorker;
+                    setWorker(selected, { ...rest, ...(effort ? { effort } : {}) });
+                  }}
+                  value={selectedWorker.effort}
+                />
+              </div>
+            )}
+          </div>
+          {!isLocalImageModel(selectedWorker.model) && (
             <div className="field">
-              {t("Effort")}
-              <EffortSwitch
-                model={findModel(catalogs, selectedWorker.provider, selectedWorker.model)}
-                onChange={(effort) => {
-                  const { effort: _effort, ...rest } = selectedWorker;
-                  setWorker(selected, { ...rest, ...(effort ? { effort } : {}) });
-                }}
-                value={selectedWorker.effort}
-              />
+              {t("What it does")}
+              <div className="chart-roles" role="group">
+                {ROLE_IDS.map((id) => (
+                  <button aria-pressed={roleOf(selectedWorker) === id} className={`chart-role ${roleOf(selectedWorker) === id ? "on" : ""}`} key={id} onClick={() => setWorker(selected, withRole(selectedWorker, id))} type="button">
+                    <RoleIcon role={id} />
+                    {roleLabel(id)}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
-          <div className="field">
-            {t("What it does")}
-            <div className="chart-roles" role="group">
-              {ROLE_IDS.map((id) => (
-                <button aria-pressed={roleOf(selectedWorker) === id} className={`chart-role ${roleOf(selectedWorker) === id ? "on" : ""}`} key={id} onClick={() => setWorker(selected, withRole(selectedWorker, id))} type="button">
-                  <RoleIcon role={id} />
-                  {roleLabel(id)}
-                </button>
-              ))}
-            </div>
-          </div>
+          )}
           <label className="field">
             {t("When to use it")}
             <input

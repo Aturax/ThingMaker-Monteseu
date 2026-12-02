@@ -54,7 +54,7 @@ import type {
   ProviderVersion,
   TurnPhase,
 } from "@thingmaker/contracts";
-import { EMPTY_COMBO, JOB_EVENT, TEAM_CHAT_EVENT, type TeamChatView, ULTRA_REVIEW_EVENT, type UltraReview, type UrDecision, type UrStartRequest, SESSION_TITLE_EVENT, type SessionTitleChange, ODYSSEY_STATE_NOTE, PROVIDERS, PROVIDER_LABELS, BIGTHING_EVENT, asConfigOptions, ACCOUNT_PROVIDERS, isEffortOption, isRetiredModel, localAgentHarness, parseLocalModel, type LocalSessionSetup, type AccountView, type Combo, type JobView, type ProviderModel, type BigThingEvent, type BigThingRuntime, type NestedReport, type TeamPreset, type RenameReport, type WipeReport, type WorkerSlot } from "@thingmaker/contracts";
+import { EMPTY_COMBO, JOB_EVENT, TEAM_CHAT_EVENT, type TeamChatView, ULTRA_REVIEW_EVENT, type UltraReview, type UrDecision, type UrStartRequest, SESSION_TITLE_EVENT, type SessionTitleChange, ODYSSEY_STATE_NOTE, PROVIDERS, PROVIDER_LABELS, BIGTHING_EVENT, asConfigOptions, ACCOUNT_PROVIDERS, isEffortOption, isRetiredModel, isLocalImageModel, localAgentHarness, parseLocalModel, type LocalSessionSetup, type AccountView, type Combo, type JobView, type ProviderModel, type BigThingEvent, type BigThingRuntime, type NestedReport, type TeamPreset, type RenameReport, type WipeReport, type WorkerSlot } from "@thingmaker/contracts";
 import { isLocalChat } from "./localModels";
 import { HANDOFF_SPLIT, handoffBrief, hasConversation, helperPresetFrom, newPreset, readHelperPresets, readPresets, uniqueName, upsertHelperPreset, upsertJob, upsertPreset, withoutHandoff, type HelperPreset } from "./team";
 import { copiesItself, forkBranch, forkTitle, type ForkPoint } from "./fork";
@@ -1290,6 +1290,9 @@ export function switchesSession(session: { snapshot: Parameters<typeof isLocalCh
       return active.size !== desired.size || [...active].some((id) => !desired.has(id));
     });
   }
+  // An image session runs as a chat does, on its one image model: any other
+  // model, image or not, starts a new session.
+  if (isLocalImageModel(session?.localSetup?.model) || isLocalImageModel(pending.model)) return pending.model !== session?.localSetup?.model;
   return parseLocalModel(pending.model).kind !== (isLocalChat(snapshot) ? "chat" : "agent");
 }
 
@@ -3451,16 +3454,17 @@ export const useStore = create<State>((set, get) => ({
     const fromAgentSessionId = session.snapshot.agentSessionId;
     const title = sessionTitle(session);
     const team = get().teams[sessionId];
-    // Nothing said yet: nothing to hand off. The session simply starts on
-    // the chosen provider with the person's message.
-    const fresh = !hasConversation(session.projection.cards) && !get().sideBrief[sessionId]
-      && !sessionContinuation(session, get().continuations);
     const provider = PROVIDER_LABELS[pending.provider];
     // The model the chip shows when none was picked: the provider's default,
     // else its first. Local Models has no account default to fall back on.
     const catalog = get().providerModels[pending.provider] ?? [];
     const shownModel = pending.model ?? (catalog.find((entry) => entry.isDefault) ?? catalog[0])?.id;
     const model = pending.provider === "local" ? shownModel : pending.model;
+    // Nothing said yet: nothing to hand off. The session simply starts on
+    // the chosen provider with the person's message. An image model draws
+    // its whole prompt, so it gets the message alone too.
+    const fresh = isLocalImageModel(model) || (!hasConversation(session.projection.cards) && !get().sideBrief[sessionId]
+      && !sessionContinuation(session, get().continuations));
     leaderContinuations.add(sessionId);
     let target: SessionHandle | null = null;
     let submitStarted = false;

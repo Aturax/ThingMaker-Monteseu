@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { PROVIDER_LABELS, localAgentHarness, localModelId, parseLocalModel } from "@thingmaker/contracts";
+import { LOCAL_IMAGES_CONNECTION, PROVIDER_LABELS, isLocalImageModel, localAgentHarness, localModelId, parseLocalModel } from "@thingmaker/contracts";
 import type { ImportedSkillsProvider, ImportedSkillsStatus, MemberResourceCatalog, MemberResourceSelection, WorkerSlot } from "@thingmaker/contracts";
 import { api } from "../ipc";
 import { referencedSkills, resourceGroupLabel, storedSelection } from "../memberResourceDependencies";
@@ -57,12 +57,18 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
   const localHarness = worker.provider === "local" ? localAgentHarness(worker.model) : undefined;
   const models = useStore((s) => s.providerModels.local);
   const loadModels = useStore((s) => s.loadProviderModels);
-  useEffect(() => {
-    if (localHarness && !models) void loadModels("local");
-  }, [localHarness, models, loadModels]);
   const harness = localHarness ?? worker.provider;
   const supported = harness === "claude" || harness === "codex";
   const custom = worker.resources !== undefined;
+  // Local Models' list says whether pictures can be made here: it holds the
+  // installed image models once image generation is set up.
+  useEffect(() => {
+    if ((localHarness || supported) && !models) void loadModels("local");
+  }, [localHarness, supported, models, loadModels]);
+  const images = models?.some((model) => isLocalImageModel(model.id)) ?? false;
+  // A local agent's own model already fills this computer's memory: it gets
+  // Local images only when ticked.
+  const imagesByDefault = images && supported && !localHarness;
 
   useEffect(() => {
     if (!supported || !custom) return;
@@ -78,6 +84,13 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
   }, [workspaceId, refresh, supported, custom, account, harness, localHarness]);
 
   if (!supported && !custom) return null;
+  // Custom starts with Local images ticked where it is on by default, asked
+  // first when the list of local models has not arrived yet.
+  const startCustom = async () => {
+    const list = models ?? await loadModels("local");
+    const on = supported && !localHarness && list.some((model) => isLocalImageModel(model.id));
+    patch({ skills: [], mcps: on ? [LOCAL_IMAGES_CONNECTION] : [] });
+  };
   const inherit = () => {
     const { resources: _resources, ...rest } = worker;
     onChange(rest);
@@ -109,12 +122,13 @@ export function MemberResources({ worker, onChange, initialWorkspace = "" }: { i
             .map((id) => <option key={id} value={id}>{id === "codex" ? "Codex" : "Claude Code"}</option>)}
         </select></label>}
         <strong>{t("Skills and connections")}</strong>
-        <select className="input" aria-label={t("Resource mode")} value={custom ? "custom" : "inherit"} onChange={(event) => event.target.value === "inherit" ? inherit() : patch({ skills: [], mcps: [] })}>
+        <select className="input" aria-label={t("Resource mode")} value={custom ? "custom" : "inherit"} onChange={(event) => event.target.value === "inherit" ? inherit() : void startCustom()}>
           <option value="inherit">{t("Inherit configuration")}</option>
           <option value="custom" disabled={!supported}>{t("Custom selection")}</option>
         </select>
       </div>
       {!supported && <p role="alert">{t("This selection requires Claude Code or Codex. Restore inherited configuration to use another provider.")}</p>}
+      {imagesByDefault && !custom && <p className="small muted">{t("Includes Local images: this agent can make pictures on this computer. To leave it out, choose Custom selection and untick it.")}</p>}
       {custom && supported && <>
         <p className="small muted">{t("Only checked resources are available to this member. An empty selection enables none. The internal team connection stays available.")}</p>
         <label className="field">{t("Preview project")}

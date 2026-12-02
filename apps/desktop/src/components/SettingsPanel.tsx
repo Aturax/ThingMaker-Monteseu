@@ -11,6 +11,7 @@ import {
   CLAUDE_ORCHESTRATOR_MODEL,
   PROVIDER_LABELS,
   PROVIDERS,
+  isLocalImageModel,
   type CleanupCandidate,
   type ClaudeModelChoice,
   type KeepAwakeStatus,
@@ -289,7 +290,7 @@ function ChatTab({ settings, update }: TabProps) {
   const suggestionChoices: Choice<string>[] = [{ value: "", label: t("Off") }];
   for (const provider of ready) {
     for (const model of catalogs[provider] ?? []) {
-      if (provider === "local" && model.id.startsWith("@agent/")) continue;
+      if (provider === "local" && (model.id.startsWith("@agent/") || isLocalImageModel(model.id))) continue;
       suggestionChoices.push({ value: `${provider}::${model.id}`, label: `${PROVIDER_LABELS[provider]} · ${model.name}`, ...(model.needsCredits ? { hint: t("uses credits") } : {}) });
     }
   }

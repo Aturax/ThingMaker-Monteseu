@@ -190,7 +190,8 @@ export const ORCHESTRATOR_PROVIDERS: readonly Provider[] = ["claude", "codex", "
 export type AccountView = { id: string; provider: Provider; label: string; isDefault: boolean; active: boolean; conflicts?: string[]; auth?: ProviderAuthStatus };
 export const ACCOUNT_PROVIDERS: readonly Provider[] = ["claude", "codex", "gemini"] as const;
 
-export type LocalKind = "chat" | "agent";
+/** `image` is a local image model (`@image/<id>`): it makes pictures, it does not talk or use tools. */
+export type LocalKind = "chat" | "agent" | "image";
 
 /**
  * Older generations kept out of the pickers: Anthropic's 4.x models (from
@@ -207,6 +208,7 @@ export function isRetiredModel(provider: Provider, model: { id: string; name: st
 }
 export function parseLocalModel(id: string | undefined): { kind: LocalKind; name: string } {
   if (!id) return { kind: "chat", name: "" };
+  if (id.startsWith("@image/")) return { kind: "image", name: id.slice("@image/".length) };
   if (id.startsWith("@agent/@codex/")) return { kind: "agent", name: id.slice("@agent/@codex/".length) };
   if (id.startsWith("@agent/")) return { kind: "agent", name: id.slice("@agent/".length) };
   return { kind: "chat", name: id.startsWith("@chat/") ? id.slice("@chat/".length) : id };
@@ -260,6 +262,81 @@ export type LocalPullEvent =
   | { kind: "done" }
   | { kind: "cancelled" }
   | { kind: "failed"; message: string };
+
+/**
+ * Local Image Generation: image models that run on this computer through
+ * MFLUX (Macs with Apple silicon). Apart from Ollama: neither needs the
+ * other. A session or helper on one has the model id `@image/<id>`; each
+ * prompt is one picture to make, saved in the workspace.
+ */
+export const LOCAL_IMAGE_PREFIX = "@image/";
+/**
+ * The built-in Local images connection in Skills and connections: a
+ * `generate_image` tool on the local image models. Every Claude Code and
+ * Codex session that inherits its setup has it once image generation is set
+ * up; a custom selection has it when ticked.
+ */
+export const LOCAL_IMAGES_CONNECTION = "mcp:builtin:local-images";
+export function isLocalImageModel(id: string | undefined | null): boolean {
+  return !!id && id.startsWith(LOCAL_IMAGE_PREFIX);
+}
+/** One model of the built-in list (never fetched), with its state on this computer. */
+export type LocalImageModel = {
+  /** `flux2-klein-4b`; the model id is `@image/flux2-klein-4b`. */
+  id: string;
+  /** "FLUX.2 [klein] 4B". */
+  name: string;
+  /** What it is good at, one line. */
+  purpose: string;
+  /** Download size. */
+  sizeBytes: number;
+  /** "Apache 2.0", "FLUX Non-Commercial". */
+  license: string;
+  /** Whether its license allows commercial use of the pictures. */
+  commercial: boolean;
+  /** Whether it can start from reference images (edits). */
+  references: boolean;
+  /** Whether it fits this computer's memory; absent when memory is unknown. */
+  fit?: LocalFit | null;
+  installed: boolean;
+  /** Bytes already on disk from an unfinished download. */
+  partialBytes: number;
+  /** Whether a download of it is running now. */
+  downloading: boolean;
+};
+export type LocalImagesStatus = {
+  /** Whether this computer can run image models at all (macOS on Apple silicon). */
+  supported: boolean;
+  /** Why not, when unsupported. */
+  problem?: string;
+  /** The image engine (MFLUX in its own Python environment, kept in ThingMaker's data folder). */
+  engine: {
+    installed: boolean;
+    /** MFLUX's version, when installed. */
+    version?: string;
+    /** Whether an engine install is running now. */
+    installing: boolean;
+  };
+  models: LocalImageModel[];
+  memoryBytes?: number;
+  /** Free space where the models are kept. */
+  freeBytes?: number;
+  /** Where pictures are saved, relative to the session's workspace. */
+  outputDir: string;
+};
+export type LocalImagesInstallEvent =
+  | { kind: "step"; step: "uv" | "python" | "engine" | "check"; message: string }
+  | { kind: "log"; line: string }
+  | { kind: "done"; version: string }
+  | { kind: "cancelled" }
+  | { kind: "failed"; message: string };
+export type LocalImagesPullEvent =
+  | { kind: "progress"; completed: number; total: number }
+  | { kind: "done" }
+  | { kind: "cancelled" }
+  | { kind: "failed"; message: string };
+/** A test picture made from the Providers card, kept in ThingMaker's data folder (absolute path). */
+export type LocalImagesTry = { path: string; seconds: number; width: number; height: number; seed: number };
 
 export type QuotaStatus = "allowed" | "warning" | "rejected";
 /** One usage window, as the provider names it (`five_hour`, `seven_day_opus`, `primary`, …). */
@@ -1973,6 +2050,13 @@ export const COMMANDS = {
   localDelete: "local_delete",
   localAllowLoopback: "local_allow_loopback",
   localSetWindow: "local_set_window",
+  localImagesStatus: "local_images_status",
+  localImagesInstall: "local_images_install",
+  localImagesInstallCancel: "local_images_install_cancel",
+  localImagesPull: "local_images_pull",
+  localImagesPullCancel: "local_images_pull_cancel",
+  localImagesDelete: "local_images_delete",
+  localImagesTry: "local_images_try",
   accountsList: "accounts_list",
   accountAdd: "account_add",
   accountRename: "account_rename",

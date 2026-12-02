@@ -8723,6 +8723,42 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   font-size: 12px;
 }
 
+/* Local Image Generation: a model's row, and its test picture under it. */
+.local-image {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.local-try {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px 4px;
+}
+
+.local-log {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  word-break: normal;
+}
+
+/* A step with no measure of its own: a bar that keeps moving. */
+.local-progress > .local-progress-busy {
+  width: 30%;
+  animation: local-progress-busy 1.4s ease-in-out infinite;
+}
+
+@keyframes local-progress-busy {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+
 .local-other {
   display: flex;
   gap: 8px;

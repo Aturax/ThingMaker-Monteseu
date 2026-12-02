@@ -2,7 +2,7 @@
  * The composer's line for a Local Models session: how private it is, and,
  * in a chat, a way on to an agent on the same model.
  */
-import { asConfigOptions, localModelId } from "@thingmaker/contracts";
+import { asConfigOptions, isLocalImageModel, localModelId } from "@thingmaker/contracts";
 import { MemberResources } from "./MemberResources";
 import { api } from "../ipc";
 import { useStore } from "../store";
@@ -23,6 +23,7 @@ export function PendingLocalResources({ sessionId }: { sessionId: string }) {
 
 export function LocalBadge({ sessionId, localChat, configOptions }: { sessionId: string; localChat: boolean; configOptions: unknown }) {
   const webAvailable = useStore((s) => s.sessions[sessionId]?.snapshot.webAvailable);
+  const image = useStore((s) => isLocalImageModel(s.sessions[sessionId]?.localSetup?.model));
   const catalog = useStore((s) => s.providerModels.local);
   const pending = useStore((s) => s.pendingProvider[sessionId]);
   const setPending = useStore((s) => s.setPendingProvider);
@@ -30,7 +31,7 @@ export function LocalBadge({ sessionId, localChat, configOptions }: { sessionId:
   const name = typeof current === "string" ? current : "";
   const agent = [localModelId("agent", name), localModelId("agent", name, "codex")]
     .find((id) => catalog?.some((model) => model.id === id));
-  const canBeAgent = localChat && name !== "" && agent !== undefined;
+  const canBeAgent = localChat && !image && name !== "" && agent !== undefined;
 
   const toAgent = async () => {
     const confirmed = await api.confirmDialog({
@@ -44,7 +45,7 @@ export function LocalBadge({ sessionId, localChat, configOptions }: { sessionId:
 
   return (
     <>
-      <span className="chip small chip-private" title={localChat ? t("This chat only talks to Ollama on this computer") : t("The model runs on this computer. ThingMaker Web handles web requests when included in the agent’s resources.")}>
+      <span className="chip small chip-private" title={image ? t("Makes pictures on this computer. Nothing is sent anywhere.") : localChat ? t("This chat only talks to Ollama on this computer") : t("The model runs on this computer. ThingMaker Web handles web requests when included in the agent’s resources.")}>
         {localChat || webAvailable === false ? t("Private · on this computer · free") : t("Local · sandboxed · free")}
       </span>
       {canBeAgent && !pending && (
