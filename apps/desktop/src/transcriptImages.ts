@@ -157,6 +157,25 @@ function showsImages(patch: ToolPatch): boolean {
   return patch.toolKind !== "execute";
 }
 
+// A Markdown image, `![alt](path)` or `![alt](<path>)`, with an optional title.
+const MARKDOWN_IMAGE = /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g;
+
+/**
+ * The images a reply already draws itself: Markdown images with a
+ * workspace-relative path, which the message renders inline (absolute and
+ * remote ones it leaves out, so those still show under the card).
+ */
+export function embeddedImages(text: string, root: string): ImageRef[] {
+  const out: ImageRef[] = [];
+  for (const match of text.matchAll(MARKDOWN_IMAGE)) {
+    const src = match[1] ?? "";
+    if (!src || src.startsWith("/") || src.startsWith("~") || /^[a-z]+:/i.test(src)) continue;
+    const ref = imageRefFor(src, root);
+    if (ref) out.push(ref);
+  }
+  return out;
+}
+
 /**
  * The images to show under each card, by card key: each image at its first
  * appearance only, so a file the worker made, the orchestrator read and the
@@ -173,9 +192,13 @@ export function assignImages(cards: Card[], tools: Map<string, ToolPatch>, root:
   for (const card of cards) {
     if (card.kind === "message" && card.message.role === "agent") {
       const message = card.message;
+      const text = textOf(message.blocks.map((block) => (block.type === "text" ? block.text : "")));
+      // A picture the reply already draws inline is shown: it counts as seen
+      // and is not drawn again under the card.
+      for (const ref of embeddedImages(text, root)) seen.add(keyOf(ref));
       // A reply may point outside the workspace (an export folder); tool
       // output may not, since tools read and list far more than they show.
-      take(card.key, cached(message, () => imageRefsIn(textOf(message.blocks.map((block) => (block.type === "text" ? block.text : ""))), root, { outside: true })));
+      take(card.key, cached(message, () => imageRefsIn(text, root, { outside: true })));
     } else if (card.kind === "tool") {
       const patch = tools.get(card.toolCallId);
       if (!patch || !showsImages(patch)) continue;
