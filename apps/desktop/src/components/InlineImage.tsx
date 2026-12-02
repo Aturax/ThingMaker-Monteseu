@@ -10,6 +10,7 @@ import { t } from "../i18n";
 import { api } from "../ipc";
 import { useStore } from "../store";
 import type { RemoteFull } from "../toolImages";
+import { PaintPicture } from "./PaintPicture";
 
 const cache = new Map<string, Promise<WorkspaceImage | null>>();
 
@@ -57,6 +58,31 @@ export function useImageEditing(sessionId: string): string | null {
   const entry = catalog?.find((candidate) => candidate.id === model);
   if (!entry) return t("This image model is not installed here.");
   return entry.inputImage ? "" : t("{model} can only make new pictures. To edit this one, switch the session to FLUX.2 [klein].", { model: entry.name });
+}
+
+/** Opens a reply's picture to paint the area the next message should change. */
+function BrushPicture({ sessionId, src, image, relative }: { sessionId: string; src: string; image: WorkspaceImage; relative: string }) {
+  const why = useImageEditing(sessionId);
+  const [open, setOpen] = useState(false);
+  if (why === null) return null;
+  return (
+    <>
+      <button
+        aria-label={t("Paint on {path}", { path: relative })}
+        className="icon-button inline-image-edit"
+        disabled={why !== ""}
+        onClick={() => setOpen(true)}
+        title={why || t("Paint the part to change: your next message changes only that")}
+        type="button"
+      >
+        <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" viewBox="0 0 24 24" width="14">
+          <path d="M18.4 2.6a2 2 0 0 1 2.9 2.9L12 14.8 9.2 12Z" />
+          <path d="M9 12.2c-2 0-3.6 1.6-3.6 3.6 0 1.6-1 2.6-2.4 3.2 1 1.4 2.6 2 4.2 2 2.9 0 5.2-2.2 5.2-5.1Z" />
+        </svg>
+      </button>
+      {open && <PaintPicture absolutePath={image.absolutePath} height={image.height} onClose={() => setOpen(false)} relative={relative} sessionId={sessionId} src={src} width={image.width} />}
+    </>
+  );
 }
 
 /** Attaches a reply's picture to the next message, so that message edits it. */
@@ -250,6 +276,7 @@ export function InlineImage({ workspaceId, relative, alt, generated, local, edit
           <button aria-expanded={about} aria-label={t("About {path}", { path: relative })} className={`icon-button inline-image-about ${about ? "on" : ""}`} onClick={() => setAbout(!about)} title={t("About this picture")} type="button">
             ?
           </button>
+          {editIn && <BrushPicture image={image} relative={relative} sessionId={editIn} src={src} />}
           {editIn && <EditPicture absolutePath={image.absolutePath} relative={relative} sessionId={editIn} />}
         </span>
         {about && <figcaption className="small muted">

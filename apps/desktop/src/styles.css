@@ -12701,3 +12701,28 @@ html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(1
   cursor: not-allowed;
 }
 
+/* Painting the area an edit should change. */
+.paint-picture {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: min(92vw, 820px);
+  max-height: 92vh;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.paint-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  cursor: crosshair;
+  touch-action: none;
+  align-self: center;
+}
+

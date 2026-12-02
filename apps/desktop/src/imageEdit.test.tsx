@@ -6,7 +6,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-vi.mock("./ipc", () => ({ api: { workspaceImage: vi.fn(), attachmentAddPaths: vi.fn(), providerModels: vi.fn(async () => []) } }));
+vi.mock("./ipc", () => ({ api: { workspaceImage: vi.fn(), attachmentAddPaths: vi.fn(), attachmentAddBytes: vi.fn(), providerModels: vi.fn(async () => []) } }));
 import { api } from "./ipc";
 import { useStore } from "./store";
 import { InlineImage } from "./components/InlineImage";
@@ -71,5 +71,33 @@ it("keeps a picture's details behind its (?) button", async () => {
   expect(about.getAttribute("aria-expanded")).toBe("true");
   fireEvent.click(about);
   expect(screen.queryByText(/1024×1024 · 879 KiB/)).toBeNull();
+});
+
+it("paints the part to change and attaches the original, then the painted copy", async () => {
+  session("@image/flux2-klein-4b");
+  // jsdom draws nothing: a canvas that records nothing and exports a fixed picture.
+  const context = { clearRect: vi.fn(), drawImage: vi.fn(), beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), arc: vi.fn(), fill: vi.fn() };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as never);
+  vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,UEFJTlRFRA==");
+  vi.mocked(api.attachmentAddBytes).mockResolvedValue({ id: "a2", name: "fox-painted.png" } as never);
+  render(<InlineImage editIn="s1" relative="output/imagegen/fox.png" workspaceId="w-edit-5" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Paint on output/imagegen/fox.png" }));
+  const use = screen.getByRole("button", { name: "Use the painted area" }) as HTMLButtonElement;
+  expect(use.disabled, "nothing painted yet").toBe(true);
+  const canvas = screen.getByLabelText("Picture to paint on");
+  fireEvent.pointerDown(canvas, { clientX: 10, clientY: 10, pointerId: 1 });
+  fireEvent.pointerMove(canvas, { clientX: 20, clientY: 20, pointerId: 1 });
+  fireEvent.pointerUp(canvas, { pointerId: 1 });
+  expect(use.disabled).toBe(false);
+  fireEvent.click(use);
+  await waitFor(() => expect(addAttachments).toHaveBeenCalledWith("s1", [{ id: "a1", name: "fox.png" }, { id: "a2", name: "fox-painted.png" }]));
+  expect(api.attachmentAddBytes).toHaveBeenCalledWith("fox-painted.png", "UEFJTlRFRA==");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("has the brush off where the model only makes new pictures", async () => {
+  session("@image/z-image-turbo");
+  render(<InlineImage editIn="s1" relative="output/imagegen/fox.png" workspaceId="w-edit-6" />);
+  expect(((await screen.findByRole("button", { name: "Paint on output/imagegen/fox.png" })) as HTMLButtonElement).disabled).toBe(true);
 });
 

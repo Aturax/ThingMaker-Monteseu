@@ -138,4 +138,13 @@ export const local: Record<string, string> = {
   "About this picture": "Sobre esta imagen",
   "seed {seed}": "semilla {seed}",
   "seeds {seeds}": "semillas {seeds}",
+  "Paint on {path}": "Pintar sobre {path}",
+  "Paint the part to change: your next message changes only that": "Pinta la parte que quieres cambiar: tu próximo mensaje cambia solo eso",
+  "Paint where to change {path}": "Pinta dónde cambiar {path}",
+  "Paint over the part to change, then say what to put there in your next message. The rest of the picture stays as it is.": "Pinta encima de la parte que quieres cambiar y di en tu próximo mensaje qué poner ahí. El resto de la imagen se queda como está.",
+  "Picture to paint on": "Imagen sobre la que pintar",
+  "Brush": "Pincel",
+  "Brush size": "Tamaño del pincel",
+  "Use the painted area": "Usar la zona pintada",
+  "Undo": "Deshacer",
 };

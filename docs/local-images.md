@@ -50,6 +50,15 @@ picture to the next message, so the message edits it ("make it flat 2D"). On a
 model that only makes new pictures (Z-Image Turbo) the pencil is disabled and
 says to switch to FLUX.2 [klein].
 
+Beside the pencil, a brush opens the picture to paint the part to change.
+"Use the painted area" attaches the original and the painted copy, in that
+order. The image agent reads such a pair (same size, a small or middling
+share changed) as a painted edit: MFLUX has no mask for FLUX.2 [klein], so
+the model gets the painted copy with "change only the pink area", and its
+result is pasted back into the original inside the painted area only (the
+mask grown and feathered), in the engine's own Python and Pillow. The rest
+of the picture stays exactly as it was, at its own size.
+
 ## In any session: the Local images connection
 
 Once image generation is set up (the engine and at least one model), every
