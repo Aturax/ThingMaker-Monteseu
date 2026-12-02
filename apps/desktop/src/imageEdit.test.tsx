@@ -88,7 +88,15 @@ it("paints the part to change and attaches the original, then the painted copy",
   fireEvent.pointerDown(canvas, { clientX: 10, clientY: 10, pointerId: 1 });
   fireEvent.pointerMove(canvas, { clientX: 20, clientY: 20, pointerId: 1 });
   fireEvent.pointerUp(canvas, { pointerId: 1 });
-  expect(use.disabled).toBe(false);
+  // A second stroke used to read a cleared event and break the view.
+  fireEvent.pointerDown(canvas, { clientX: 40, clientY: 40, pointerId: 1 });
+  fireEvent.pointerMove(canvas, { clientX: 50, clientY: 45, pointerId: 1 });
+  fireEvent.pointerUp(canvas, { pointerId: 1 });
+  expect(document.querySelector(".paint-cursor"), "the brush circle follows the pointer").not.toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+  expect(use.disabled, "one stroke left after undoing the second").toBe(false);
+  fireEvent.pointerLeave(canvas);
+  expect(document.querySelector(".paint-cursor")).toBeNull();
   fireEvent.click(use);
   await waitFor(() => expect(addAttachments).toHaveBeenCalledWith("s1", [{ id: "a1", name: "fox.png" }, { id: "a2", name: "fox-painted.png" }]));
   expect(api.attachmentAddBytes).toHaveBeenCalledWith("fox-painted.png", "UEFJTlRFRA==");

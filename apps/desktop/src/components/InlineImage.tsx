@@ -75,9 +75,10 @@ function BrushPicture({ sessionId, src, image, relative }: { sessionId: string; 
         title={why || t("Paint the part to change: your next message changes only that")}
         type="button"
       >
+        {/* A mask: a frame with a painted area marked out inside it. */}
         <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" viewBox="0 0 24 24" width="14">
-          <path d="M18.4 2.6a2 2 0 0 1 2.9 2.9L12 14.8 9.2 12Z" />
-          <path d="M9 12.2c-2 0-3.6 1.6-3.6 3.6 0 1.6-1 2.6-2.4 3.2 1 1.4 2.6 2 4.2 2 2.9 0 5.2-2.2 5.2-5.1Z" />
+          <rect height="18" rx="3" width="18" x="3" y="3" />
+          <circle cx="12" cy="12" fill="currentColor" fillOpacity="0.35" r="5" strokeDasharray="2.5 2.5" />
         </svg>
       </button>
       {open && <PaintPicture absolutePath={image.absolutePath} height={image.height} onClose={() => setOpen(false)} relative={relative} sessionId={sessionId} src={src} width={image.width} />}
@@ -268,14 +269,16 @@ export function InlineImage({ workspaceId, relative, alt, generated, local, edit
   return (
     <>
       <figure className="inline-image">
-        <button className="inline-image-button" onClick={() => setLarge(true)} title={t("Open larger")} type="button">
-          <img alt={alt ?? relative} src={src} />
-        </button>
-        {/* The picture's details stay out of the way until asked for. */}
-        <span className="inline-image-tools">
-          <button aria-expanded={about} aria-label={t("About {path}", { path: relative })} className={`icon-button inline-image-about ${about ? "on" : ""}`} onClick={() => setAbout(!about)} title={t("About this picture")} type="button">
+        <span className="inline-image-frame">
+          <button className="inline-image-button" onClick={() => setLarge(true)} title={t("Open larger")} type="button">
+            <img alt={alt ?? relative} src={src} />
+          </button>
+          {/* The picture's details stay out of the way until asked for. */}
+          <button aria-expanded={about} aria-label={t("About {path}", { path: relative })} className={`inline-image-about ${about ? "on" : ""}`} onClick={() => setAbout(!about)} title={t("About this picture")} type="button">
             ?
           </button>
+        </span>
+        <span className="inline-image-tools">
           {editIn && <BrushPicture image={image} relative={relative} sessionId={editIn} src={src} />}
           {editIn && <EditPicture absolutePath={image.absolutePath} relative={relative} sessionId={editIn} />}
         </span>

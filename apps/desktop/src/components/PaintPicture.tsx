@@ -48,6 +48,7 @@ export function PaintPicture({ src, width, height, absolutePath, relative, sessi
   const painting = useRef(false);
   const [size, setSize] = useState(Math.round(Math.max(width, height) / 16));
   const [busy, setBusy] = useState(false);
+  const [cursor, setCursor] = useState<{ x: number; y: number; diameter: number } | null>(null);
   const addAttachments = useStore((s) => s.addAttachments);
   const focusComposer = useStore((s) => s.focusComposer);
   const setError = useStore((s) => s.setError);
@@ -82,12 +83,16 @@ export function PaintPicture({ src, width, height, absolutePath, relative, sessi
     const y = box.height ? ((event.clientY - box.top) / box.height) * height : 0;
     return [Math.round(x), Math.round(y)];
   };
+  // The pointer is read at once: React clears the event's target after the
+  // handler, before a state update's function runs.
   const down = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     painting.current = true;
     event.currentTarget.setPointerCapture?.(event.pointerId);
-    setStrokes((all) => [...all, { size, points: [at(event)] }]);
+    const point = at(event);
+    setStrokes((all) => [...all, { size, points: [point] }]);
   };
   const move = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    setCursor(follow(event));
     if (!painting.current) return;
     const point = at(event);
     setStrokes((all) => {
@@ -97,6 +102,16 @@ export function PaintPicture({ src, width, height, absolutePath, relative, sessi
   };
   const up = () => {
     painting.current = false;
+  };
+  const leave = () => {
+    painting.current = false;
+    setCursor(null);
+  };
+  /** Where the brush circle goes, and how big it is on screen. */
+  const follow = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    const parent = event.currentTarget.parentElement?.getBoundingClientRect();
+    return { x: event.clientX - (parent?.left ?? 0), y: event.clientY - (parent?.top ?? 0), diameter: box.width ? (size * box.width) / width : size };
   };
 
   const use = async () => {
@@ -122,18 +137,22 @@ export function PaintPicture({ src, width, height, absolutePath, relative, sessi
     <div aria-modal="true" className="modal-backdrop" onClick={onClose} role="dialog" aria-label={t("Paint where to change {path}", { path: relative })}>
       <div className="paint-picture" onClick={(event) => event.stopPropagation()}>
         <p className="small muted">{t("Paint over the part to change, then say what to put there in your next message. The rest of the picture stays as it is.")}</p>
-        <canvas
-          aria-label={t("Picture to paint on")}
-          className="paint-canvas"
-          height={height}
-          onPointerCancel={up}
-          onPointerDown={down}
-          onPointerLeave={up}
-          onPointerMove={move}
-          onPointerUp={up}
-          ref={canvas}
-          width={width}
-        />
+        <div className="paint-stage">
+          <canvas
+            aria-label={t("Picture to paint on")}
+            className="paint-canvas"
+            height={height}
+            onPointerCancel={leave}
+            onPointerDown={down}
+            onPointerLeave={leave}
+            onPointerMove={move}
+            onPointerUp={up}
+            ref={canvas}
+            width={width}
+          />
+          {/* The brush as big as it paints, under the pointer. */}
+          {cursor && <span aria-hidden="true" className="paint-cursor" style={{ left: cursor.x, top: cursor.y, width: cursor.diameter, height: cursor.diameter }} />}
+        </div>
         <div className="row wrap">
           <label className="small">
             {t("Brush")}{" "}
