@@ -11984,9 +11984,6 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   flex-wrap: wrap;
 }
 
-.crew-plan,
-.crew-decisions {
-
 /* Team catalogs: Browse, the sources screen and their dialogs. */
 .teams-tabs {
   border-bottom: 1px solid var(--border);
@@ -12201,7 +12198,8 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   padding-top: 10px;
 }
 
-.catalog-list {
+.crew-plan,
+.crew-decisions {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -12518,6 +12516,12 @@ html.crew-widget-window .crew-widget:has(.crew-pill-needs) { border-color: rgba(
 html.crew-widget-window .crew-widget:has(.crew-pill-failed) { border-color: rgba(240, 138, 138, 0.55); }
 html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(143, 211, 161, 0.55); }
 
+.catalog-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
