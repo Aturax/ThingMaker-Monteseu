@@ -5,11 +5,12 @@
  * non-image paths render nothing rather than a broken image.
  */
 import { useEffect, useState } from "react";
-import type { WorkspaceImage } from "@thingmaker/contracts";
+import { LOCAL_IMAGE_PREFIX, asConfigOptions, isLocalImageModel, type WorkspaceImage } from "@thingmaker/contracts";
 import { t } from "../i18n";
 import { api } from "../ipc";
 import { useStore } from "../store";
 import type { RemoteFull } from "../toolImages";
+import { PaintPicture } from "./PaintPicture";
 
 const cache = new Map<string, Promise<WorkspaceImage | null>>();
 
@@ -25,12 +26,101 @@ export function loadWorkspaceImage(workspaceId: string, relative: string, genera
   return pending;
 }
 
-/** Markdown image hook: workspace-relative paths render inline, remote and absolute ones are left out. */
-export function workspaceImageRenderer(workspaceId: string) {
+/**
+ * Markdown image hook: workspace-relative paths render inline, remote and
+ * absolute ones are left out. With `editIn`, a reply's pictures in that
+ * session get an edit pencil when it is an image session.
+ */
+export function workspaceImageRenderer(workspaceId: string, editIn?: string) {
   return (src: string, alt: string) => {
     if (!src || /^[a-z]+:\/\//i.test(src) || src.startsWith("/") || src.startsWith("data:")) return null;
-    return <InlineImage alt={alt} relative={src.replace(/^\.\//, "")} workspaceId={workspaceId} />;
+    return <InlineImage alt={alt} relative={src.replace(/^\.\//, "")} workspaceId={workspaceId} {...(editIn ? { editIn } : {})} />;
   };
+}
+
+/**
+ * Whether a session's image model can edit a picture: `null` when the session
+ * is not on an image model at all, else why not, or "" when it can. The model
+ * is the session's current one (its menu), else the one it opened on.
+ */
+export function useImageEditing(sessionId: string): string | null {
+  const session = useStore((s) => s.sessions[sessionId]);
+  const catalog = useStore((s) => s.providerModels.local);
+  const loadModels = useStore((s) => s.loadProviderModels);
+  const current = asConfigOptions(session?.projection.configOptions ?? session?.snapshot.configOptions).find((option) => option.configId === "model")?.currentValue;
+  const opened = session?.localSetup?.model;
+  const model = typeof current === "string" && current && isLocalImageModel(opened) ? `${LOCAL_IMAGE_PREFIX}${current.replace(LOCAL_IMAGE_PREFIX, "")}` : opened;
+  const image = isLocalImageModel(model);
+  useEffect(() => {
+    if (image && !catalog) void loadModels("local");
+  }, [image, catalog, loadModels]);
+  if (!image) return null;
+  const entry = catalog?.find((candidate) => candidate.id === model);
+  if (!entry) return t("This image model is not installed here.");
+  return entry.inputImage ? "" : t("{model} can only make new pictures. To edit this one, switch the session to FLUX.2 [klein].", { model: entry.name });
+}
+
+/** Opens a reply's picture to paint the area the next message should change. */
+function BrushPicture({ sessionId, src, image, relative }: { sessionId: string; src: string; image: WorkspaceImage; relative: string }) {
+  const why = useImageEditing(sessionId);
+  const [open, setOpen] = useState(false);
+  if (why === null) return null;
+  return (
+    <>
+      <button
+        aria-label={t("Paint on {path}", { path: relative })}
+        className="icon-button inline-image-edit"
+        disabled={why !== ""}
+        onClick={() => setOpen(true)}
+        title={why || t("Paint the part to change: your next message changes only that")}
+        type="button"
+      >
+        {/* A mask: a frame with a painted area marked out inside it. */}
+        <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" viewBox="0 0 24 24" width="14">
+          <rect height="18" rx="3" width="18" x="3" y="3" />
+          <circle cx="12" cy="12" fill="currentColor" fillOpacity="0.35" r="5" strokeDasharray="2.5 2.5" />
+        </svg>
+      </button>
+      {open && <PaintPicture absolutePath={image.absolutePath} height={image.height} onClose={() => setOpen(false)} relative={relative} sessionId={sessionId} src={src} width={image.width} />}
+    </>
+  );
+}
+
+/** Attaches a reply's picture to the next message, so that message edits it. */
+function EditPicture({ sessionId, absolutePath, relative }: { sessionId: string; absolutePath: string; relative: string }) {
+  const why = useImageEditing(sessionId);
+  const addAttachments = useStore((s) => s.addAttachments);
+  const focusComposer = useStore((s) => s.focusComposer);
+  const setError = useStore((s) => s.setError);
+  const [busy, setBusy] = useState(false);
+  if (why === null) return null;
+  const edit = async () => {
+    setBusy(true);
+    try {
+      addAttachments(sessionId, await api.attachmentAddPaths([absolutePath]));
+      focusComposer();
+    } catch (error) {
+      setError(String((error as { message?: string })?.message ?? error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const disabled = busy || why !== "";
+  return (
+    <button
+      aria-label={t("Edit {path}", { path: relative })}
+      className="icon-button inline-image-edit"
+      disabled={disabled}
+      onClick={() => void edit()}
+      title={why || t("Edit this picture: your next message changes it")}
+      type="button"
+    >
+      <svg aria-hidden="true" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" viewBox="0 0 24 24" width="14">
+        <path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z" />
+        <path d="m13.5 6.5 4 4" />
+      </svg>
+    </button>
+  );
 }
 
 /**
@@ -141,10 +231,11 @@ export function BlockImage({ data, mimeType, uri, workspaceId, full }: { data: s
  * through its own command; `local` is an absolute or `~/` path an agent's
  * reply named; otherwise `relative` is inside the workspace.
  */
-export function InlineImage({ workspaceId, relative, alt, generated, local }: { workspaceId: string; relative: string; alt?: string; generated?: string; local?: string }) {
+export function InlineImage({ workspaceId, relative, alt, generated, local, editIn }: { workspaceId: string; relative: string; alt?: string; generated?: string; local?: string; editIn?: string }) {
   const openUrl = useStore((s) => s.openUrl);
   const [image, setImage] = useState<WorkspaceImage | null | undefined>(undefined);
   const [large, setLarge] = useState(false);
+  const [about, setAbout] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -178,10 +269,20 @@ export function InlineImage({ workspaceId, relative, alt, generated, local }: { 
   return (
     <>
       <figure className="inline-image">
-        <button className="inline-image-button" onClick={() => setLarge(true)} title={t("Open larger")} type="button">
-          <img alt={alt ?? relative} src={src} />
-        </button>
-        <figcaption className="small muted">
+        <span className="inline-image-frame">
+          <button className="inline-image-button" onClick={() => setLarge(true)} title={t("Open larger")} type="button">
+            <img alt={alt ?? relative} src={src} />
+          </button>
+          {/* The picture's details stay out of the way until asked for. */}
+          <button aria-expanded={about} aria-label={t("About {path}", { path: relative })} className={`inline-image-about ${about ? "on" : ""}`} onClick={() => setAbout(!about)} title={t("About this picture")} type="button">
+            ?
+          </button>
+        </span>
+        <span className="inline-image-tools">
+          {editIn && <BrushPicture image={image} relative={relative} sessionId={editIn} src={src} />}
+          {editIn && <EditPicture absolutePath={image.absolutePath} relative={relative} sessionId={editIn} />}
+        </span>
+        {about && <figcaption className="small muted">
           <span className="mono" title={image.absolutePath}>{relative}</span> · {image.width}×{image.height} · {(image.bytes / 1024).toFixed(0)} KiB
           {image.credentials?.generator ? (
             <span title={t("Generator recorded in the file's Content Credentials (C2PA manifest), read as recorded and not signature-verified")}>
@@ -189,7 +290,7 @@ export function InlineImage({ workspaceId, relative, alt, generated, local }: { 
               {image.credentials.generatorVersion ? ` ${image.credentials.generatorVersion}` : ""}
             </span>
           ) : null}
-        </figcaption>
+        </figcaption>}
       </figure>
       {large && (
         <div aria-modal="true" className="modal-backdrop" onClick={() => setLarge(false)} role="dialog">

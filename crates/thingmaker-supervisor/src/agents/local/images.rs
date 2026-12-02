@@ -1077,8 +1077,9 @@ fn random_seed() -> u32 {
 }
 
 /// The reply for pictures made: each as workspace Markdown, which the
-/// transcript shows inline, with what it took.
-pub fn reply(model: &ImageModel, root: &Path, request: &ImageRequest, made: &[Made], note: Option<&str>) -> String {
+/// transcript shows inline. With `facts`, a line under each says its path,
+/// size, seed, model and time, for an agent that reads rather than sees.
+pub fn reply(model: &ImageModel, root: &Path, request: &ImageRequest, made: &[Made], note: Option<&str>, facts: bool) -> String {
     let alt: String = request.prompt.lines().next().unwrap_or_default().chars().filter(|c| !matches!(c, '[' | ']')).take(80).collect();
     let mut text = String::new();
     if let Some(note) = note {
@@ -1087,9 +1088,93 @@ pub fn reply(model: &ImageModel, root: &Path, request: &ImageRequest, made: &[Ma
     }
     for picture in made {
         let shown = picture.path.strip_prefix(root).map(|path| path.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| picture.path.to_string_lossy().into_owned());
-        text.push_str(&format!("![{alt}]({shown})\n\n`{shown}` · {}×{} · seed {} · {} · {:.0} s\n\n", picture.width, picture.height, picture.seed, model.name, picture.seconds));
+        text.push_str(&format!("![{alt}]({shown})\n\n"));
+        if facts {
+            text.push_str(&format!("`{shown}` · {}×{} · seed {} · {} · {:.0} s\n\n", picture.width, picture.height, picture.seed, model.name, picture.seconds));
+        }
     }
     text.trim_end().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Painted edits
+
+/// The picture work MFLUX has no command for, in the engine's own Python
+/// (Pillow comes with MFLUX): `mask <original> <painted> <mask-out>` finds
+/// what was painted on a copy of a picture; `paste <original> <edited>
+/// <mask> <out>` puts an edit back inside that area only, with a soft edge.
+const PAINT_SCRIPT: &str = r#"
+import json, sys
+from PIL import Image, ImageChops, ImageFilter
+mode = sys.argv[1]
+if mode == "mask":
+    a = Image.open(sys.argv[2]).convert("RGB")
+    b = Image.open(sys.argv[3]).convert("RGB")
+    if a.size != b.size:
+        print(json.dumps({"painted": False}))
+        sys.exit(0)
+    r, g, bl = ImageChops.difference(a, b).split()
+    d = ImageChops.lighter(ImageChops.lighter(r, g), bl)
+    m = d.point(lambda v: 255 if v > 40 else 0).filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(5))
+    share = m.histogram()[255] / float(a.size[0] * a.size[1])
+    m.save(sys.argv[4])
+    print(json.dumps({"painted": 0.0005 < share < 0.6, "share": share, "width": a.size[0], "height": a.size[1]}))
+elif mode == "paste":
+    o = Image.open(sys.argv[2]).convert("RGB")
+    e = Image.open(sys.argv[3]).convert("RGB").resize(o.size, Image.LANCZOS)
+    m = Image.open(sys.argv[4]).convert("L").filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.GaussianBlur(8))
+    Image.composite(e, o, m).save(sys.argv[5])
+    print(json.dumps({"ok": True}))
+"#;
+
+/// A picture and a painted copy of it: the area to change, and its size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Painted {
+    pub original: PathBuf,
+    pub marked: PathBuf,
+    pub mask: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What the model is told with a painted picture.
+pub const PAINTED_GUIDANCE: &str = "Change only the area painted in bright pink, and remove the pink paint. Keep everything else exactly the same.";
+
+fn paint_tool(home: &ImageHome, args: &[&Path], mode: &str, cancel: &AtomicBool) -> Result<serde_json::Value, RunError> {
+    let (executable, prefix) = super::sandbox::wrap(&home.engine_bin("python"), &[]).map_err(RunError::Failed)?;
+    let mut command = Command::new(executable);
+    command.args(prefix).args(["-I", "-c", PAINT_SCRIPT, mode]).args(args).current_dir(home.path()).env_remove("PYTHONPATH").env_remove("PYTHONHOME");
+    let mut last = String::new();
+    run(command, cancel, Duration::from_secs(120), &mut |line| {
+        if line.trim_start().starts_with('{') {
+            last = line.trim().to_string();
+        }
+    })?;
+    serde_json::from_str(&last).map_err(|_| RunError::Failed("the painted area could not be read".into()))
+}
+
+/// Whether `marked` is `original` with an area painted over (a small or
+/// middling share of it changed), and that area as a mask in `dir`. Two
+/// different pictures are not a painted pair: they stay two references.
+pub fn painted(home: &ImageHome, dir: &Path, original: &Path, marked: &Path, cancel: &AtomicBool) -> Result<Option<Painted>, RunError> {
+    let mask = dir.join("painted-mask.png");
+    let found = paint_tool(home, &[original, marked, &mask], "mask", cancel)?;
+    if found["painted"] != serde_json::json!(true) {
+        return Ok(None);
+    }
+    let side = |key: &str| found[key].as_u64().and_then(|value| u32::try_from(value).ok()).unwrap_or(DEFAULT_SIDE);
+    Ok(Some(Painted { original: original.into(), marked: marked.into(), mask, width: side("width"), height: side("height") }))
+}
+
+/// Puts an edit back into the original inside the painted area only, so the
+/// rest of the picture stays exactly as it was. Writes over `edited`.
+pub fn paste_inside(home: &ImageHome, painted: &Painted, edited: &Path, cancel: &AtomicBool) -> Result<(), RunError> {
+    paint_tool(home, &[&painted.original, edited, &painted.mask, edited], "paste", cancel).map(|_| ())
+}
+
+/// Whether a prompt sets the size itself.
+fn names_size(text: &str) -> bool {
+    text.lines().any(|line| option_line(line).is_some_and(|(key, _)| matches!(key.as_str(), "size" | "dimensions" | "resolution" | "width" | "height")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,10 +1220,31 @@ impl ChatBackend for ImageBackend {
                 note = Some(format!("{} cannot start from a picture, so the attached one was not used.", spec.name));
             }
         }
+        // A picture and a painted copy of it, attached together (the brush
+        // in the transcript): the model sees the paint, and its result is
+        // put back inside the painted area only.
+        let mut paint = None;
+        if spec.references && message.images.len() == 2 && request.references.len() == 2 {
+            let (original, marked) = (PathBuf::from(&request.references[0]), PathBuf::from(&request.references[1]));
+            match painted(&self.home, attached.path(), &original, &marked, cancel) {
+                Ok(Some(found)) => {
+                    request.references = vec![found.marked.to_string_lossy().into_owned()];
+                    request.prompt = format!("{}\n\n{PAINTED_GUIDANCE}", request.prompt);
+                    if !names_size(&message.content) {
+                        request.width = side(found.width);
+                        request.height = side(found.height);
+                    }
+                    paint = Some(found);
+                }
+                Ok(None) => {}
+                Err(RunError::Cancelled) => return Ok(ChatEnd::Cancelled),
+                Err(RunError::Failed(message)) => return Err(message),
+            }
+        }
         // The picture's progress is a tool call the transcript draws as a
         // progress card: loading, each step with the time left, saving.
         let what = if request.count == 1 { "Making a picture".to_string() } else { format!("Making {} pictures", request.count) };
-        let from = if request.references.is_empty() { "" } else { " from the reference" };
+        let from = if paint.is_some() { " in the painted area" } else if request.references.is_empty() { "" } else { " from the reference" };
         let id = format!("picture-{}", uuid::Uuid::new_v4().simple());
         let title = format!("{what}{from} · {}×{} · {}", request.width, request.height, spec.name);
         let update = |status: &'static str, progress: &Progress, text: Option<String>| {
@@ -1153,6 +1259,10 @@ impl ChatBackend for ImageBackend {
             }
         });
         let failed = Progress { stage: Stage::Failed, seconds_left: None, ..last };
+        let outcome = match (outcome, &paint) {
+            (Ok(made), Some(found)) => made.iter().try_for_each(|picture| paste_inside(&self.home, found, &picture.path, cancel)).map(|()| made),
+            (outcome, _) => outcome,
+        };
         let made = match outcome {
             Ok(made) => made,
             Err(RunError::Cancelled) => {
@@ -1164,8 +1274,10 @@ impl ChatBackend for ImageBackend {
                 return Err(message);
             }
         };
-        on_chunk(update("completed", &last, Some(last.label(spec))));
-        on_chunk(ChatChunk::Text(reply(spec, &self.root, &request, &made, note.as_deref())));
+        let seeds: Vec<u32> = made.iter().map(|picture| picture.seed).collect();
+        on_chunk(ChatChunk::Tool(ToolUpdate { id: id.clone(), title: title.clone(), status: "completed", text: Some(last.label(spec)), meta: Some(with_seeds(progress_meta(spec, &request, &last), &seeds)) }));
+        // The picture alone: the progress card's last line has the rest.
+        on_chunk(ChatChunk::Text(reply(spec, &self.root, &request, &made, note.as_deref(), false)));
         Ok(ChatEnd::Done(Default::default()))
     }
 }
@@ -1179,6 +1291,11 @@ fn progress_meta(model: &ImageModel, request: &ImageRequest, progress: &Progress
     value["width"] = request.width.into();
     value["height"] = request.height.into();
     serde_json::json!({ PROGRESS_META: value })
+}
+
+fn with_seeds(mut meta: serde_json::Value, seeds: &[u32]) -> serde_json::Value {
+    meta[PROGRESS_META]["seeds"] = serde_json::json!(seeds);
+    meta
 }
 
 /// Runs the image agent over stdin and stdout until stdin closes. The
@@ -1277,7 +1394,8 @@ mod tests {
         let model = model("@image/flux2-klein-4b").unwrap();
         let request = parse_request("A [red] fox").unwrap();
         let made = [Made { path: "/w/output/imagegen/fox.png".into(), width: 1024, height: 1024, seed: 7, seconds: 41.6 }];
-        let text = reply(model, Path::new("/w"), &request, &made, None);
+        let text = reply(model, Path::new("/w"), &request, &made, None, true);
+        assert_eq!(reply(model, Path::new("/w"), &request, &made, None, false), "![A red fox](output/imagegen/fox.png)", "for a person: the picture alone");
         assert_eq!(text, "![A red fox](output/imagegen/fox.png)\n\n`output/imagegen/fox.png` · 1024×1024 · seed 7 · FLUX.2 [klein] 4B · 42 s");
     }
 
@@ -1329,6 +1447,46 @@ mod tests {
         assert_eq!((one.fraction(), one.label(z).as_str()), (Some(1.0), "Saving"));
         assert_eq!(Progress { stage: Stage::Done, seconds: 41, ..one }.label(z), "Done in 41 s");
         assert_eq!(serde_json::to_value(Progress { seconds_left: Some(5), ..one }).unwrap(), serde_json::json!({"stage":"saving","picture":1,"pictures":1,"step":9,"steps":9,"secondsLeft":5,"seconds":0}));
+    }
+
+    #[test]
+    fn a_prompt_that_sets_its_size_keeps_it() {
+        assert!(names_size("A hat\nSize: 512") && names_size("- width: 640") && !names_size("A hat sized for a cat"));
+    }
+
+    /// With the engine in `THINGMAKER_REAL_IMAGES`: a painted copy is told
+    /// from two different pictures, and an edit lands only where it was painted.
+    #[test]
+    fn a_real_painted_area() {
+        let Some(dir) = std::env::var_os("THINGMAKER_REAL_IMAGES") else { return };
+        let home = ImageHome(PathBuf::from(dir));
+        let work = tempfile::tempdir().unwrap();
+        let script = r#"
+import sys
+from PIL import Image, ImageDraw
+w = sys.argv[1]
+a = Image.new("RGB", (256, 256), (240, 200, 120)); a.save(w + "/a.png")
+b = a.copy(); ImageDraw.Draw(b).ellipse([96, 96, 160, 160], fill=(255, 31, 180)); b.save(w + "/b.png")
+Image.new("RGB", (256, 256), (20, 60, 200)).save(w + "/other.png")
+Image.new("RGB", (256, 256), (0, 0, 0)).save(w + "/edit.png")
+"#;
+        let made = Command::new(home.engine_bin("python")).args(["-I", "-c", script]).arg(work.path()).status().unwrap();
+        assert!(made.success());
+        let at = |name: &str| work.path().join(name);
+        let no = AtomicBool::new(false);
+        let found = painted(&home, work.path(), &at("a.png"), &at("b.png"), &no).unwrap().expect("a painted copy");
+        assert_eq!((found.width, found.height), (256, 256));
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(painted(&home, elsewhere.path(), &at("a.png"), &at("other.png"), &no).unwrap().is_none(), "two different pictures are references");
+        paste_inside(&home, &found, &at("edit.png"), &no).unwrap();
+        let check = r#"
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1] + "/edit.png").convert("RGB")
+print(im.getpixel((128, 128)), im.getpixel((10, 10)))
+"#;
+        let out = Command::new(home.engine_bin("python")).args(["-I", "-c", check]).arg(work.path()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "(0, 0, 0) (240, 200, 120)", "the edit inside the paint, the original outside");
     }
 
     #[test]
@@ -1438,7 +1596,7 @@ mod tests {
         let model = home.installed().first().copied().expect("an installed image model");
         let request = parse_request("A small red cube on a white table, studio light\nSize: 512\nSave as: cube.png\nSeed: 1").unwrap();
         let made = generate(&home, model, root.path(), &request, &AtomicBool::new(false), &mut |progress| eprintln!("{progress:?}")).unwrap();
-        eprintln!("{}", reply(model, root.path(), &request, &made, None));
+        eprintln!("{}", reply(model, root.path(), &request, &made, None, true));
         let bytes = fs::read(root.path().join("cube.png")).unwrap();
         assert!(bytes.starts_with(b"\x89PNG"));
     }

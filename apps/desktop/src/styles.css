@@ -12659,3 +12659,110 @@ html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(1
   border-color: var(--warn);
 }
 
+/* A reply's picture in an image session: a pencil to edit it with the next message. */
+.inline-image {
+  position: relative;
+}
+
+.inline-image-tools {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+}
+
+.inline-image-edit {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  opacity: 0.85;
+}
+
+.inline-image-edit:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--accent);
+}
+
+/* The picture and its small (?) in the bottom-right corner. */
+.inline-image-frame {
+  position: relative;
+  display: inline-block;
+  align-self: flex-start;
+}
+
+.inline-image-about {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted, inherit);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.inline-image-about.on,
+.inline-image-about:hover {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.inline-image-edit:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Painting the area an edit should change. */
+.paint-picture {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: min(92vw, 820px);
+  max-height: 92vh;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.paint-canvas {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  cursor: crosshair;
+  touch-action: none;
+  align-self: center;
+}
+
+.paint-stage {
+  position: relative;
+  align-self: center;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+}
+
+.paint-cursor {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1.5px solid #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+}
+
+.paint-canvas {
+  cursor: none;
+}
+

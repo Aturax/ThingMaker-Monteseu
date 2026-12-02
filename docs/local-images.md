@@ -45,7 +45,19 @@ picture work instead of a cloud artist. It is an image model, not an agent:
 
 A session can also be opened straight on an image model (the model menu's
 **Image** group): each message is a picture, and pictures attached to a message
-are references.
+are references. Each picture in its replies has a pencil: it attaches that
+picture to the next message, so the message edits it ("make it flat 2D"). On a
+model that only makes new pictures (Z-Image Turbo) the pencil is disabled and
+says to switch to FLUX.2 [klein].
+
+Beside the pencil, a brush opens the picture to paint the part to change.
+"Use the painted area" attaches the original and the painted copy, in that
+order. The image agent reads such a pair (same size, a small or middling
+share changed) as a painted edit: MFLUX has no mask for FLUX.2 [klein], so
+the model gets the painted copy with "change only the pink area", and its
+result is pasted back into the original inside the painted area only (the
+mask grown and feathered), in the engine's own Python and Pillow. The rest
+of the picture stays exactly as it was, at its own size.
 
 ## In any session: the Local images connection
 

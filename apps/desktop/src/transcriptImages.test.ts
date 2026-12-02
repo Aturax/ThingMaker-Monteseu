@@ -89,6 +89,15 @@ describe("placing images in the transcript", () => {
     expect(placed.get("c-gen")).toEqual([{ kind: "generated", path: GENERATED }]);
   });
 
+  it("does not draw again a picture the reply already shows with Markdown", () => {
+    const reply = agent("m", "![A robot](output/imagegen/robot.png)\n\n`output/imagegen/robot.png` · 512×512 · seed 4");
+    expect(assignImages([reply], new Map(), ROOT).get("m")).toBeUndefined();
+    // Nor later, when another card names the same file.
+    expect(assignImages([reply, agent("n", "Saved output/imagegen/robot.png.")], new Map(), ROOT).get("n")).toBeUndefined();
+    // A picture the Markdown cannot draw (an absolute path) still shows under the card.
+    expect(assignImages([agent("o", `![x](${ROOT}/art/a.png)`)], new Map(), ROOT).get("o")).toEqual([{ kind: "workspace", relative: "art/a.png" }]);
+  });
+
   it("shows an image the agent only names in its reply", () => {
     const placed = assignImages([agent("m", "Created assets/icon.webp for the store page.")], new Map(), ROOT);
     expect(placed.get("m")).toEqual([{ kind: "workspace", relative: "assets/icon.webp" }]);

@@ -357,6 +357,8 @@ export type LocalImageProgress = {
   model?: string;
   width?: number;
   height?: number;
+  /** Once done: each picture's seed, to make it again. */
+  seeds?: number[];
 };
 export const LOCAL_IMAGE_PROGRESS_META = "thingmaker/imageProgress";
 /** The share done, 0 to 1, across the pictures; null while it cannot be measured (waiting, loading the first model). Mirrors the supervisor's `Progress::fraction`. */
