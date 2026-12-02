@@ -41,7 +41,7 @@ async fn team_endpoint(state: &AppState, entry: &mut Value) -> CommandResult<Arc
 }
 
 pub async fn prepare(state: &AppState, config: &mut SessionActorConfig) -> CommandResult<()> {
-    if config.launch.provider() != Provider::Local || matches!(&config.launch, AgentLaunch::Claude(o) if o.local.as_ref().is_some_and(|t| t.kind == thingmaker_supervisor::agents::local::LocalKind::Chat)) {
+    if config.launch.provider() != Provider::Local || matches!(&config.launch, AgentLaunch::Claude(o) if o.local.as_ref().is_some_and(|t| !t.kind.is_agent())) {
         return Ok(());
     }
     if let Some(team) = config.mcp_servers.iter_mut().find(|entry| entry["name"] == thingmaker_supervisor::delegation::mcp::SERVER_NAME && entry["command"].is_string()) {

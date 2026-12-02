@@ -31,6 +31,7 @@ pub mod support;
 pub mod terminal;
 pub mod ultrareview;
 pub mod local;
+pub mod local_images;
 #[cfg(windows)]
 mod local_mcp;
 pub mod accounts;

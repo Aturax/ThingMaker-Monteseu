@@ -207,6 +207,14 @@ pub(crate) fn build_launch_for_account(
     // must never fall back to another provider account or its credentials.
     let account_folder = state.try_account_folder(provider, Some(account_id))?;
     let root = Path::new(&record.canonical_root);
+    // A local launch finds what it runs for itself; an image model does not
+    // need Ollama at all.
+    if provider == Provider::Local {
+        if !model.as_deref().is_some_and(thingmaker_supervisor::agents::local::images::is_image_model) {
+            state.resolve_provider(provider)?;
+        }
+        return local_launch(state, root, record, model, effort, resume, reserved);
+    }
     let resolved = state.resolve_provider(provider)?;
     Ok(match provider {
         Provider::Claude => {
@@ -246,7 +254,7 @@ pub(crate) fn build_launch_for_account(
             options.resume = resume;
             (LaunchTarget::executable(resolved.program), AgentLaunch::Gemini(options))
         }
-        Provider::Local => local_launch(state, root, record, model, effort, resume, reserved)?,
+        Provider::Local => unreachable!("a local launch returns above"),
     })
 }
 
@@ -289,6 +297,20 @@ fn local_launch(
     let chosen = state.with_storage(|storage| storage.setting_get::<u64>(local::WINDOW_SETTING, &name)).ok().flatten();
     let window = local::window_for(&name, chosen);
     match kind {
+        LocalKind::Image => {
+            let image = local::images::model(&name).ok_or_else(|| DesktopError::not_ready(format!("{name} is not an image model ThingMaker knows")))?;
+            let images = local::images::ImageHome::new(&state.data_dir);
+            if images.engine_version().is_none() || !images.is_installed(image) {
+                return Err(DesktopError::not_ready(format!("{} is not set up on this computer. Get it in Providers, under Local Image Generation.", image.name)));
+            }
+            let exe = std::env::current_exe().map_err(|error| DesktopError::io(format!("could not find ThingMaker's own program: {error}")))?;
+            let mut options = ClaudeLaunchOptions::new(root, exe.clone(), vec![local::images::IMAGE_ARG.to_string()]);
+            options.reserved = reserved;
+            options.permission_mode = permission_for(record);
+            options.resume = resume;
+            options.local = Some(LocalTarget { kind, model: name.clone(), served: name, window: 0, home });
+            Ok((LaunchTarget::executable(exe), AgentLaunch::Claude(options)))
+        }
         LocalKind::Chat => {
             let exe = std::env::current_exe().map_err(|error| DesktopError::io(format!("could not find ThingMaker's own program: {error}")))?;
             let mut options = ClaudeLaunchOptions::new(root, exe.clone(), vec![local::chat_agent::CHAT_ARG.to_string()]);
@@ -540,6 +562,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     let resumed_row = row_before.filter(|_| matches!(request.mode, OpenRequestMode::Resume { .. }));
     let gemini_native = provider == Provider::Gemini && super::delegation::gemini_native(&state, resumed_row, &combo);
     super::delegation::prepare_orchestrator(&state, session_id.as_str(), PathBuf::from(&record.canonical_root), &combo, &mut launch, &mut config, gemini_native);
+    let builtin_images = resolved.as_ref().is_some_and(|resources| resources.builtin_images);
     if let Some(resources) = resolved {
         config.builtin_web = resources.builtin_web;
         match thingmaker_supervisor::integrations::member_resources::apply_to_launch(resources, &mut launch) {
@@ -557,6 +580,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
         return Err(error);
     }
     let web = super::web::prepare(&state, &mut config).await;
+    super::local_images::prepare(&state, &mut config, builtin_images);
 
     let actor = match SessionActor::open(config).await {
         Ok(actor) => actor,

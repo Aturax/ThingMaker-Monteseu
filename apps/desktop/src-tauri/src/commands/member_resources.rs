@@ -46,7 +46,8 @@ fn workspace_root(state: &AppState, workspace_id: Option<String>) -> CommandResu
 
 fn catalog_for(state: &AppState, root: Option<&Path>) -> CommandResult<ResourceCatalog> {
     let (home, folder, codex_folder) = homes(state)?;
-    member_resources::catalog_with_homes(&home, &folder, &codex_folder, root)
+    let images = thingmaker_supervisor::agents::local::images::ImageHome::new(&state.data_dir);
+    Ok(member_resources::catalog_with_homes(&home, &folder, &codex_folder, root)?.with_local_images(thingmaker_supervisor::agents::local::images::readiness(&images)))
 }
 
 fn check_harness(state: &AppState, provider: Provider) -> CommandResult<()> {

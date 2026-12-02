@@ -299,10 +299,11 @@ pub fn provider_login_cancel(run_id: String, state: State<'_, AppState>) -> Comm
 /// The models this account can select, from the provider itself.
 #[tauri::command]
 pub async fn provider_models(provider: Provider, state: State<'_, AppState>) -> CommandResult<Vec<ProviderModel>> {
+    if provider == Provider::Local {
+        return local_models(&state).await;
+    }
     let resolved = state.resolve_provider(provider)?;
     let folder = state.try_account_folder(provider, None)?;
-    let local_claude = provider == Provider::Local && state.resolve_provider(Provider::Claude).is_ok();
-    let local_codex = provider == Provider::Local && state.resolve_provider(Provider::Codex).is_ok_and(|tool| tool.program.is_file());
     // The app's own data directory, not a project: asking for the catalog
     // opens a session, and that should leave nothing in the user's workspace.
     let scratch = state.data_dir.join("provider-probe");
@@ -310,11 +311,38 @@ pub async fn provider_models(provider: Provider, state: State<'_, AppState>) -> 
         Provider::Claude => claude::auth::read_models_for_account(&resolved.program, &resolved.prefix_args, &scratch, folder.as_deref(), Duration::from_secs(45)).map_err(DesktopError::io),
         Provider::Codex => codex::probe::read_models(&resolved.program, folder.as_deref(), Duration::from_secs(45)).map_err(DesktopError::io),
         Provider::Gemini => gemini::probe::read_models_for_account(&resolved.program, folder.as_deref(), Duration::from_secs(45)).map_err(DesktopError::io),
-        Provider::Local => {
-            use thingmaker_supervisor::agents::local::{catalog, ollama};
+        Provider::Local => unreachable!("local models are listed above"),
+    })
+    .await
+    .map_err(|error| DesktopError::io(error.to_string()))?
+}
+
+/// Ollama's models as chats and agents, then the image models installed in
+/// ThingMaker's folder. Either is enough: image models need no Ollama, and
+/// Ollama's problem is the answer only when there is nothing at all.
+async fn local_models(state: &AppState) -> CommandResult<Vec<ProviderModel>> {
+    use thingmaker_supervisor::agents::local::{catalog, image_catalog, images::ImageHome, ollama};
+    let ollama_found = state.resolve_provider(Provider::Local);
+    let local_claude = state.resolve_provider(Provider::Claude).is_ok();
+    let local_codex = state.resolve_provider(Provider::Codex).is_ok_and(|tool| tool.program.is_file());
+    let images = ImageHome::new(&state.data_dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        let ollama = ollama_found.map_err(|error| error.message).and_then(|_| {
             let client = ollama::Ollama::local();
             let codex = local_codex && client.version().is_ok_and(|v| ollama::supports_responses(&v));
-            client.models().map(|models| catalog(&models, local_claude, codex)).map_err(DesktopError::not_ready)
+            client.models().map(|models| catalog(&models, local_claude, codex))
+        });
+        let pictures = image_catalog(&images);
+        let image_setup = images.engine_version().is_some();
+        match ollama {
+            Ok(mut models) => {
+                models.extend(pictures);
+                Ok(models)
+            }
+            // With image generation set up, no Ollama is an answer too: the
+            // image models, even none once the last one is deleted.
+            Err(_) if image_setup || !pictures.is_empty() => Ok(pictures),
+            Err(problem) => Err(DesktopError::not_ready(problem)),
         }
     })
     .await
