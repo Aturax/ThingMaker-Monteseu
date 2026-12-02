@@ -188,7 +188,11 @@ describe("the Local Image Generation card", () => {
   it("makes a test picture with an installed model and shows it", async () => {
     vi.mocked(api.localImagesStatus).mockResolvedValue(status({}, [{ ...klein, installed: true }]));
     let finish: ((value: unknown) => void) | undefined;
-    vi.mocked(api.localImagesTry).mockImplementation(() => new Promise((resolve) => (finish = resolve)) as never);
+    let progress: ((value: unknown) => void) | undefined;
+    vi.mocked(api.localImagesTry).mockImplementation(((_id: string, _prompt: string, onProgress: (value: unknown) => void) => {
+      progress = onProgress;
+      return new Promise((resolve) => (finish = resolve));
+    }) as never);
     vi.mocked(api.localImage).mockResolvedValue({ relative: "", absolutePath: "/data/imagegen/try-1.png", mime: "image/png", width: 1024, height: 768, bytes: 900_000, dataBase64: "iVBORw0KGgo=" });
     await openCard();
     fireEvent.click(await screen.findByRole("button", { name: "Try it" }));
@@ -196,8 +200,11 @@ describe("the Local Image Generation card", () => {
     expect(prompt.value).toBe("A lighthouse on a cliff at sunset, watercolor");
     fireEvent.change(prompt, { target: { value: "A red fox in the snow" } });
     fireEvent.click(screen.getByRole("button", { name: "Generate" }));
-    expect(api.localImagesTry).toHaveBeenCalledWith("flux2-klein-4b", "A red fox in the snow");
+    expect(api.localImagesTry).toHaveBeenCalledWith("flux2-klein-4b", "A red fox in the snow", expect.any(Function));
     expect(await screen.findByText("Making the picture… (this takes about a minute)")).toBeTruthy();
+    // The model's steps fill the bar as they come.
+    await act(async () => progress?.({ stage: "drawing", picture: 1, pictures: 1, step: 2, steps: 4, secondsLeft: 6, seconds: 14 }));
+    expect(screen.getByRole("progressbar", { name: "Step 3 of 4 · about 6 s left" }).getAttribute("aria-valuenow")).toBe("50");
     await act(async () => finish?.({ path: "/data/imagegen/try-1.png", seconds: 41.6, width: 1024, height: 768, seed: 7 }));
     expect(await screen.findByText("42 s · 1024×768")).toBeTruthy();
     expect(((await screen.findByRole("img", { name: "A red fox in the snow" })) as HTMLImageElement).src).toContain("data:image/png;base64,");

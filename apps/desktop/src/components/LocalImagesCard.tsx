@@ -6,18 +6,19 @@
  * (`@image/<id>`) for a session or a team's Local Artist.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { LocalImageModel, LocalImagesStatus, LocalImagesTry } from "@thingmaker/contracts";
+import type { LocalImageModel, LocalImageProgress, LocalImagesStatus, LocalImagesTry } from "@thingmaker/contracts";
 import { api } from "../ipc";
 import { useStore } from "../store";
 import { bytes, fitLabel } from "../localModels";
 import { InlineImage } from "./InlineImage";
+import { ImageProgressBar } from "./ImageProgress";
 import { ProviderLogo } from "./ProviderLogo";
 import { t } from "../i18n";
 
 /** The engine install this view started: its step and last log line, or why it failed. */
 type Setup = { step: string; line?: string; error?: string };
 type Download = { completed?: number; total?: number; error?: string };
-type Trying = { prompt: string; busy: boolean; result?: LocalImagesTry; error?: string };
+type Trying = { prompt: string; busy: boolean; progress?: LocalImageProgress; result?: LocalImagesTry; error?: string };
 
 /** The test picture's description. Kept in English: image models follow it best. */
 const TRY_PROMPT = "A lighthouse on a cliff at sunset, watercolor";
@@ -165,7 +166,7 @@ export function LocalImagesCard() {
     if (!prompt || trying[id]?.busy) return;
     setTrying((all) => ({ ...all, [id]: { prompt: all[id]?.prompt ?? prompt, busy: true } }));
     try {
-      const result = await api.localImagesTry(id, prompt);
+      const result = await api.localImagesTry(id, prompt, (progress) => setTrying((all) => (all[id]?.busy ? { ...all, [id]: { ...all[id], progress } } : all)));
       setTrying((all) => ({ ...all, [id]: { prompt: all[id]?.prompt ?? prompt, busy: false, result } }));
     } catch (error) {
       setTrying((all) => ({ ...all, [id]: { prompt: all[id]?.prompt ?? prompt, busy: false, error: errorText(error) } }));
@@ -319,7 +320,7 @@ export function LocalImagesCard() {
                               {t("Generate")}
                             </button>
                           </form>
-                          {test.busy && <p className="small muted local-line">{t("Making the picture… (this takes about a minute)")}</p>}
+                          {test.busy && (test.progress ? <ImageProgressBar progress={test.progress} /> : <p className="small muted local-line">{t("Making the picture… (this takes about a minute)")}</p>)}
                           {test.error && <p className="small local-warn">{test.error}</p>}
                           {test.result && (
                             <>

@@ -28,6 +28,7 @@ import {
   type LocalImagesPullEvent,
   type LocalImagesStatus,
   type LocalImagesTry,
+  type LocalImageProgress,
   type AccountView,
   type LocalStatus,
   type UrSeatRecord,
@@ -506,8 +507,12 @@ export const api = {
   },
   localImagesPullCancel: (id: string) => call<boolean>(COMMANDS.localImagesPullCancel, { id }),
   localImagesDelete: (id: string) => call<void>(COMMANDS.localImagesDelete, { id }),
-  /** Makes one small test picture with an installed model; resolves when it is done (tens of seconds). */
-  localImagesTry: (id: string, prompt: string) => call<LocalImagesTry>(COMMANDS.localImagesTry, { id, prompt }),
+  /** Makes one small test picture with an installed model, streaming its progress; resolves when it is done (tens of seconds). */
+  localImagesTry: (id: string, prompt: string, onProgress: (progress: LocalImageProgress) => void = () => undefined) => {
+    const channel = new Channel<LocalImageProgress>();
+    channel.onmessage = onProgress;
+    return call<LocalImagesTry>(COMMANDS.localImagesTry, { id, prompt, onProgress: channel });
+  },
   providerVersions: (askLatest: boolean) => call<ProviderVersion[]>(COMMANDS.providerVersions, { askLatest }),
   providerUpdate: (provider: Provider) => call<ProviderUpdateResult>(COMMANDS.providerUpdate, { provider }),
   providerInstall: (provider: Provider) => call<string>(COMMANDS.providerInstall, { provider }),

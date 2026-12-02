@@ -94,3 +94,38 @@ describe("grouping the transcript", () => {
     expect(groups[1]?.kind === "work" && groups[1].cards.map((card) => card.key)).toEqual(["k-t1", "p1", "k-t2"]);
   });
 });
+
+describe("a picture being made", () => {
+  const picture = (status: string, progress: Record<string, unknown>, text?: string) =>
+    tool("p1", { toolKind: "other", status, title: "Making a picture · 1024×1024 · Z-Image Turbo", meta: { "thingmaker/imageProgress": { picture: 1, pictures: 1, step: 0, steps: 0, seconds: 0, model: "Z-Image Turbo", width: 1024, height: 1024, ...progress } }, ...(text ? { content: [{ type: "content", content: { type: "text", text } }] } : {}) });
+  const show = (patch: ToolPatch) => {
+    useStore.getState().sessions.s1!.projection.toolCalls.set("p1", patch);
+    return render(<ToolGroup cards={[{ kind: "tool", key: "k-p1", toolCallId: "p1" }, ...cards]} live renderCard={(card) => <span key={card.key}>{card.key}</span>} renderDetail={() => null} sessionId="s1" />);
+  };
+
+  it("is a card of its own with a bar that moves without a share while the model loads", () => {
+    show(picture("in_progress", { stage: "loading" }));
+    const bar = screen.getByRole("progressbar", { name: "Loading Z-Image Turbo" });
+    expect(bar.getAttribute("aria-valuenow")).toBeNull();
+    expect(screen.getByRole("region", { name: "Making a picture" }).textContent).toContain("Z-Image Turbo · 1024×1024");
+    expect(screen.getByText("Working"), "the rest of the run still folds into its line").toBeTruthy();
+  });
+
+  it("fills step by step with the time left, and ends as one quiet line", () => {
+    const { rerender } = show(picture("in_progress", { stage: "drawing", step: 3, steps: 9, secondsLeft: 20, pictures: 2 }));
+    const bar = screen.getByRole("progressbar", { name: "Picture 1 of 2 · Step 4 of 9 · about 20 s left" });
+    expect(bar.getAttribute("aria-valuenow")).toBe("17");
+    expect(screen.getByText("Making 2 pictures")).toBeTruthy();
+    useStore.getState().sessions.s1!.projection.toolCalls.set("p1", picture("completed", { stage: "done", step: 9, steps: 9, seconds: 41 }));
+    rerender(<ToolGroup cards={[{ kind: "tool", key: "k-p1", toolCallId: "p1" }]} live={false} renderCard={(card) => <span key={card.key}>{card.key}</span>} renderDetail={() => null} sessionId="s1" />);
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("Picture made in 41 s · Z-Image Turbo · 1024×1024");
+  });
+
+  it("says why it stopped", () => {
+    show(picture("failed", { stage: "failed" }, "Z-Image Turbo could not make the picture: out of memory"));
+    expect(screen.getByText("Z-Image Turbo could not make the picture: out of memory")).toBeTruthy();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+  });
+});
+

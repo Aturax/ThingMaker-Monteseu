@@ -14,6 +14,7 @@ import type { Card } from "../projection";
 import { useStore } from "../store";
 import { stepDoing, stepOf, summarize, type Step, type StepVerb } from "../toolSteps";
 import { IconChevron } from "./icons";
+import { ImageProgressCard, imageProgressOf } from "./ImageProgress";
 
 const GLYPH: Record<StepVerb, string> = { read: "◱", search: "⌕", list: "☰", run: "›_", edit: "✎", fetch: "↓", agent: "◎", other: "·" };
 function verbWord(verb: StepVerb): string {
@@ -95,6 +96,18 @@ export function ToolGroup({
     const patch = card.kind === "tool" ? (tools?.get(card.toolCallId) ?? null) : null;
     return { card, patch, step: patch ? stepOf(patch, rootList) : null };
   });
+  // A picture being made is a card of its own, with its progress, never
+  // folded into the run.
+  const pictures = entries.filter((entry) => imageProgressOf(entry.patch));
+  if (pictures.length > 0) {
+    const others = entries.filter((entry) => !imageProgressOf(entry.patch)).map((entry) => entry.card);
+    return (
+      <>
+        {pictures.map((entry) => entry.patch && <ImageProgressCard key={entry.card.key} patch={entry.patch} progress={imageProgressOf(entry.patch)!} />)}
+        {others.length > 0 && <ToolGroup cards={others} live={live} renderCard={renderCard} renderDetail={renderDetail} sessionId={sessionId} />}
+      </>
+    );
+  }
   const steps = entries.filter((entry): entry is { card: Card; patch: ToolPatch; step: Step } => entry.step !== null && entry.patch !== null);
   if (steps.length === 0) return <>{cards.map((card) => renderCard(card))}</>;
 

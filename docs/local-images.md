@@ -74,6 +74,25 @@ The server is ThingMaker's own executable (`--thingmaker-local-images-mcp`),
 started by the agent over stdio for that session's workspace. Generation is
 the same as the Local Artist's: offline, sandboxed, one picture at a time.
 
+## Progress
+
+MFLUX prints each denoising step on stderr (` 44%|████▍ | 4/9 [00:20<00:25]`).
+ThingMaker reads those lines into stages: waiting for the computer, loading
+the model (no share yet, so the bar moves on its own), each step with
+MFLUX's estimate of the time left, saving, then done.
+
+- In an image session or a Local Artist's job, each request is a tool call
+  whose `_meta["thingmaker/imageProgress"]` carries the stage, step counts,
+  pictures and time; the transcript draws it as a progress card, which ends
+  as a one-line "Picture made in 42 s" above the picture.
+- **Try it** on the Providers card streams the same progress.
+- The Local images connection sends MCP progress notifications (hundredths
+  of the request, with the stage in words) when the client asks for them;
+  whether a bar shows depends on the agent's app.
+
+On a 16 GB M4, Z-Image Turbo at 512 × 512 loads in about 8 s and takes
+nine steps of about 4 s.
+
 ## How it runs
 
 - The session or helper runs ThingMaker's own small ACP agent

@@ -244,9 +244,9 @@ pub struct TryResult {
 }
 
 /// Makes one 512×512 test picture in ThingMaker's folder (`tries/`), so the
-/// card can show that a model works on this computer.
+/// card can show that a model works on this computer, with its progress.
 #[tauri::command]
-pub async fn local_images_try(id: String, prompt: String, state: State<'_, AppState>) -> CommandResult<TryResult> {
+pub async fn local_images_try(id: String, prompt: String, on_progress: Channel<images::Progress>, state: State<'_, AppState>) -> CommandResult<TryResult> {
     let model = known(&id)?;
     let home = ImageHome::new(&state.data_dir);
     let description = prompt.trim().chars().take(2_000).collect::<String>();
@@ -265,7 +265,10 @@ pub async fn local_images_try(id: String, prompt: String, state: State<'_, AppSt
             save_as: Some(format!("{}-{}.png", model.id, uuid::Uuid::new_v4().simple())),
             references: Vec::new(),
         };
-        let made = images::generate(&home, model, &root, &request, &AtomicBool::new(false), &mut |_| {}).map_err(|error| match error {
+        let made = images::generate(&home, model, &root, &request, &AtomicBool::new(false), &mut |progress| {
+            let _ = on_progress.send(*progress);
+        })
+        .map_err(|error| match error {
             RunError::Cancelled => DesktopError::io("The test picture was stopped"),
             RunError::Failed(message) => DesktopError::io(message),
         })?;

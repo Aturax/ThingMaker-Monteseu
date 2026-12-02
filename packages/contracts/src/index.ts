@@ -335,6 +335,48 @@ export type LocalImagesPullEvent =
   | { kind: "done" }
   | { kind: "cancelled" }
   | { kind: "failed"; message: string };
+/**
+ * How far a picture has come: waiting for the computer, loading the model,
+ * drawing (the model's steps, with its estimate of the time left), saving,
+ * then done or failed. An image session's tool call carries it in `_meta`
+ * under {@link LOCAL_IMAGE_PROGRESS_META}, with the model and size; the
+ * Providers card's test picture streams it.
+ */
+export type LocalImageStage = "waiting" | "loading" | "drawing" | "saving" | "done" | "failed";
+export type LocalImageProgress = {
+  stage: LocalImageStage;
+  /** From 1. */
+  picture: number;
+  pictures: number;
+  step: number;
+  /** 0 until the model says how many steps it takes. */
+  steps: number;
+  secondsLeft?: number | null;
+  /** Since the request started. */
+  seconds: number;
+  model?: string;
+  width?: number;
+  height?: number;
+};
+export const LOCAL_IMAGE_PROGRESS_META = "thingmaker/imageProgress";
+/** The share done, 0 to 1, across the pictures; null while it cannot be measured (waiting, loading the first model). Mirrors the supervisor's `Progress::fraction`. */
+export function imageProgressFraction(progress: LocalImageProgress): number | null {
+  const before = Math.max(0, progress.picture - 1);
+  const pictures = Math.max(1, progress.pictures);
+  switch (progress.stage) {
+    case "waiting":
+    case "failed":
+      return null;
+    case "loading":
+      return progress.picture <= 1 ? null : before / pictures;
+    case "drawing":
+      return progress.steps > 0 ? (before + progress.step / progress.steps) / pictures : before / pictures;
+    case "saving":
+      return (before + 1) / pictures;
+    case "done":
+      return 1;
+  }
+}
 /** A test picture made from the Providers card, kept in ThingMaker's data folder (absolute path). */
 export type LocalImagesTry = { path: string; seconds: number; width: number; height: number; seed: number };
 

@@ -268,11 +268,24 @@ impl Agent {
         self.store(&session_id, &model, &history);
         let mut text = String::new();
         let think = self.backend.thinks(&model).then_some(think);
+        let mut opened = std::collections::HashSet::new();
         let ended = self.backend.chat(&model, &history, self.config.window, think, &cancel, &mut |chunk| match chunk {
             ChatChunk::Thinking(thought) => self.update(&session_id, json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": thought } })),
             ChatChunk::Text(piece) => {
                 text.push_str(&piece);
                 self.update(&session_id, json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": piece } }));
+            }
+            // The first update opens the call; the rest change it.
+            ChatChunk::Tool(tool) => {
+                let first = opened.insert(tool.id.clone());
+                let mut update = json!({ "sessionUpdate": if first { "tool_call" } else { "tool_call_update" }, "toolCallId": tool.id, "title": tool.title, "kind": "other", "status": tool.status });
+                if let Some(line) = tool.text {
+                    update["content"] = json!([{ "type": "content", "content": { "type": "text", "text": line } }]);
+                }
+                if let Some(meta) = tool.meta {
+                    update["_meta"] = meta;
+                }
+                self.update(&session_id, update);
             }
         });
         let reply = (!text.is_empty()).then(|| ChatMessage { role: "assistant".into(), content: text, images: Vec::new() });
@@ -519,6 +532,48 @@ mod tests {
         assert_eq!(result(&out, 2)["error"]["message"], json!("Ollama is not running"));
         assert!(result(&out, 3).get("error").is_some());
         assert!(result(&out, 4).get("error").is_some(), "a chat has no tools");
+    }
+
+    /// Shows its work as a tool call, then answers.
+    struct Painter;
+
+    impl ChatBackend for Painter {
+        fn models(&self) -> Vec<String> {
+            vec!["painter".into()]
+        }
+        fn thinks(&self, _: &str) -> bool {
+            false
+        }
+        fn chat(&self, _: &str, _: &[ChatMessage], _: Option<u64>, _: Option<bool>, _: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String> {
+            let tool = |status, text: Option<&str>, step: u32| ChatChunk::Tool(super::super::ollama::ToolUpdate { id: "picture-1".into(), title: "Making a picture".into(), status, text: text.map(str::to_string), meta: Some(json!({ "thingmaker/imageProgress": { "step": step, "steps": 4 } })) });
+            on_chunk(tool("in_progress", None, 0));
+            on_chunk(tool("in_progress", Some("Step 2 of 4"), 2));
+            on_chunk(tool("completed", Some("Done in 9 s"), 4));
+            on_chunk(ChatChunk::Text("![a](a.png)".into()));
+            Ok(ChatEnd::Done(Default::default()))
+        }
+    }
+
+    #[test]
+    fn work_shows_as_a_tool_call_that_opens_once_and_then_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = [json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{}})].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let sink = Sink::default();
+        serve(Cursor::new(input), Box::new(sink.clone()), Arc::new(Painter), ChatConfig { dir: dir.path().into(), model: "painter".into(), window: None });
+        let first: Value = serde_json::from_str(String::from_utf8(sink.0.lock().unwrap().clone()).unwrap().lines().next().unwrap()).unwrap();
+        let id = first["result"]["sessionId"].as_str().unwrap().to_string();
+        let sink = Sink::default();
+        let input = [json!({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":id}}), json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":"an apple"}]}})].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        serve(Cursor::new(input), Box::new(sink.clone()), Arc::new(Painter), ChatConfig { dir: dir.path().into(), model: "painter".into(), window: None });
+        let out: Vec<Value> = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let tools: Vec<&Value> = out.iter().map(|m| &m["params"]["update"]).filter(|u| u["toolCallId"] == json!("picture-1")).collect();
+        assert_eq!(tools.iter().map(|u| u["sessionUpdate"].as_str().unwrap()).collect::<Vec<_>>(), ["tool_call", "tool_call_update", "tool_call_update"]);
+        assert_eq!((tools[0]["kind"].as_str(), tools[0]["status"].as_str(), tools[0].get("content")), (Some("other"), Some("in_progress"), None));
+        assert_eq!(tools[1]["content"][0]["content"]["text"], json!("Step 2 of 4"));
+        assert_eq!(tools[1]["_meta"]["thingmaker/imageProgress"]["step"], json!(2));
+        assert_eq!(tools[2]["status"], json!("completed"));
+        let (_, messages) = read_conversation(&dir.path().join(format!("{id}.jsonl"))).unwrap();
+        assert_eq!(messages.last().unwrap().content, "![a](a.png)", "only the answer is kept, not the progress");
     }
 
     #[test]

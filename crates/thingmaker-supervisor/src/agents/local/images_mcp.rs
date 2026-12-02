@@ -204,13 +204,20 @@ impl Server {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         });
-        let progress = params.get("_meta").and_then(|meta| meta.get("progressToken")).cloned();
-        let mut step = 0u64;
-        let outcome = self.generate(params, cancel, &mut |status| {
-            if let Some(token) = &progress {
-                step += 1;
-                self.send(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": token, "progress": step, "message": status } }));
+        // Progress in hundredths of the whole request, never going back, with
+        // the stage in words: what a client that shows tool progress draws.
+        let token = params.get("_meta").and_then(|meta| meta.get("progressToken")).cloned();
+        let mut sent: Option<(u64, String)> = None;
+        let outcome = self.generate(params, cancel, &mut |progress, model| {
+            let Some(token) = &token else { return };
+            let done = sent.as_ref().map_or(0, |(done, _)| *done);
+            let done = progress.fraction().map_or(done, |fraction| ((fraction * 100.0).round() as u64).max(done));
+            let message = progress.label(model);
+            if sent.as_ref() == Some(&(done, message.clone())) {
+                return;
             }
+            self.send(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": token, "progress": done, "total": 100, "message": message } }));
+            sent = Some((done, message));
         });
         finished.store(true, Ordering::Relaxed);
         self.running.lock().unwrap().remove(&key);
@@ -222,15 +229,15 @@ impl Server {
         self.reply(id, result);
     }
 
-    fn generate(&self, params: &Value, cancel: &AtomicBool, on_status: &mut dyn FnMut(&str)) -> Result<String, String> {
+    fn generate(&self, params: &Value, cancel: &AtomicBool, on_progress: &mut dyn FnMut(&images::Progress, &images::ImageModel)) -> Result<String, String> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
         if name != TOOL {
             return Err(format!("local-images has no tool {name}"));
         }
         let args = params.get("arguments").cloned().unwrap_or(Value::Null);
         let (model, request) = request(&self.home, &args)?;
-        on_status(&format!("Making {} with {}", if request.count == 1 { "a picture".to_string() } else { format!("{} pictures", request.count) }, model.name));
-        match images::generate(&self.home, model, &self.root, &request, cancel, on_status) {
+        on_progress(&images::Progress::new(request.count), model);
+        match images::generate(&self.home, model, &self.root, &request, cancel, &mut |progress| on_progress(progress, model)) {
             Ok(made) => Ok(images::reply(model, &self.root, &request, &made, None)),
             Err(RunError::Cancelled) => Err("Stopped before the picture was finished.".into()),
             Err(RunError::Failed(message)) => Err(message),

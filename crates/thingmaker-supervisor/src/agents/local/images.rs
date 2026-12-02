@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     chat_agent::ChatBackend,
-    ollama::{ChatChunk, ChatEnd, ChatMessage},
+    ollama::{ChatChunk, ChatEnd, ChatMessage, ToolUpdate},
     recommended::Fit,
 };
 
@@ -811,6 +811,107 @@ fn destinations(root: &Path, request: &ImageRequest) -> Result<Vec<PathBuf>, Str
 // ---------------------------------------------------------------------------
 // Generating
 
+/// Where a request is: waiting for the computer, loading the model, drawing
+/// (MFLUX's denoising steps), saving, then done or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Waiting,
+    Loading,
+    Drawing,
+    Saving,
+    Done,
+    Failed,
+}
+
+/// How far a request has come, as the screens draw it. `picture` counts
+/// from 1; `steps` is 0 until the model says how many it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub stage: Stage,
+    pub picture: u32,
+    pub pictures: u32,
+    pub step: u32,
+    pub steps: u32,
+    /// MFLUX's own estimate, once a step has been timed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds_left: Option<u32>,
+    /// Since the request started, waiting included.
+    pub seconds: u32,
+}
+
+impl Progress {
+    pub fn new(pictures: u32) -> Self {
+        Self { stage: Stage::Loading, picture: 1, pictures: pictures.max(1), step: 0, steps: 0, seconds_left: None, seconds: 0 }
+    }
+
+    /// The share done, 0 to 1, across all the pictures; `None` while
+    /// nothing can be measured yet (waiting, or loading the first model).
+    pub fn fraction(&self) -> Option<f64> {
+        let done_before = f64::from(self.picture.saturating_sub(1));
+        let pictures = f64::from(self.pictures.max(1));
+        match self.stage {
+            Stage::Waiting => None,
+            Stage::Loading if self.picture <= 1 => None,
+            Stage::Loading => Some(done_before / pictures),
+            Stage::Drawing if self.steps > 0 => Some((done_before + f64::from(self.step) / f64::from(self.steps)) / pictures),
+            Stage::Drawing => Some(done_before / pictures),
+            Stage::Saving => Some((done_before + 1.0) / pictures),
+            Stage::Done => Some(1.0),
+            Stage::Failed => None,
+        }
+    }
+
+    /// In words: `Picture 1 of 2 · Step 3 of 9 · about 20 s left`. For an
+    /// agent reading progress, and a transcript that cannot draw the bar.
+    pub fn label(&self, model: &ImageModel) -> String {
+        let mut parts = Vec::new();
+        if self.pictures > 1 && !matches!(self.stage, Stage::Waiting | Stage::Done) {
+            parts.push(format!("Picture {} of {}", self.picture, self.pictures));
+        }
+        match self.stage {
+            Stage::Waiting => parts.push("Waiting for another picture to finish on this computer".into()),
+            Stage::Loading => parts.push(format!("Loading {}", model.name)),
+            // The step being drawn: `step` counts the ones finished.
+            Stage::Drawing if self.steps > 0 => {
+                parts.push(format!("Step {} of {}", (self.step + 1).min(self.steps), self.steps));
+                if let Some(left) = self.seconds_left {
+                    parts.push(format!("about {left} s left"));
+                }
+            }
+            Stage::Drawing => parts.push("Drawing".into()),
+            Stage::Saving => parts.push("Saving".into()),
+            Stage::Done => parts.push(format!("Done in {} s", self.seconds)),
+            Stage::Failed => parts.push("Stopped".into()),
+        }
+        parts.join(" · ")
+    }
+}
+
+/// MFLUX's step counter, as tqdm prints it on stderr:
+/// ` 44%|████▍     | 4/9 [00:20<00:25,  5.01s/it]` → (4, 9, Some(25)).
+pub fn parse_step(line: &str) -> Option<(u32, u32, Option<u32>)> {
+    let after_bar = line.rsplit_once('|').map_or(line, |(_, rest)| rest).trim_start();
+    let (counts, rest) = after_bar.split_once(" [")?;
+    let (step, steps) = counts.trim().split_once('/')?;
+    let (step, steps): (u32, u32) = (step.trim().parse().ok()?, steps.trim().parse().ok()?);
+    if steps == 0 || step > steps {
+        return None;
+    }
+    let left = rest.split_once('<').and_then(|(_, after)| after.split([',', ']']).next()).and_then(clock_seconds);
+    Some((step, steps, left))
+}
+
+/// `00:25` or `1:02:03` in seconds; `?` (not yet known) is `None`.
+fn clock_seconds(text: &str) -> Option<u32> {
+    let mut total = 0u32;
+    for part in text.trim().split(':') {
+        total = total.checked_mul(60)?.checked_add(part.parse().ok()?)?;
+    }
+    Some(total)
+}
+
 /// A picture made.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -825,7 +926,9 @@ pub struct Made {
 /// Makes the pictures a request asks for with `model`, one at a time and
 /// one request at a time on this computer (others wait their turn).
 /// Relative paths in the request are read against `root`.
-pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &ImageRequest, cancel: &AtomicBool, on_status: &mut dyn FnMut(&str)) -> Result<Vec<Made>, RunError> {
+pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &ImageRequest, cancel: &AtomicBool, on_progress: &mut dyn FnMut(&Progress)) -> Result<Vec<Made>, RunError> {
+    let began = Instant::now();
+    let mut progress = Progress::new(request.count);
     if home.engine_version().is_none() {
         return Err(RunError::Failed("The image engine is not installed. Install it in Providers, under Local Image Generation.".into()));
     }
@@ -868,7 +971,8 @@ pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &Ima
             Ok(()) => break,
             Err(fs::TryLockError::WouldBlock) => {
                 if !said_waiting {
-                    on_status("Waiting for another picture to finish on this computer…");
+                    progress.stage = Stage::Waiting;
+                    on_progress(&progress);
                     said_waiting = true;
                 }
                 if cancel.load(Ordering::Relaxed) {
@@ -884,9 +988,8 @@ pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &Ima
     let mut made = Vec::new();
     for (index, target) in targets.iter().enumerate() {
         let seed = request.seed.map(|seed| seed.wrapping_add(index as u32)).unwrap_or_else(random_seed);
-        if targets.len() > 1 {
-            on_status(&format!("Picture {} of {}…", index + 1, targets.len()));
-        }
+        progress = Progress { stage: Stage::Loading, picture: index as u32 + 1, step: 0, steps: 0, seconds_left: None, seconds: began.elapsed().as_secs() as u32, ..progress };
+        on_progress(&progress);
         let parent = target.parent().unwrap_or(root);
         make_inside(root, parent)?;
         let extension = target.extension().map(|ext| ext.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
@@ -931,7 +1034,18 @@ pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &Ima
             .env_remove("PYTHONHOME")
             .env_remove("VIRTUAL_ENV");
         let started = Instant::now();
-        let outcome = run(command, cancel, GENERATION_TIMEOUT, &mut |_| {});
+        // Each of MFLUX's step lines moves the bar; the last step is
+        // followed by decoding and saving.
+        let outcome = run(command, cancel, GENERATION_TIMEOUT, &mut |line| {
+            let Some((step, steps, left)) = parse_step(line) else { return };
+            let stage = if step >= steps { Stage::Saving } else { Stage::Drawing };
+            let left = if stage == Stage::Drawing { left } else { None };
+            if (stage, step, steps, left) == (progress.stage, progress.step, progress.steps, progress.seconds_left) {
+                return;
+            }
+            progress = Progress { stage, step, steps, seconds_left: left, seconds: began.elapsed().as_secs() as u32, ..progress };
+            on_progress(&progress);
+        });
         if let Err(error) = outcome {
             let _ = fs::remove_file(&temporary);
             return Err(match error {
@@ -945,6 +1059,7 @@ pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &Ima
         fs::rename(&temporary, target).map_err(|error| RunError::Failed(format!("could not save {}: {error}", target.display())))?;
         made.push(Made { path: target.clone(), width: request.width, height: request.height, seed, seconds: started.elapsed().as_secs_f64() });
     }
+    on_progress(&Progress { stage: Stage::Done, step: progress.steps, seconds_left: None, seconds: began.elapsed().as_secs() as u32, picture: progress.pictures, ..progress });
     Ok(made)
 }
 
@@ -1013,17 +1128,50 @@ impl ChatBackend for ImageBackend {
                 note = Some(format!("{} cannot start from a picture, so the attached one was not used.", spec.name));
             }
         }
-        let what = if request.count == 1 { "a picture".to_string() } else { format!("{} pictures", request.count) };
-        let from = if request.references.is_empty() { String::new() } else { " from the reference".to_string() };
-        on_chunk(ChatChunk::Thinking(format!("Making {what}{from}, {}×{}, with {} on this computer.\n", request.width, request.height, spec.name)));
-        let made = match generate(&self.home, spec, &self.root, &request, cancel, &mut |status| on_chunk(ChatChunk::Thinking(format!("{status}\n")))) {
-            Ok(made) => made,
-            Err(RunError::Cancelled) => return Ok(ChatEnd::Cancelled),
-            Err(RunError::Failed(message)) => return Err(message),
+        // The picture's progress is a tool call the transcript draws as a
+        // progress card: loading, each step with the time left, saving.
+        let what = if request.count == 1 { "Making a picture".to_string() } else { format!("Making {} pictures", request.count) };
+        let from = if request.references.is_empty() { "" } else { " from the reference" };
+        let id = format!("picture-{}", uuid::Uuid::new_v4().simple());
+        let title = format!("{what}{from} · {}×{} · {}", request.width, request.height, spec.name);
+        let update = |status: &'static str, progress: &Progress, text: Option<String>| {
+            ChatChunk::Tool(ToolUpdate { id: id.clone(), title: title.clone(), status, text, meta: Some(progress_meta(spec, &request, progress)) })
         };
+        on_chunk(update("in_progress", &Progress::new(request.count), None));
+        let mut last = Progress::new(request.count);
+        let outcome = generate(&self.home, spec, &self.root, &request, cancel, &mut |progress| {
+            last = *progress;
+            if progress.stage != Stage::Done {
+                on_chunk(update("in_progress", progress, Some(progress.label(spec))));
+            }
+        });
+        let failed = Progress { stage: Stage::Failed, seconds_left: None, ..last };
+        let made = match outcome {
+            Ok(made) => made,
+            Err(RunError::Cancelled) => {
+                on_chunk(update("failed", &failed, Some("Stopped".into())));
+                return Ok(ChatEnd::Cancelled);
+            }
+            Err(RunError::Failed(message)) => {
+                on_chunk(update("failed", &failed, Some(message.clone())));
+                return Err(message);
+            }
+        };
+        on_chunk(update("completed", &last, Some(last.label(spec))));
         on_chunk(ChatChunk::Text(reply(spec, &self.root, &request, &made, note.as_deref())));
         Ok(ChatEnd::Done(Default::default()))
     }
+}
+
+/// The `_meta` of a picture's tool call: the progress, and what is drawn.
+pub const PROGRESS_META: &str = "thingmaker/imageProgress";
+
+fn progress_meta(model: &ImageModel, request: &ImageRequest, progress: &Progress) -> serde_json::Value {
+    let mut value = serde_json::to_value(progress).unwrap_or_default();
+    value["model"] = model.name.into();
+    value["width"] = request.width.into();
+    value["height"] = request.height.into();
+    serde_json::json!({ PROGRESS_META: value })
 }
 
 /// Runs the image agent over stdin and stdout until stdin closes. The
@@ -1153,6 +1301,30 @@ mod tests {
     }
 
     #[test]
+    fn mflux_step_lines_become_progress() {
+        assert_eq!(parse_step(" 44%|████▍     | 4/9 [00:20<00:25,  5.01s/it]"), Some((4, 9, Some(25))));
+        assert_eq!(parse_step("  0%|          | 0/4 [00:00<?, ?it/s]"), Some((0, 4, None)));
+        assert_eq!(parse_step("100%|██████████| 4/4 [1:02:03<00:00,  2.12s/it]"), Some((4, 4, Some(0))));
+        assert_eq!(parse_step("INFO: Image saved successfully at: /tmp/a.png"), None);
+        assert_eq!(parse_step("Peak MLX memory: 3.10 GB"), None);
+        assert_eq!(parse_step(" 50%|█████     | 9/4 [00:01<00:01]"), None, "a count past its total is not a step");
+
+        let z = model("z-image-turbo").unwrap();
+        let mut progress = Progress::new(2);
+        assert_eq!((progress.fraction(), progress.label(z).as_str()), (None, "Picture 1 of 2 · Loading Z-Image Turbo"), "the first load cannot be measured");
+        progress = Progress { stage: Stage::Drawing, step: 3, steps: 9, seconds_left: Some(20), ..progress };
+        assert!((progress.fraction().unwrap() - 1.0 / 6.0).abs() < 1e-9, "a third of the first of two pictures");
+        assert_eq!(progress.label(z), "Picture 1 of 2 · Step 4 of 9 · about 20 s left", "three finished, the fourth being drawn");
+        assert_eq!(Progress { step: 0, seconds_left: None, ..progress }.label(z), "Picture 1 of 2 · Step 1 of 9");
+        progress = Progress { picture: 2, stage: Stage::Loading, ..progress };
+        assert_eq!(progress.fraction(), Some(0.5));
+        let one = Progress { stage: Stage::Saving, step: 9, steps: 9, ..Progress::new(1) };
+        assert_eq!((one.fraction(), one.label(z).as_str()), (Some(1.0), "Saving"));
+        assert_eq!(Progress { stage: Stage::Done, seconds: 41, ..one }.label(z), "Done in 41 s");
+        assert_eq!(serde_json::to_value(Progress { seconds_left: Some(5), ..one }).unwrap(), serde_json::json!({"stage":"saving","picture":1,"pictures":1,"step":9,"steps":9,"secondsLeft":5,"seconds":0}));
+    }
+
+    #[test]
     fn fit_against_memory() {
         let small = model("flux2-klein-4b").unwrap();
         let large = model("flux2-klein-9b").unwrap();
@@ -1246,7 +1418,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let model = home.installed().first().copied().expect("an installed image model");
         let request = parse_request("A small red cube on a white table, studio light\nSize: 512\nSave as: cube.png\nSeed: 1").unwrap();
-        let made = generate(&home, model, root.path(), &request, &AtomicBool::new(false), &mut |status| eprintln!("{status}")).unwrap();
+        let made = generate(&home, model, root.path(), &request, &AtomicBool::new(false), &mut |progress| eprintln!("{progress:?}")).unwrap();
         eprintln!("{}", reply(model, root.path(), &request, &made, None));
         let bytes = fs::read(root.path().join("cube.png")).unwrap();
         assert!(bytes.starts_with(b"\x89PNG"));

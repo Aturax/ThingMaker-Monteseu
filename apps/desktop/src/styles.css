@@ -12625,3 +12625,41 @@ html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(1
   flex-direction: column;
   gap: 6px;
 }
+
+/* ---------- A local image model's progress ---------- */
+
+.image-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 6px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  max-width: 560px;
+}
+
+.image-progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.image-progress-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.image-progress-done {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.image-progress-failed {
+  border-color: var(--warn);
+}
+

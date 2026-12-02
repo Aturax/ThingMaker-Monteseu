@@ -96,10 +96,26 @@ pub struct ChatMessage {
 }
 
 /// A piece of a streamed reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ChatChunk {
     Thinking(String),
     Text(String),
+    /// Work shown as a tool call while the reply is made: an image model's
+    /// progress. Ollama never sends one.
+    Tool(ToolUpdate),
+}
+
+/// A tool call opened by its first update and changed by the next ones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolUpdate {
+    pub id: String,
+    pub title: String,
+    /// `in_progress`, `completed` or `failed`.
+    pub status: &'static str,
+    /// A line of text in the call, when there is one.
+    pub text: Option<String>,
+    /// The call's `_meta`.
+    pub meta: Option<Value>,
 }
 
 /// Totals Ollama reports when a reply is done.
