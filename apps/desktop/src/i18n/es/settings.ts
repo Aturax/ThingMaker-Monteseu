@@ -525,6 +525,8 @@ export const settings: Record<string, string> = {
   "Led by {provider}: this session starts on {provider} with your first message.": "Lo dirige {provider}: esta sesión empieza en {provider} con tu primer mensaje.",
   "This session's own team": "El equipo propio de esta sesión",
   "Work with a team": "Trabajar con un equipo",
+  "No team (solo)": "Sin equipo (solo)",
+  "One model works alone, with no helpers": "Un único modelo trabaja solo, sin ayudantes",
   "No saved teams yet.": "Aún no hay equipos guardados.",
   "Make a team in Teams…": "Crea un equipo en Equipos…",
   "Go to Teams…": "Ir a Equipos…",

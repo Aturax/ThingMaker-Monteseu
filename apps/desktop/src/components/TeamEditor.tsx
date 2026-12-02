@@ -23,6 +23,9 @@ import { t } from "../i18n";
 /** The menu and the card beside it, with the gap between. */
 const POP_WIDTH = 616;
 
+/** The menu's "no team" entry, as a hover key no saved team can have. */
+const SOLO = "\u0000solo";
+
 /** What the session works with now, as a team to show. */
 type Shown = { id: string; name: string; orchestrator: OrchestratorChoice; combo: Combo };
 
@@ -149,17 +152,25 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
   const current = presets.find((preset) => presetMatches(preset, leading, team));
   // No team yet: the chip offers to set one, and there is no "own team" to list.
   const unset = !current && team.workers.length === 0;
-  const own: Shown | null = current || unset
-    ? null
-    : (() => {
-        const options = asConfigOptions(session.snapshot.configOptions);
-        const value = (option: { currentValue?: unknown } | undefined) => (typeof option?.currentValue === "string" && option.currentValue !== "default" ? option.currentValue : undefined);
-        const model = pending ? pending.model : value(options.find((option) => option.configId === "model"));
-        const effort = pending ? pending.effort : value(options.find((option) => isEffortOption(option.configId)));
-        return { id: "", name: t("This session's own team"), orchestrator: { provider: leading, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, combo: team };
-      })();
+  // Who leads the next message, with the session's own model and effort.
+  const lead: OrchestratorChoice = (() => {
+    const options = asConfigOptions(session.snapshot.configOptions);
+    const value = (option: { currentValue?: unknown } | undefined) => (typeof option?.currentValue === "string" && option.currentValue !== "default" ? option.currentValue : undefined);
+    const model = pending ? pending.model : value(options.find((option) => option.configId === "model"));
+    const effort = pending ? pending.effort : value(options.find((option) => isEffortOption(option.configId)));
+    return { provider: leading, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+  })();
+  const own: Shown | null = current || unset ? null : { id: "", name: t("This session's own team"), orchestrator: lead, combo: team };
+  // Working alone: the lead stays, its helpers go.
+  const alone: Shown = { id: SOLO, name: t("No team (solo)"), orchestrator: lead, combo: { ...team, workers: [] } };
   const label = current ? current.name : team.workers.length === 0 ? t("solo") : team.workers.map((worker) => worker.name).join(" + ");
-  const shown: Shown | null = (hovered === "" ? own : presets.find((preset) => preset.id === hovered)) ?? (current ?? own);
+  const shown: Shown | null = (hovered === "" ? own : hovered === SOLO ? alone : presets.find((preset) => preset.id === hovered)) ?? (current ?? own);
+
+  const goSolo = async () => {
+    setOpen(false);
+    if (unset) return;
+    await saveTeam(sessionId, alone.combo);
+  };
 
   const apply = async (preset: TeamPreset) => {
     setOpen(false);
@@ -202,6 +213,21 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
         <div className={`team-menu-pop ${leftward ? "team-menu-pop-left" : ""}`}>
           <div aria-label={t("Teams")} className="team-menu" ref={menu} role="menu">
             <span className="model-menu-caption">{t("Work with a team")}</span>
+            <button
+              aria-checked={unset}
+              className="team-menu-item"
+              onClick={() => void goSolo()}
+              onFocus={() => setHovered(SOLO)}
+              onMouseEnter={() => setHovered(SOLO)}
+              role="menuitemradio"
+              type="button"
+            >
+              <span className="team-menu-text">
+                <span className="team-menu-name">{t("No team (solo)")}</span>
+                <span className="small muted">{t("One model works alone, with no helpers")}</span>
+              </span>
+              {unset && <IconCheck size={13} />}
+            </button>
             {own && (
               <button
                 aria-checked="true"
