@@ -134,4 +134,8 @@ export const local: Record<string, string> = {
   "{model} can only make new pictures. To edit this one, switch the session to FLUX.2 [klein].": "{model} solo puede hacer imágenes nuevas. Para editar esta, cambia la sesión a FLUX.2 [klein].",
   "Edit {path}": "Editar {path}",
   "Edit this picture: your next message changes it": "Editar esta imagen: tu próximo mensaje la cambia",
+  "About {path}": "Sobre {path}",
+  "About this picture": "Sobre esta imagen",
+  "seed {seed}": "semilla {seed}",
+  "seeds {seeds}": "semillas {seeds}",
 };

@@ -208,6 +208,7 @@ export function InlineImage({ workspaceId, relative, alt, generated, local, edit
   const openUrl = useStore((s) => s.openUrl);
   const [image, setImage] = useState<WorkspaceImage | null | undefined>(undefined);
   const [large, setLarge] = useState(false);
+  const [about, setAbout] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -244,8 +245,14 @@ export function InlineImage({ workspaceId, relative, alt, generated, local, edit
         <button className="inline-image-button" onClick={() => setLarge(true)} title={t("Open larger")} type="button">
           <img alt={alt ?? relative} src={src} />
         </button>
-        {editIn && <EditPicture absolutePath={image.absolutePath} relative={relative} sessionId={editIn} />}
-        <figcaption className="small muted">
+        {/* The picture's details stay out of the way until asked for. */}
+        <span className="inline-image-tools">
+          <button aria-expanded={about} aria-label={t("About {path}", { path: relative })} className={`icon-button inline-image-about ${about ? "on" : ""}`} onClick={() => setAbout(!about)} title={t("About this picture")} type="button">
+            ?
+          </button>
+          {editIn && <EditPicture absolutePath={image.absolutePath} relative={relative} sessionId={editIn} />}
+        </span>
+        {about && <figcaption className="small muted">
           <span className="mono" title={image.absolutePath}>{relative}</span> · {image.width}×{image.height} · {(image.bytes / 1024).toFixed(0)} KiB
           {image.credentials?.generator ? (
             <span title={t("Generator recorded in the file's Content Credentials (C2PA manifest), read as recorded and not signature-verified")}>
@@ -253,7 +260,7 @@ export function InlineImage({ workspaceId, relative, alt, generated, local, edit
               {image.credentials.generatorVersion ? ` ${image.credentials.generatorVersion}` : ""}
             </span>
           ) : null}
-        </figcaption>
+        </figcaption>}
       </figure>
       {large && (
         <div aria-modal="true" className="modal-backdrop" onClick={() => setLarge(false)} role="dialog">

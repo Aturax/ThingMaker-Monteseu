@@ -116,10 +116,10 @@ describe("a picture being made", () => {
     const bar = screen.getByRole("progressbar", { name: "Picture 1 of 2 · Step 4 of 9 · about 20 s left" });
     expect(bar.getAttribute("aria-valuenow")).toBe("17");
     expect(screen.getByText("Making 2 pictures")).toBeTruthy();
-    useStore.getState().sessions.s1!.projection.toolCalls.set("p1", picture("completed", { stage: "done", step: 9, steps: 9, seconds: 41 }));
+    useStore.getState().sessions.s1!.projection.toolCalls.set("p1", picture("completed", { stage: "done", step: 9, steps: 9, seconds: 41, seeds: [7] }));
     rerender(<ToolGroup cards={[{ kind: "tool", key: "k-p1", toolCallId: "p1" }]} live={false} renderCard={(card) => <span key={card.key}>{card.key}</span>} renderDetail={() => null} sessionId="s1" />);
     expect(screen.queryByRole("progressbar")).toBeNull();
-    expect(screen.getByRole("status").textContent).toBe("Picture made in 41 s · Z-Image Turbo · 1024×1024");
+    expect(screen.getByRole("status").textContent).toBe("Picture made in 41 s · Z-Image Turbo · 1024×1024 · seed 7");
   });
 
   it("keeps the calls around it in their order, and says when a picture was cut short", () => {

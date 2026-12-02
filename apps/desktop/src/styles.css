@@ -12672,16 +12672,26 @@ html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(1
   position: relative;
 }
 
-.inline-image-edit {
+.inline-image-tools {
   position: absolute;
   top: 8px;
   right: 8px;
+  display: flex;
+  gap: 4px;
+}
+
+.inline-image-edit,
+.inline-image-about {
   background: var(--panel-2);
   border: 1px solid var(--border);
   opacity: 0.85;
+  font-size: 12px;
+  font-weight: 600;
 }
 
-.inline-image-edit:hover:not(:disabled) {
+.inline-image-about.on,
+.inline-image-edit:hover:not(:disabled),
+.inline-image-about:hover {
   opacity: 1;
   color: var(--accent);
 }

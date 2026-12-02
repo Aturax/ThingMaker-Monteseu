@@ -1077,8 +1077,9 @@ fn random_seed() -> u32 {
 }
 
 /// The reply for pictures made: each as workspace Markdown, which the
-/// transcript shows inline, with what it took.
-pub fn reply(model: &ImageModel, root: &Path, request: &ImageRequest, made: &[Made], note: Option<&str>) -> String {
+/// transcript shows inline. With `facts`, a line under each says its path,
+/// size, seed, model and time, for an agent that reads rather than sees.
+pub fn reply(model: &ImageModel, root: &Path, request: &ImageRequest, made: &[Made], note: Option<&str>, facts: bool) -> String {
     let alt: String = request.prompt.lines().next().unwrap_or_default().chars().filter(|c| !matches!(c, '[' | ']')).take(80).collect();
     let mut text = String::new();
     if let Some(note) = note {
@@ -1087,7 +1088,10 @@ pub fn reply(model: &ImageModel, root: &Path, request: &ImageRequest, made: &[Ma
     }
     for picture in made {
         let shown = picture.path.strip_prefix(root).map(|path| path.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| picture.path.to_string_lossy().into_owned());
-        text.push_str(&format!("![{alt}]({shown})\n\n`{shown}` · {}×{} · seed {} · {} · {:.0} s\n\n", picture.width, picture.height, picture.seed, model.name, picture.seconds));
+        text.push_str(&format!("![{alt}]({shown})\n\n"));
+        if facts {
+            text.push_str(&format!("`{shown}` · {}×{} · seed {} · {} · {:.0} s\n\n", picture.width, picture.height, picture.seed, model.name, picture.seconds));
+        }
     }
     text.trim_end().to_string()
 }
@@ -1164,8 +1168,10 @@ impl ChatBackend for ImageBackend {
                 return Err(message);
             }
         };
-        on_chunk(update("completed", &last, Some(last.label(spec))));
-        on_chunk(ChatChunk::Text(reply(spec, &self.root, &request, &made, note.as_deref())));
+        let seeds: Vec<u32> = made.iter().map(|picture| picture.seed).collect();
+        on_chunk(ChatChunk::Tool(ToolUpdate { id: id.clone(), title: title.clone(), status: "completed", text: Some(last.label(spec)), meta: Some(with_seeds(progress_meta(spec, &request, &last), &seeds)) }));
+        // The picture alone: the progress card's last line has the rest.
+        on_chunk(ChatChunk::Text(reply(spec, &self.root, &request, &made, note.as_deref(), false)));
         Ok(ChatEnd::Done(Default::default()))
     }
 }
@@ -1179,6 +1185,11 @@ fn progress_meta(model: &ImageModel, request: &ImageRequest, progress: &Progress
     value["width"] = request.width.into();
     value["height"] = request.height.into();
     serde_json::json!({ PROGRESS_META: value })
+}
+
+fn with_seeds(mut meta: serde_json::Value, seeds: &[u32]) -> serde_json::Value {
+    meta[PROGRESS_META]["seeds"] = serde_json::json!(seeds);
+    meta
 }
 
 /// Runs the image agent over stdin and stdout until stdin closes. The
@@ -1277,7 +1288,8 @@ mod tests {
         let model = model("@image/flux2-klein-4b").unwrap();
         let request = parse_request("A [red] fox").unwrap();
         let made = [Made { path: "/w/output/imagegen/fox.png".into(), width: 1024, height: 1024, seed: 7, seconds: 41.6 }];
-        let text = reply(model, Path::new("/w"), &request, &made, None);
+        let text = reply(model, Path::new("/w"), &request, &made, None, true);
+        assert_eq!(reply(model, Path::new("/w"), &request, &made, None, false), "![A red fox](output/imagegen/fox.png)", "for a person: the picture alone");
         assert_eq!(text, "![A red fox](output/imagegen/fox.png)\n\n`output/imagegen/fox.png` · 1024×1024 · seed 7 · FLUX.2 [klein] 4B · 42 s");
     }
 
@@ -1438,7 +1450,7 @@ mod tests {
         let model = home.installed().first().copied().expect("an installed image model");
         let request = parse_request("A small red cube on a white table, studio light\nSize: 512\nSave as: cube.png\nSeed: 1").unwrap();
         let made = generate(&home, model, root.path(), &request, &AtomicBool::new(false), &mut |progress| eprintln!("{progress:?}")).unwrap();
-        eprintln!("{}", reply(model, root.path(), &request, &made, None));
+        eprintln!("{}", reply(model, root.path(), &request, &made, None, true));
         let bytes = fs::read(root.path().join("cube.png")).unwrap();
         assert!(bytes.starts_with(b"\x89PNG"));
     }

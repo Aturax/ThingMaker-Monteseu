@@ -237,7 +237,7 @@ impl Server {
         let (model, request) = request(&self.home, &args)?;
         on_progress(&images::Progress::new(request.count), model);
         match images::generate(&self.home, model, &self.root, &request, cancel, &mut |progress| on_progress(progress, model)) {
-            Ok(made) => Ok(images::reply(model, &self.root, &request, &made, None)),
+            Ok(made) => Ok(images::reply(model, &self.root, &request, &made, None, true)),
             Err(RunError::Cancelled) => Err("Stopped before the picture was finished.".into()),
             Err(RunError::Failed(message)) => Err(message),
         }

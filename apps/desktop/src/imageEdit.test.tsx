@@ -60,3 +60,16 @@ it("has no pencil outside an image session", async () => {
   await screen.findByRole("img");
   expect(screen.queryByRole("button", { name: /^Edit / })).toBeNull();
 });
+
+it("keeps a picture's details behind its (?) button", async () => {
+  session("@agent/qwen3:8b");
+  render(<InlineImage relative="output/imagegen/fox.png" workspaceId="w-edit-4" />);
+  const about = await screen.findByRole("button", { name: "About output/imagegen/fox.png" });
+  expect(screen.queryByText(/1024×1024 · 879 KiB/)).toBeNull();
+  fireEvent.click(about);
+  expect(screen.getByText(/1024×1024 · 879 KiB/)).toBeTruthy();
+  expect(about.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(about);
+  expect(screen.queryByText(/1024×1024 · 879 KiB/)).toBeNull();
+});
+

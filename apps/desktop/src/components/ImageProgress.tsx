@@ -81,11 +81,13 @@ export function ImageProgressCard({ patch, progress, live = true }: { patch: Too
   const said = content.map((entry) => entry.content?.text).find((text): text is string => typeof text === "string");
   const size = progress.width && progress.height ? `${progress.width}×${progress.height}` : null;
   const facts = [progress.model, size].filter(Boolean).join(" · ");
+  const seeds = progress.seeds?.length ? (progress.seeds.length === 1 ? t("seed {seed}", { seed: progress.seeds[0]! }) : t("seeds {seeds}", { seeds: progress.seeds.join(", ") })) : null;
   if (done) {
     return (
       <div className="image-progress image-progress-done small muted" role="status">
         {progress.pictures > 1 ? t("{count} pictures made in {seconds} s", { count: progress.pictures, seconds: progress.seconds }) : t("Picture made in {seconds} s", { seconds: progress.seconds })}
         {facts && ` · ${facts}`}
+        {seeds && ` · ${seeds}`}
       </div>
     );
   }
