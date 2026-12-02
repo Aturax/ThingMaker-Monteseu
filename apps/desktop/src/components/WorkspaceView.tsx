@@ -231,6 +231,12 @@ export function StartBox({
   const [presetChoice, setPresetChoice] = useState<TeamPreset | null>();
   const defaultPreset = initialPreset === undefined ? projectPreset ?? null : initialPreset;
   const preset = presetChoice === undefined ? defaultPreset : presetChoice;
+  // The lead's model can be changed before the first message, as it can in
+  // the session; the team still decides the provider. A choice belongs to the
+  // team it was made for, so picking another team starts from that one's lead.
+  const [leadChoice, setLeadChoice] = useState<{ presetId: string; model: string } | null>(null);
+  const leadModel = preset && leadChoice?.presetId === preset.id ? leadChoice.model : undefined;
+  const catalogModels = useStore((s) => s.providerModels);
   const input = useRef<HTMLTextAreaElement>(null);
   const chosen = provider ?? startingProvider(providers);
   const selectedModel = model ?? defaults[chosen]?.model;
@@ -261,8 +267,9 @@ export function StartBox({
     if (!trusted || fileDrop.uploading) return;
     const message = text.trim() ? text : undefined;
     if (preset) {
-      if (attachments.length) void openSessionWithPreset(workspaceId, preset, message, attachments);
-      else void openSessionWithPreset(workspaceId, preset, message);
+      const team = leadModel ? withLeadModel(preset, leadModel, catalogModels[preset.orchestrator.provider]) : preset;
+      if (attachments.length) void openSessionWithPreset(workspaceId, team, message, attachments);
+      else void openSessionWithPreset(workspaceId, team, message);
     } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...((localAgent || cloudAgent) && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
     for (const file of attachments) removeAttachment(attachmentKey, file.id);
     setText("");
@@ -299,7 +306,16 @@ export function StartBox({
       </details>}
       {voice.panel}
       <div className="home-start-bar">
-        {preset ? (
+        {preset && preset.orchestrator.provider !== "local" ? (
+          <ModelChoice
+            model={leadModel ?? preset.orchestrator.model ?? defaults[preset.orchestrator.provider]?.model ?? null}
+            onPick={(_provider, nextModel) => setLeadChoice(nextModel ? { presetId: preset.id, model: nextModel } : null)}
+            only={preset.orchestrator.provider}
+            provider={preset.orchestrator.provider}
+            title={t("The lead's model. The team decides which provider leads.")}
+          />
+        ) : preset ? (
+          // A local lead runs through its own agent harness, chosen with the team.
           <span className="model-chip home-chip-static" title={t("The team decides who leads")}>
             <ProviderMark provider={preset.orchestrator.provider} size={13} />
             <span className="model-chip-model">{PROVIDER_LABELS[preset.orchestrator.provider]}</span>
@@ -325,7 +341,18 @@ export function StartBox({
   );
 }
 
-function ModelChoice({ provider, model, onPick }: { provider: Provider; model: string | null; onPick: (provider: Provider, model: string | null) => void }) {
+/**
+ * A team with another model for its lead. The team's effort stays when the
+ * new model offers it; otherwise the model's own default applies.
+ */
+export function withLeadModel(preset: TeamPreset, model: string, models: ProviderModel[] | undefined): TeamPreset {
+  const { effort, ...lead } = preset.orchestrator;
+  const efforts = models?.find((entry) => entry.id === model)?.efforts;
+  const keepEffort = effort && (!efforts || efforts.includes(effort));
+  return { ...preset, orchestrator: { ...lead, model, ...(keepEffort ? { effort } : {}) } };
+}
+
+function ModelChoice({ provider, model, onPick, only, title }: { provider: Provider; model: string | null; onPick: (provider: Provider, model: string | null) => void; only?: Provider; title?: string }) {
   const providers = useStore((s) => s.providers);
   const catalog = useStore((s) => s.providerModels);
   const loadProviderModels = useStore((s) => s.loadProviderModels);
@@ -334,7 +361,10 @@ function ModelChoice({ provider, model, onPick }: { provider: Provider; model: s
   const close = useMemo(() => () => setOpen(false), []);
   const root = useDismiss(open, close);
   // Local image models run without Ollama, so Local Models is offered when one is installed.
-  const available = PROVIDERS.filter((candidate) => providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && catalog.local?.some((entry) => isLocalImageModel(entry.id))));
+  // A team's lead keeps the team's provider: only its models are offered.
+  const available = only
+    ? [only]
+    : PROVIDERS.filter((candidate) => providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && catalog.local?.some((entry) => isLocalImageModel(entry.id))));
   const name = (model && catalog[provider]?.find((entry) => entry.id === model)?.name) ?? (model === "opus" ? "Opus" : model) ?? t("Default model");
   const label = (candidate: Provider, id: string | null, name: string) =>
     candidate === "local" ? `${name} · ${localKindLabel(parseLocalModel(id ?? undefined).kind)}` : name;
@@ -372,7 +402,7 @@ function ModelChoice({ provider, model, onPick }: { provider: Provider; model: s
           setBrowsing(provider);
           setOpen(!open);
         }}
-        title={t("Provider and model")}
+        title={title ?? t("Provider and model")}
         type="button"
       >
         <ProviderMark provider={provider} size={13} />
