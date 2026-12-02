@@ -461,6 +461,7 @@ export const shell: Record<string, string> = {
   "What do you want to work on in {name}?": "¿En qué quieres trabajar en {name}?",
   "Trust this workspace to start sessions here": "Confía en este espacio de trabajo para iniciar sesiones aquí",
   "The team decides who leads": "El equipo decide quién dirige",
+  "The lead's model. The team decides which provider leads.": "El modelo del coordinador. El equipo decide qué proveedor dirige.",
   "Start session": "Empezar sesión",
   "Default model": "Modelo predeterminado",
   "Provider and model": "Proveedor y modelo",
