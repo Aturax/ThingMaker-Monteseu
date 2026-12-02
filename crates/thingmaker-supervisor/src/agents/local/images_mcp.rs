@@ -204,20 +204,19 @@ impl Server {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         });
-        // Progress in hundredths of the whole request, never going back, with
-        // the stage in words: what a client that shows tool progress draws.
+        // Progress in hundredths of the whole request with the stage in
+        // words, what a client that shows tool progress draws. Each value is
+        // higher than the last, as MCP requires, and 100 means saved.
         let token = params.get("_meta").and_then(|meta| meta.get("progressToken")).cloned();
-        let mut sent: Option<(u64, String)> = None;
+        let mut sent: Option<u64> = None;
         let outcome = self.generate(params, cancel, &mut |progress, model| {
             let Some(token) = &token else { return };
-            let done = sent.as_ref().map_or(0, |(done, _)| *done);
-            let done = progress.fraction().map_or(done, |fraction| ((fraction * 100.0).round() as u64).max(done));
-            let message = progress.label(model);
-            if sent.as_ref() == Some(&(done, message.clone())) {
+            let done = progress_value(progress);
+            if sent.is_some_and(|last| done <= last) {
                 return;
             }
-            self.send(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": token, "progress": done, "total": 100, "message": message } }));
-            sent = Some((done, message));
+            self.send(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": token, "progress": done, "total": 100, "message": progress.label(model) } }));
+            sent = Some(done);
         });
         finished.store(true, Ordering::Relaxed);
         self.running.lock().unwrap().remove(&key);
@@ -243,6 +242,15 @@ impl Server {
             Err(RunError::Failed(message)) => Err(message),
         }
     }
+}
+
+/// A request's progress in hundredths: 0 until it can be measured, at most
+/// 99 until the pictures are saved, 100 once they are.
+fn progress_value(progress: &images::Progress) -> u64 {
+    if progress.stage == images::Stage::Done {
+        return 100;
+    }
+    progress.fraction().map_or(0, |fraction| ((fraction * 100.0).floor() as u64).min(99))
 }
 
 /// A tool call's arguments as a request, and the model it runs on.
@@ -418,6 +426,24 @@ mod tests {
     }
 
     #[test]
+    fn progress_climbs_and_reaches_100_only_once_saved() {
+        use images::{Progress, Stage};
+        let one = Progress::new(1);
+        let values: Vec<u64> = [
+            one,
+            Progress { stage: Stage::Drawing, step: 0, steps: 4, ..one },
+            Progress { stage: Stage::Drawing, step: 2, steps: 4, ..one },
+            Progress { stage: Stage::Saving, step: 4, steps: 4, ..one },
+            Progress { stage: Stage::Done, step: 4, steps: 4, ..one },
+        ]
+        .iter()
+        .map(progress_value)
+        .collect();
+        assert_eq!(values, [0, 0, 50, 99, 100]);
+        assert_eq!(progress_value(&Progress { stage: Stage::Failed, ..one }), 0);
+    }
+
+    #[test]
     fn the_entry_starts_this_server_for_the_workspace() {
         let entry = server_entry(Path::new("/Applications/ThingMaker.app/Contents/MacOS/thingmaker-desktop"), &ImageHome("/data/images".into()), Path::new("/w"));
         assert_eq!(entry["name"], json!("local-images"));
@@ -442,7 +468,8 @@ mod tests {
         eprintln!("{call}");
         assert_eq!(call["isError"], json!(false));
         assert!(call["content"][0]["text"].as_str().unwrap().starts_with("![A blue teapot, studio photo](teapot.png)"));
-        assert!(out.iter().any(|message| message["method"] == json!("notifications/progress")));
+        let sent: Vec<u64> = out.iter().filter(|message| message["method"] == json!("notifications/progress")).map(|message| message["params"]["progress"].as_u64().unwrap()).collect();
+        assert!(sent.windows(2).all(|pair| pair[0] < pair[1]) && sent.last() == Some(&100), "{sent:?}");
         assert!(std::fs::read(root.path().join("teapot.png")).unwrap().starts_with(b"\x89PNG"));
     }
 }

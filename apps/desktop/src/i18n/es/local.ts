@@ -126,6 +126,7 @@ export const local: Record<string, string> = {
   "Saving": "Guardando",
   "Made in {seconds} s": "Hecha en {seconds} s",
   "Picture made in {seconds} s": "Imagen hecha en {seconds} s",
+  "{count} pictures made in {seconds} s": "{count} imágenes hechas en {seconds} s",
   "Making a picture": "Haciendo una imagen",
   "Making {count} pictures": "Haciendo {count} imágenes",
   "Stopped before the picture was finished.": "Se detuvo antes de terminar la imagen.",

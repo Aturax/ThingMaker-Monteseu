@@ -122,6 +122,20 @@ describe("a picture being made", () => {
     expect(screen.getByRole("status").textContent).toBe("Picture made in 41 s · Z-Image Turbo · 1024×1024");
   });
 
+  it("keeps the calls around it in their order, and says when a picture was cut short", () => {
+    useStore.getState().sessions.s1!.projection.toolCalls.set("p1", picture("in_progress", { stage: "drawing", step: 2, steps: 9 }));
+    const { container } = render(<ToolGroup cards={[cards[0]!, { kind: "tool", key: "k-p1", toolCallId: "p1" }, cards[3]!]} live={false} renderCard={(card) => <span key={card.key}>{card.key}</span>} renderDetail={() => null} sessionId="s1" />);
+    const order = [...container.children].map((element) => (element.matches(".image-progress") ? "picture" : "run"));
+    expect(order).toEqual(["run", "picture", "run"]);
+    expect(screen.getByText("Stopped before the picture was finished.")).toBeTruthy();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+  });
+
+  it("counts the pictures when several are done", () => {
+    show(picture("completed", { stage: "done", pictures: 3, picture: 3, seconds: 120 }));
+    expect(screen.getByRole("status").textContent).toBe("3 pictures made in 120 s · Z-Image Turbo · 1024×1024");
+  });
+
   it("says why it stopped", () => {
     show(picture("failed", { stage: "failed" }, "Z-Image Turbo could not make the picture: out of memory"));
     expect(screen.getByText("Z-Image Turbo could not make the picture: out of memory")).toBeTruthy();

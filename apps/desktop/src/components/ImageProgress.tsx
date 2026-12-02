@@ -68,9 +68,14 @@ export function ImageProgressBar({ progress }: { progress: LocalImageProgress })
   );
 }
 
-/** A picture's tool call in the transcript: what is being made, and how far it has come. */
-export function ImageProgressCard({ patch, progress }: { patch: ToolPatch; progress: LocalImageProgress }) {
-  const failed = patch.status === "failed" || progress.stage === "failed";
+/**
+ * A picture's tool call in the transcript: what is being made, and how far
+ * it has come. One still "in progress" after its turn ended (`live` false)
+ * was cut short: the image agent stopped before it could say so.
+ */
+export function ImageProgressCard({ patch, progress, live = true }: { patch: ToolPatch; progress: LocalImageProgress; live?: boolean }) {
+  const settled = patch.status === "completed" || patch.status === "failed";
+  const failed = patch.status === "failed" || progress.stage === "failed" || (!live && !settled && progress.stage !== "done");
   const done = !failed && (patch.status === "completed" || progress.stage === "done");
   const content = Array.isArray(patch.content) ? (patch.content as Array<{ content?: { text?: unknown } }>) : [];
   const said = content.map((entry) => entry.content?.text).find((text): text is string => typeof text === "string");
@@ -79,7 +84,7 @@ export function ImageProgressCard({ patch, progress }: { patch: ToolPatch; progr
   if (done) {
     return (
       <div className="image-progress image-progress-done small muted" role="status">
-        {t("Picture made in {seconds} s", { seconds: progress.seconds })}
+        {progress.pictures > 1 ? t("{count} pictures made in {seconds} s", { count: progress.pictures, seconds: progress.seconds }) : t("Picture made in {seconds} s", { seconds: progress.seconds })}
         {facts && ` · ${facts}`}
       </div>
     );

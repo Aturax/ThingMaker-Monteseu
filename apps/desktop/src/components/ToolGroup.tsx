@@ -97,14 +97,24 @@ export function ToolGroup({
     return { card, patch, step: patch ? stepOf(patch, rootList) : null };
   });
   // A picture being made is a card of its own, with its progress, never
-  // folded into the run.
-  const pictures = entries.filter((entry) => imageProgressOf(entry.patch));
-  if (pictures.length > 0) {
-    const others = entries.filter((entry) => !imageProgressOf(entry.patch)).map((entry) => entry.card);
+  // folded into the run; the calls around it stay runs, in their order.
+  if (entries.some((entry) => imageProgressOf(entry.patch))) {
+    const pieces: Array<{ picture: (typeof entries)[number] } | { run: Card[] }> = [];
+    for (const entry of entries) {
+      const last = pieces.at(-1);
+      if (imageProgressOf(entry.patch)) pieces.push({ picture: entry });
+      else if (last && "run" in last) last.run.push(entry.card);
+      else pieces.push({ run: [entry.card] });
+    }
     return (
       <>
-        {pictures.map((entry) => entry.patch && <ImageProgressCard key={entry.card.key} patch={entry.patch} progress={imageProgressOf(entry.patch)!} />)}
-        {others.length > 0 && <ToolGroup cards={others} live={live} renderCard={renderCard} renderDetail={renderDetail} sessionId={sessionId} />}
+        {pieces.map((piece, index) => {
+          const last = index === pieces.length - 1;
+          if ("run" in piece) return <ToolGroup cards={piece.run} key={piece.run[0]?.key ?? index} live={live && last} renderCard={renderCard} renderDetail={renderDetail} sessionId={sessionId} />;
+          const { card, patch } = piece.picture;
+          // A picture still running is cut short only once its turn is over.
+          return patch && <ImageProgressCard key={card.key} live={live} patch={patch} progress={imageProgressOf(patch)!} />;
+        })}
       </>
     );
   }

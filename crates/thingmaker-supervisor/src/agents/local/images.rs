@@ -433,6 +433,13 @@ fn read_lines(mut stream: Box<dyn Read + Send>, send: &mpsc::Sender<String>) {
                 line.push(byte);
             }
         }
+        // A progress bar writes `\r<frame>` and nothing after it until the
+        // next frame: a frame that has arrived whole (tqdm's end with `]`)
+        // is passed on now, not one step late.
+        if line.last() == Some(&b']') {
+            let _ = send.send(String::from_utf8_lossy(&line).trim_end().to_string());
+            line.clear();
+        }
     }
     if !line.is_empty() {
         let _ = send.send(String::from_utf8_lossy(&line).trim_end().to_string());
@@ -1372,6 +1379,18 @@ mod tests {
         run(command, &AtomicBool::new(false), Duration::from_secs(10), &mut |line| lines.push(line.to_string())).unwrap();
         lines.sort();
         assert_eq!(lines, ["one", "three", "two"]);
+        // A progress frame arrives when it is written, not when the next one does.
+        let started = Instant::now();
+        let mut frame_at = None;
+        let mut bar = Command::new("/bin/sh");
+        bar.args(["-c", "printf '\\r 25%%|##  | 1/4 [00:01<00:03,  1.00s/it]'; sleep 2; printf '\\n'"]);
+        run(bar, &AtomicBool::new(false), Duration::from_secs(10), &mut |line| {
+            if parse_step(line) == Some((1, 4, Some(3))) {
+                frame_at.get_or_insert(started.elapsed());
+            }
+        })
+        .unwrap();
+        assert!(frame_at.expect("the frame was read") < Duration::from_millis(1500), "{frame_at:?}");
         let mut failing = Command::new("/bin/sh");
         failing.args(["-c", "echo nope >&2; exit 3"]);
         assert_eq!(run(failing, &AtomicBool::new(false), Duration::from_secs(10), &mut |_| {}), Err(RunError::Failed("nope".into())));
