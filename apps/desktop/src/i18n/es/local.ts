@@ -130,4 +130,8 @@ export const local: Record<string, string> = {
   "Making a picture": "Haciendo una imagen",
   "Making {count} pictures": "Haciendo {count} imágenes",
   "Stopped before the picture was finished.": "Se detuvo antes de terminar la imagen.",
+  "This image model is not installed here.": "Este modelo de imagen no está instalado aquí.",
+  "{model} can only make new pictures. To edit this one, switch the session to FLUX.2 [klein].": "{model} solo puede hacer imágenes nuevas. Para editar esta, cambia la sesión a FLUX.2 [klein].",
+  "Edit {path}": "Editar {path}",
+  "Edit this picture: your next message changes it": "Editar esta imagen: tu próximo mensaje la cambia",
 };

@@ -12667,3 +12667,27 @@ html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(1
   border-color: var(--warn);
 }
 
+/* A reply's picture in an image session: a pencil to edit it with the next message. */
+.inline-image {
+  position: relative;
+}
+
+.inline-image-edit {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  opacity: 0.85;
+}
+
+.inline-image-edit:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.inline-image-edit:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+

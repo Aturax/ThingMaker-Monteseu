@@ -76,7 +76,7 @@ function copyText(text: string) {
   void navigator.clipboard?.writeText(text).catch(() => undefined);
 }
 
-function Blocks({ blocks, markdown, onLink, workspaceId }: { blocks: ContentBlock[]; markdown: boolean; onLink: (url: string) => void; workspaceId: string }) {
+function Blocks({ blocks, markdown, onLink, workspaceId, editIn }: { blocks: ContentBlock[]; markdown: boolean; onLink: (url: string) => void; workspaceId: string; editIn?: string }) {
   const setError = useStore((s) => s.setError);
   // Paths an agent names open in Finder (a file is shown selected) or in
   // Quick Look; neither runs or opens the file itself.
@@ -93,7 +93,7 @@ function Blocks({ blocks, markdown, onLink, workspaceId }: { blocks: ContentBloc
         switch (block.type) {
           case "text":
             return markdown ? (
-              <Markdown key={index} onCopyCode={copyText} onImage={workspaceImageRenderer(workspaceId)} onLink={onLink} onPath={onPath} source={block.text} />
+              <Markdown key={index} onCopyCode={copyText} onImage={workspaceImageRenderer(workspaceId, editIn)} onLink={onLink} onPath={onPath} source={block.text} />
             ) : (
               <DocumentText text={block.text} key={index} />
             );
@@ -375,7 +375,7 @@ function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
             </span>
             <div className="card-content">
               {card.message.contentUnknown && <span className="chip chip-warn small">{t("content not supplied")}</span>}
-              <Blocks blocks={card.message.blocks} markdown onLink={onLink} workspaceId={workspaceId} />
+              <Blocks blocks={card.message.blocks} editIn={sessionId} markdown onLink={onLink} workspaceId={workspaceId} />
             </div>
             <MessageActions card={card} sessionId={sessionId} />
           </article>
@@ -415,7 +415,7 @@ function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
               </button>
             </span>
           </header>
-          <Blocks blocks={shownBlocks(card)} markdown onLink={onLink} workspaceId={workspaceId} />
+          <Blocks blocks={shownBlocks(card)} editIn={sessionId} markdown onLink={onLink} workspaceId={workspaceId} />
         </article>
       );
     case "tool": {

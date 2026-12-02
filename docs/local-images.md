@@ -45,7 +45,10 @@ picture work instead of a cloud artist. It is an image model, not an agent:
 
 A session can also be opened straight on an image model (the model menu's
 **Image** group): each message is a picture, and pictures attached to a message
-are references.
+are references. Each picture in its replies has a pencil: it attaches that
+picture to the next message, so the message edits it ("make it flat 2D"). On a
+model that only makes new pictures (Z-Image Turbo) the pencil is disabled and
+says to switch to FLUX.2 [klein].
 
 ## In any session: the Local images connection
 
