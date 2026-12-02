@@ -1,7 +1,7 @@
 {
   "name": "thingmaker",
   "private": true,
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "ThingMaker: one desktop for Claude Code, Codex and Gemini on your own subscriptions (Tauri 2 / React / Rust supervisor).",
   "license": "MIT",
   "engines": {

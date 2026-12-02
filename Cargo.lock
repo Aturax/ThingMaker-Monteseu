@@ -5515,14 +5515,14 @@ dependencies = [
 
 [[package]]
 name = "thingmaker-appcontainer"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "thingmaker-desktop"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "thingmaker-supervisor"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "blake3",
  "ignore",
@@ -5600,7 +5600,7 @@ dependencies = [
 
 [[package]]
 name = "thingmaker-voice"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "bzip2 0.6.1",
  "cpal",
