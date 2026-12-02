@@ -150,4 +150,12 @@ describe("team presets", () => {
     expect(presetMatches(preset, "claude", { ...preset.combo, agentChat: "all" })).toBe(false);
     expect(presetMatches(preset, "claude", { ...preset.combo, agentChat: "cloud" })).toBe(true);
   });
+
+  it("match a session whose helpers hold the same fields in another order", () => {
+    const preset = { ...newPreset("Software", []), combo: { workers: [{ name: "Researcher", provider: "gemini" as const, capabilities: ["research"], note: "On demand", model: "gemini-pro" }, { name: "Coder", provider: "codex" as const, capabilities: ["code"] }], nativeSubagents: false } };
+    const session = { nativeSubagents: false, workers: [{ name: "Researcher", provider: "gemini" as const, model: "gemini-pro", capabilities: ["research"], note: "On demand" }, { name: "Coder", provider: "codex" as const, capabilities: ["code"] }] };
+    expect(presetMatches(preset, "claude", session)).toBe(true);
+    // The helpers' order is still part of the team.
+    expect(presetMatches(preset, "claude", { ...session, workers: [...session.workers].reverse() })).toBe(false);
+  });
 });

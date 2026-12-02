@@ -239,6 +239,17 @@ export function presetMatches(preset: TeamPreset, provider: Provider, combo: Com
  *  the preset's starting point, and a session may change it. */
 export function sameHelpers(preset: TeamPreset, combo: Combo | undefined): boolean {
   if (!combo || combo.workers.length === 0) return false;
-  const strip = (value: Combo) => JSON.stringify({ workers: value.workers, nativeSubagents: value.nativeSubagents, agentChat: value.agentChat ?? DEFAULT_AGENT_CHAT });
+  const strip = (value: Combo) => canonicalJson({ workers: value.workers, nativeSubagents: value.nativeSubagents, agentChat: value.agentChat ?? DEFAULT_AGENT_CHAT });
   return strip(preset.combo) === strip(combo);
+}
+
+/** JSON with every object's keys sorted: a session's team can hold a
+ *  helper's fields in another order than the saved team does, and it is
+ *  still the same team. Array order is kept: it is the helpers' order. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, entry: unknown) =>
+    entry && typeof entry === "object" && !Array.isArray(entry)
+      ? Object.fromEntries(Object.entries(entry as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : entry,
+  );
 }
