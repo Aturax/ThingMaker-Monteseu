@@ -144,6 +144,15 @@ describe("team chip", () => {
     expect(screen.getByRole("button", { name: /Set team/ })).toBeTruthy();
   });
 
+  it("keeps the team's name under another lead, and gives its own lead back", async () => {
+    useStore.setState({ teams: { s1: studio.combo }, pendingProvider: { s1: { provider: "codex" } } } as never);
+    render(<TeamChip disabled={false} sessionId="s1" />);
+    fireEvent.click(screen.getByRole("button", { name: /team: Art Fixer/ }));
+    expect(screen.getByRole("menuitemradio", { name: /Art Fixer, with another lead/ }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /^(?!.*another lead).*Art Fixer/ }));
+    await vi.waitFor(() => expect(useStore.getState().pendingProvider.s1).toBeUndefined());
+  });
+
   it("goes to Teams to make or change one", () => {
     render(<TeamChip disabled={false} sessionId="s1" />);
     fireEvent.click(screen.getByRole("button", { name: /team: / }));

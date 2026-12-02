@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import type { JobView, ProviderModel } from "@thingmaker/contracts";
 import { nestWorkers } from "./components/Sidebar";
 import type { Card } from "./projection";
-import { handoffBrief, jobDuration, newPreset, presetMatches, presetWorker, readPresets, shortName, teamSummary, uniqueName, upsertJob, upsertPreset } from "./team";
+import { changeLead, handoffBrief,jobDuration, newPreset, presetMatches, presetWorker, readPresets, shortName, teamSummary, uniqueName, upsertJob, upsertPreset } from "./team";
 
 const model = (id: string, extra: Partial<ProviderModel> = {}): ProviderModel => ({ id, name: id, needsCredits: false, efforts: ["low", "high"], inputImage: true, isDefault: false, ...extra });
 
@@ -116,6 +116,17 @@ describe("a handoff to another provider", () => {
   });
 });
 
+describe("a team's lead, changed for one session", () => {
+  const lead = { provider: "claude" as const, model: "opus", effort: "high" };
+  const sonnet: ProviderModel = { id: "sonnet", name: "Sonnet", needsCredits: false, efforts: ["low", "high"], inputImage: true, isDefault: false };
+
+  it("keeps the effort only on the same provider, where the model offers it", () => {
+    expect(changeLead(lead, "claude", "sonnet", [sonnet])).toEqual({ provider: "claude", model: "sonnet", effort: "high" });
+    expect(changeLead(lead, "claude", "sonnet", [{ ...sonnet, efforts: ["low"] }])).toEqual({ provider: "claude", model: "sonnet" });
+    expect(changeLead(lead, "codex", "sonnet", [sonnet])).toEqual({ provider: "codex", model: "sonnet" });
+  });
+});
+
 describe("team presets", () => {
   it("get a unique name and sort by it", () => {
     const first = newPreset("Images", []);
@@ -138,5 +149,13 @@ describe("team presets", () => {
     // Who may use agent chat is part of the team; the default written out is the same team.
     expect(presetMatches(preset, "claude", { ...preset.combo, agentChat: "all" })).toBe(false);
     expect(presetMatches(preset, "claude", { ...preset.combo, agentChat: "cloud" })).toBe(true);
+  });
+
+  it("match a session whose helpers hold the same fields in another order", () => {
+    const preset = { ...newPreset("Software", []), combo: { workers: [{ name: "Researcher", provider: "gemini" as const, capabilities: ["research"], note: "On demand", model: "gemini-pro" }, { name: "Coder", provider: "codex" as const, capabilities: ["code"] }], nativeSubagents: false } };
+    const session = { nativeSubagents: false, workers: [{ name: "Researcher", provider: "gemini" as const, model: "gemini-pro", capabilities: ["research"], note: "On demand" }, { name: "Coder", provider: "codex" as const, capabilities: ["code"] }] };
+    expect(presetMatches(preset, "claude", session)).toBe(true);
+    // The helpers' order is still part of the team.
+    expect(presetMatches(preset, "claude", { ...session, workers: [...session.workers].reverse() })).toBe(false);
   });
 });
