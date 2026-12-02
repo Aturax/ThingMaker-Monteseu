@@ -1,0 +1,112 @@
+# Local Image Generation
+
+Image models that run on this computer, free and private, through
+[MFLUX](https://github.com/mflux-community/mflux) (MLX on Apple silicon). Apart
+from [Local Models](local-models.md): neither needs Ollama nor the other.
+
+## Setup
+
+The **Local Image Generation** card in Providers does it all:
+
+1. **Install the image engine.** MFLUX goes into a Python environment inside
+   ThingMaker's data folder (`local-models/images/engine`), about 1 GB. If the
+   Mac has no [uv](https://docs.astral.sh/uv/), Astral's official installer puts
+   one in ThingMaker's folder too. Nothing else on the Mac changes.
+2. **Download a model.** The list is part of ThingMaker, never fetched, and
+   rated against this computer's memory. Each entry is a pre-quantized MFLUX
+   build at a fixed revision:
+
+   | Model | Size | Good for | License |
+   |---|---|---|---|
+   | FLUX.2 [klein] 4B | 4.6 GB | All-round pictures, edits from reference pictures. The quickest. | Apache 2.0 |
+   | Z-Image Turbo | 5.9 GB | Photorealistic pictures and text inside pictures. | Apache 2.0 |
+   | FLUX.2 [klein] 9B | 9.5 GB | More detail, edits. Slower; 24 GB of memory or more. | FLUX Non-Commercial |
+
+3. **Try it.** Makes a 512 × 512 test picture on the card.
+
+On a 16 GB M4, FLUX.2 [klein] 4B makes a 768 × 768 picture in about 45 seconds.
+Other computers (Windows, Intel Macs) show the card with the reason it cannot run.
+
+## The Local Artist
+
+In any team, **Add a helper → Local Artist** adds a helper on an installed
+image model (`@image/<id>`) with the `image` capability, so the lead hands it
+picture work instead of a cloud artist. It is an image model, not an agent:
+
+- Each task is one picture description. The helper gets the task alone — no
+  worker preamble, project brief or team chat — plus its standing instructions
+  as a house style, and the task's picture files as references.
+- Optional lines in the task: `Size: 1024x768` (one number for a square,
+  256–1536, rounded to 16; default 1024), `Save as: art/hero.png` (inside the
+  workspace), `Count: 2` (up to 4), `Seed: 42`, `Reference: path.png`
+  (FLUX.2 [klein] only).
+- Pictures go to `output/imagegen/` unless the task names a file. The reply is
+  the picture as Markdown (shown inline) and its path, size, seed and time.
+
+A session can also be opened straight on an image model (the model menu's
+**Image** group): each message is a picture, and pictures attached to a message
+are references.
+
+## In any session: the Local images connection
+
+Once image generation is set up (the engine and at least one model), every
+Claude Code and Codex session, and every helper on them, gets the built-in
+**Local images** connection: an MCP server with one tool, `generate_image`
+(`prompt`, plus optional `width`, `height`, `count`, `seed`, `save_as`,
+`references` and `model`). So any agent can make a picture itself, with no
+Local Artist in its team. The tool saves PNGs in the session's workspace and
+returns their paths and a Markdown line that shows the picture.
+
+- **On by default** for a session or helper that inherits its provider's setup.
+- **Per session:** under **Skills and connections** (on the new-session screen
+  for Claude Code and Codex, and for each lead and helper in a team), choose
+  **Custom selection**: Local images starts ticked there; untick it to leave
+  it out. A saved selection is kept when the session is resumed.
+- **Local agents** (Claude Code or Codex on Ollama) get it only when ticked:
+  their own model already fills this computer's memory.
+- **Gemini** gets it on its native ACP transport (a session that leads a
+  team); the stream-json bridge cannot carry a session's servers.
+- Not offered to local chats or image-model sessions, nor where pictures
+  cannot be made (Windows, Intel Macs). A selection that names it still
+  starts when image generation is not set up, just without it.
+
+The server is ThingMaker's own executable (`--thingmaker-local-images-mcp`),
+started by the agent over stdio for that session's workspace. Generation is
+the same as the Local Artist's: offline, sandboxed, one picture at a time.
+
+## How it runs
+
+- The session or helper runs ThingMaker's own small ACP agent
+  (`--thingmaker-local-image`): the [local chat agent](local-models.md)'s
+  protocol with an image backend in place of Ollama. Conversations are kept
+  with local chats, so they resume.
+- MFLUX runs offline (`HF_HUB_OFFLINE`) inside the same macOS sandbox as a
+  local agent, which reaches this computer and nothing else.
+- One picture is made at a time on the computer (a lock file), and image jobs
+  share the one-local-job-at-a-time gate with local models.
+- Downloads use the engine's own Hugging Face client into ThingMaker's folder;
+  a stopped download resumes. Deleting a model removes its files with the
+  client's cache tool.
+
+## Code
+
+- `crates/thingmaker-supervisor/src/agents/local/images.rs`: the model list,
+  installing, downloading, request parsing, generating and the agent backend.
+- `crates/thingmaker-supervisor/src/agents/local/images_mcp.rs`: the Local
+  images connection's MCP server.
+- `apps/desktop/src-tauri/src/commands/local_images.rs`: the card's commands,
+  and which sessions get the connection (`prepare`).
+- `apps/desktop/src/components/LocalImagesCard.tsx`: the card.
+
+## Tests
+
+- `agents::local::images::tests`: requests, paths, sizes, the reply, installed
+  state and process handling.
+- `agents::local::images_mcp::tests`: the tool, its arguments and errors;
+  `a_real_call` makes a real picture with `THINGMAKER_REAL_IMAGES`.
+- `commands::local_images::tests`: which sessions get the connection;
+  `a_claude_session_makes_a_picture_with_local_images` (ignored) has a real
+  Claude Code session use it.
+- `agents::local::images::tests::a_real_picture`: with
+  `THINGMAKER_REAL_IMAGES=<ThingMaker data>/local-models/images`, installs what
+  is missing (network) and makes a real picture.
