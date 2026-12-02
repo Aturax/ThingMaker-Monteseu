@@ -255,8 +255,8 @@ export function StartBox({
   const fileDrop = useFileDrop(receiveAttachments, trusted);
   const localModels = useStore((s) => s.providerModels.local);
   // A local image model needs no Ollama: a session on one can start without it.
-  const ready = (candidate: Provider) =>
-    !!providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && isLocalImageModel(selectedModel) && !!localModels?.some((entry) => entry.id === selectedModel));
+  const ready = (candidate: Provider, candidateModel: string | null | undefined) =>
+    !!providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && isLocalImageModel(candidateModel) && !!localModels?.some((entry) => entry.id === candidateModel));
   const voice = useVoiceInput({ target: workspaceId, draft: text, input, localOnly: (teamLead?.provider ?? chosen) === "local", onChange: setText, disabled: !trusted });
 
   useEffect(() => {
@@ -281,7 +281,7 @@ export function StartBox({
     event.preventDefault();
     start();
   };
-  const canStart = trusted && !fileDrop.uploading && ready(teamLead?.provider ?? chosen);
+  const canStart = trusted && !fileDrop.uploading && (teamLead ? ready(teamLead.provider, teamLead.model) : ready(chosen, selectedModel));
 
   return (
     <div className={`home-start${fileDrop.dropping ? " drop-target" : ""}`} {...fileDrop.handlers}>
