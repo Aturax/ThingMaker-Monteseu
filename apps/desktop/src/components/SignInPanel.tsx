@@ -15,7 +15,9 @@ import { ProviderLogo } from "./ProviderLogo";
 import { api } from "../ipc";
 import { useStore, type SignInRun } from "../store";
 import { t } from "../i18n";
+import { LocalImagesCard } from "./LocalImagesCard";
 import { LocalModelsCard } from "./LocalModelsCard";
+import { IS_REMOTE } from "../remote/mode";
 import { ProviderAccounts } from "./ProviderAccounts";
 import { TerminalPane } from "./TerminalPane";
 import { UsageMeter, resetTime, untilText } from "./UsageMeter";
@@ -427,7 +429,17 @@ export function SignInPanel() {
         <p className="muted small">{t("Asking each provider…")}</p>
       ) : (
         <ul className="providers">
-          {providers.map((info) => (info.provider === "local" ? <LocalModelsCard info={info} key={info.provider} /> : <ProviderRow info={info} key={`${info.provider}-${accounts[info.provider]?.find((account) => account.active)?.id ?? "default"}`} />))}
+          {providers.map((info) =>
+            info.provider === "local" ? (
+              <Fragment key={info.provider}>
+                <LocalModelsCard info={info} />
+                {/* Image models run on the computer itself; the phone's screens leave them out. */}
+                {!IS_REMOTE && <LocalImagesCard />}
+              </Fragment>
+            ) : (
+              <ProviderRow info={info} key={`${info.provider}-${accounts[info.provider]?.find((account) => account.active)?.id ?? "default"}`} />
+            ),
+          )}
         </ul>
       )}
     </div>

@@ -20,6 +20,24 @@ fn main() {
         }
         return;
     }
+    // A session or helper on a local image model runs this executable as its
+    // ACP agent: each prompt is a picture, made offline with MFLUX.
+    if std::env::args().nth(1).as_deref() == Some(thingmaker_supervisor::agents::local::images::IMAGE_ARG) {
+        if let Err(error) = thingmaker_supervisor::agents::local::images::run_agent() {
+            eprintln!("thingmaker-local-image: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // A session's Local images connection: an MCP server on stdio that makes
+    // pictures with the image models on this computer.
+    if std::env::args().nth(1).as_deref() == Some(thingmaker_supervisor::agents::local::images_mcp::MCP_ARG) {
+        if let Err(error) = thingmaker_supervisor::agents::local::images_mcp::run_server() {
+            eprintln!("thingmaker-local-images: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // A Local Models agent on Windows is started through this executable,
     // which puts it in the AppContainer and waits for it.
     if std::env::args().nth(1).as_deref() == Some(thingmaker_appcontainer::LAUNCH_ARG) {

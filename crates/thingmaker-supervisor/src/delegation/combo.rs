@@ -54,6 +54,12 @@ pub struct WorkerSlot {
 pub const WORKER_PROMPT_CHARS: usize = 4_000;
 
 impl WorkerSlot {
+    /// Whether it is a local image model: it makes one picture per task
+    /// from a description and has no tools, chat or project brief.
+    pub fn is_local_image(&self) -> bool {
+        self.provider == Provider::Local && self.model.as_deref().is_some_and(crate::agents::local::images::is_image_model)
+    }
+
     pub fn has(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|own| own.eq_ignore_ascii_case(capability))
     }

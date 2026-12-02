@@ -43,6 +43,10 @@ pub trait ChatBackend: Send + Sync {
     /// Whether the model can think before answering (and so can be told not to).
     fn thinks(&self, model: &str) -> bool;
     fn chat(&self, model: &str, messages: &[ChatMessage], num_ctx: Option<u64>, think: Option<bool>, cancel: &AtomicBool, on_chunk: &mut dyn FnMut(ChatChunk)) -> Result<ChatEnd, String>;
+    /// How the model menu names a model; Ollama's names are already readable.
+    fn display_name(&self, model: &str) -> String {
+        model.to_string()
+    }
 }
 
 impl ChatBackend for Ollama {
@@ -308,7 +312,7 @@ impl Agent {
             "category": "model",
             "type": "select",
             "currentValue": current,
-            "options": models.iter().map(|model| json!({ "value": model, "name": model })).collect::<Vec<_>>()
+            "options": models.iter().map(|model| json!({ "value": model, "name": self.backend.display_name(model) })).collect::<Vec<_>>()
         })];
         // Thinking shows as the effort control, so the composer's own switch
         // turns it on and off.

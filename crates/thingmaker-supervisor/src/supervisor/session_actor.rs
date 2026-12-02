@@ -437,13 +437,15 @@ impl SessionActor {
         }
         let spec = launch::launch_spec(&config.target, launch.arguments(), launch.root(), &environment, std::env::vars());
         let local_model = match &launch {
-            AgentLaunch::Claude(options) => options.local.as_ref().map(|local| {
+            // An image model is not Ollama's: there is nothing to release.
+            AgentLaunch::Claude(options) => options.local.as_ref().and_then(|local| {
                 use crate::agents::local::{LocalKind, ollama};
                 let variable = match local.kind {
                     LocalKind::Chat => ollama::ADDRESS_ENV,
                     LocalKind::Agent => "ANTHROPIC_BASE_URL",
+                    LocalKind::Image => return None,
                 };
-                (ollama::local_address(spec.env.get(variable).map(String::as_str)), local.served.clone())
+                Some((ollama::local_address(spec.env.get(variable).map(String::as_str)), local.served.clone()))
             }),
             AgentLaunch::Codex(options) if options.local => options.model.clone().map(|model| (crate::agents::local::ollama::address(), model)),
             _ => None,

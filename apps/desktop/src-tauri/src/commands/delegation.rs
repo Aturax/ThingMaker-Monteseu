@@ -287,6 +287,7 @@ impl WorkerLauncher for HostLauncher {
                 return Err(DesktopError::not_ready("The worker account or resources changed before its conversation could reopen."));
             }
             let builtin_web = resolved.as_ref().is_some_and(|r| r.builtin_web);
+            let builtin_images = resolved.as_ref().is_some_and(|r| r.builtin_images);
             let resource_files = match resolved {
                 Some(resources) => thingmaker_supervisor::integrations::member_resources::apply_to_launch(resources, &mut launch)?,
                 None => None,
@@ -313,6 +314,7 @@ impl WorkerLauncher for HostLauncher {
             #[cfg(windows)]
             super::local_mcp::prepare(&state, &mut config).await?;
             let web = super::web::prepare(&state, &mut config).await;
+            super::local_images::prepare(&state, &mut config, builtin_images);
             let actor = SessionActor::open(config).await?;
             let snapshot = actor.snapshot().await?;
             let recorded = snapshot.agent_session_id.clone().unwrap_or_else(|| reserved.as_str().to_string());

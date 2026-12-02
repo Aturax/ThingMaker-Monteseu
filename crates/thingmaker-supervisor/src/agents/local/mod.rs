@@ -4,6 +4,7 @@
 //! this executable that passes messages to Ollama and has no tools.
 //! **Agent** runs Claude Code or Codex against Ollama in a sandbox that
 //! lets it reach only this computer (see `docs/plans/local-models.md`).
+//! **Image** is an image model, apart from Ollama: [`images`].
 //!
 //! A Local session is a Claude-style launch carrying a [`LocalTarget`]: the
 //! session actor, transcript and screens are shared, and what differs is the
@@ -12,6 +13,8 @@
 #[cfg(windows)]
 pub mod appcontainer;
 pub mod chat_agent;
+pub mod images;
+pub mod images_mcp;
 pub mod ollama;
 pub mod recommended;
 pub mod sandbox;
@@ -28,6 +31,16 @@ pub enum LocalKind {
     Chat,
     /// A tool-capable harness backed by the local model.
     Agent,
+    /// An image model: each prompt is a picture to make ([`images`]).
+    Image,
+}
+
+impl LocalKind {
+    /// Whether it runs a real agent harness (tools, MCP, a team) rather
+    /// than ThingMaker's own small agent.
+    pub fn is_agent(self) -> bool {
+        self == Self::Agent
+    }
 }
 
 /// A Local model id as stored on a session or a worker: the kind, then
@@ -62,6 +75,9 @@ pub fn window_for(name: &str, chosen: Option<u64>) -> u64 {
 /// Splits a stored model id into its kind and Ollama name. A bare name is a
 /// chat: that is what a person most often wants from a local model.
 pub fn parse_model(id: &str) -> (LocalKind, &str) {
+    if let Some(name) = id.strip_prefix(images::PREFIX) {
+        return (LocalKind::Image, name);
+    }
     if let Some(name) = id.strip_prefix("@agent/@codex/").or_else(|| id.strip_prefix(AGENT_PREFIX)) {
         (LocalKind::Agent, name)
     } else {
@@ -79,6 +95,7 @@ pub fn model_id(kind: LocalKind, name: &str) -> String {
     match kind {
         LocalKind::Chat => format!("{CHAT_PREFIX}{name}"),
         LocalKind::Agent => format!("{AGENT_PREFIX}{name}"),
+        LocalKind::Image => format!("{}{name}", images::PREFIX),
     }
 }
 
@@ -118,6 +135,11 @@ impl LocalTarget {
                 pair(chat_agent::MODEL_ENV, &self.served),
                 pair(chat_agent::DIR_ENV, &Self::chat_dir(&self.home).to_string_lossy()),
                 pair(chat_agent::WINDOW_ENV, &self.window.to_string()),
+            ],
+            LocalKind::Image => vec![
+                pair(chat_agent::MODEL_ENV, &self.served),
+                pair(chat_agent::DIR_ENV, &Self::chat_dir(&self.home).to_string_lossy()),
+                pair(images::HOME_ENV, &self.home.join("images").to_string_lossy()),
             ],
             LocalKind::Agent => {
                 let mut env = vec![
@@ -167,7 +189,7 @@ impl LocalTarget {
     /// sandbox refuses anyway, so offering them only wastes the model's turn.
     pub fn disallowed_tools(&self) -> Vec<String> {
         match self.kind {
-            LocalKind::Chat => Vec::new(),
+            LocalKind::Chat | LocalKind::Image => Vec::new(),
             LocalKind::Agent => vec!["WebFetch".into(), "WebSearch".into()],
         }
     }
@@ -248,6 +270,24 @@ pub fn catalog(models: &[ollama::LocalModel], claude: bool, codex: bool) -> Vec<
     out
 }
 
+/// The image models installed in ThingMaker's folder, as a picker offers
+/// them. They need no Ollama.
+pub fn image_catalog(home: &images::ImageHome) -> Vec<crate::agents::auth::ProviderModel> {
+    home.installed()
+        .into_iter()
+        .map(|model| crate::agents::auth::ProviderModel {
+            id: images::model_id(model),
+            name: model.name.to_string(),
+            description: Some(format!("Image · {:.1} GB · {}", model.size_bytes as f64 / 1e9, model.license)),
+            needs_credits: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            input_image: model.references,
+            is_default: false,
+        })
+        .collect()
+}
+
 /// The model name a local agent's requests use: the copy of `model` that
 /// carries a `window`-token window, made if missing. Ollama's client blocks,
 /// so this runs on its own thread and is safe to call from async code.
@@ -288,6 +328,8 @@ mod tests {
         assert_eq!(parse_model("@chat/llama3.1:8b"), (LocalKind::Chat, "llama3.1:8b"));
         assert_eq!(parse_model("hf.co/org/model:Q4"), (LocalKind::Chat, "hf.co/org/model:Q4"));
         assert_eq!(model_id(LocalKind::Agent, "qwen3:8b"), "@agent/qwen3:8b");
+        assert_eq!(parse_model("@image/flux2-klein-4b"), (LocalKind::Image, "flux2-klein-4b"));
+        assert_eq!(model_id(LocalKind::Image, "flux2-klein-4b"), "@image/flux2-klein-4b");
     }
 
     #[test]
@@ -321,6 +363,12 @@ mod tests {
         let env: std::collections::HashMap<_, _> = chat.environment().into_iter().collect();
         assert_eq!(env[chat_agent::MODEL_ENV], "qwen3:8b");
         assert!(!env.contains_key("ANTHROPIC_BASE_URL"));
+
+        let image = LocalTarget { kind: LocalKind::Image, served: "flux2-klein-4b".into(), ..chat };
+        let env: std::collections::HashMap<_, _> = image.environment().into_iter().collect();
+        assert_eq!(env[chat_agent::MODEL_ENV], "flux2-klein-4b");
+        assert_eq!(std::path::Path::new(&env[images::HOME_ENV]), std::path::Path::new("/data/local-models/images"));
+        assert!(image.disallowed_tools().is_empty());
     }
 
     #[test]

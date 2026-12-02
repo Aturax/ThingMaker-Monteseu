@@ -8,7 +8,8 @@
  * models each signed-in provider offers, and the shapes a new team starts
  * from. Nothing here is hardcoded to a model id; it matches the catalogs.
  */
-import { ORCHESTRATOR_PROVIDERS, PROVIDERS, type Combo, type OrchestratorChoice, type Provider, type ProviderModel, type WorkerSlot } from "@thingmaker/contracts";
+import { ORCHESTRATOR_PROVIDERS, PROVIDERS, isLocalImageModel, type Combo, type OrchestratorChoice, type Provider, type ProviderModel, type WorkerSlot } from "@thingmaker/contracts";
+import { LOCAL_ARTIST_NOTE } from "./localModels";
 import { uniqueName } from "./team";
 
 export type RoleId = "coder" | "artist" | "reviewer" | "researcher" | "quick";
@@ -112,6 +113,38 @@ export function roleWorker(role: RoleId, provider: Provider, model: ProviderMode
     capabilities: [...ROLE_CAPABILITIES[role]],
     note: ROLE_NOTES[role],
   };
+}
+
+/** The first local image model in the catalog: what a Local Artist draws with. */
+export function localImageModel(catalogs: Catalogs): ProviderModel | undefined {
+  return catalogs.local?.find((model) => isLocalImageModel(model.id));
+}
+
+/** A Local Artist: a helper on a local image model, which makes one picture per task. */
+export function localArtistWorker(model: string, taken: string[], name: string): WorkerSlot {
+  return { name: uniqueName(name, taken), provider: "local", model, capabilities: ["image"], note: LOCAL_ARTIST_NOTE };
+}
+
+/**
+ * A helper moved onto another model. An image model only makes pictures, so
+ * a helper moved onto one is tagged as a Local Artist (keeping a note the
+ * person wrote), and one moved off it becomes an Artist again.
+ */
+export function onModel(worker: WorkerSlot, provider: Provider, model: ProviderModel | undefined): WorkerSlot {
+  const { model: _model, effort: _effort, ...rest } = worker;
+  let next: WorkerSlot = { ...rest, provider, ...(model ? { model: model.id } : {}) };
+  if (isLocalImageModel(model?.id)) {
+    // It uses no skills or connections either.
+    const { resources: _resources, ...plain } = next;
+    const own = worker.note && worker.note !== LOCAL_ARTIST_NOTE && !Object.values(ROLE_NOTES).includes(worker.note);
+    return { ...plain, capabilities: ["image"], note: own && worker.note ? worker.note : LOCAL_ARTIST_NOTE };
+  }
+  if (isLocalImageModel(worker.model)) {
+    const { note, ...noteless } = next;
+    next = withRole(note === LOCAL_ARTIST_NOTE ? noteless : next, "artist");
+  }
+  const effort = worker.effort && model?.efforts.includes(worker.effort) ? worker.effort : roleEffort(roleOf(next), model);
+  return { ...next, ...(effort ? { effort } : {}) };
 }
 
 /** A helper given a new role: its tags, and its note when that was a role's. */

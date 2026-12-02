@@ -313,6 +313,7 @@ impl Delegation {
             if let Some(job) = state.jobs.get(id)
                 && job.address == *id
                 && open.includes(job.slot.provider)
+                && !job.slot.is_local_image()
             {
                 members.push(json!({"address": id, "name": job.slot.name, "provider": job.slot.provider.as_str()}));
             }
@@ -344,6 +345,9 @@ impl Delegation {
                 (LEAD.to_string(), "Orchestrator".to_string(), lead)
             } else {
                 let job = worker(to).ok_or("Unknown address. Use chat_members for this session's addresses.")?;
+                if job.slot.is_local_image() {
+                    return Err(format!("{} is an image model and does not chat. Delegate a picture to it instead.", job.slot.name));
+                }
                 (job.address.clone(), job.slot.name.clone(), job.slot.provider)
             };
             if from == to {

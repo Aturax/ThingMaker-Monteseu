@@ -5,7 +5,7 @@ import { useVoiceInput } from "./VoiceInput";
  * into rows that say what is inside before they are opened.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { PROVIDERS, PROVIDER_LABELS, parseLocalModel, type Provider, type SessionRecord, type TeamPreset } from "@thingmaker/contracts";
+import { PROVIDERS, PROVIDER_LABELS, isLocalImageModel, parseLocalModel, type Provider, type ProviderModel, type SessionRecord, type TeamPreset } from "@thingmaker/contracts";
 import { projectTeamPreset, startingProvider, useStore } from "../store";
 import { api } from "../ipc";
 import { OutboxPanel } from "./OutboxPanel";
@@ -235,14 +235,22 @@ export function StartBox({
   const chosen = provider ?? startingProvider(providers);
   const selectedModel = model ?? defaults[chosen]?.model;
   const localAgent = !preset && chosen === "local" && selectedModel?.startsWith("@agent/");
+  // Claude Code and Codex sessions choose their skills and connections too
+  // (Local images among them); a team's lead has its own in the team.
+  const cloudAgent = !preset && (chosen === "claude" || chosen === "codex");
   const [resources, setResources] = useState<MemberResourceSelection>();
+  // A selection belongs to one provider's resources.
+  useEffect(() => setResources(undefined), [chosen]);
   const attachmentKey = `start:${workspaceId}`;
   const attachments = useStore((state) => state.attachments[attachmentKey] ?? EMPTY_ATTACHMENTS);
   const addAttachments = useStore((state) => state.addAttachments);
   const removeAttachment = useStore((state) => state.removeAttachment);
   const receiveAttachments = useCallback((files: AttachmentSnapshot[]) => addAttachments(attachmentKey, files), [attachmentKey, addAttachments]);
   const fileDrop = useFileDrop(receiveAttachments, trusted);
-  const ready = (candidate: Provider) => !!providers?.find((entry) => entry.provider === candidate)?.resolved;
+  const localModels = useStore((s) => s.providerModels.local);
+  // A local image model needs no Ollama: a session on one can start without it.
+  const ready = (candidate: Provider) =>
+    !!providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && isLocalImageModel(selectedModel) && !!localModels?.some((entry) => entry.id === selectedModel));
   const voice = useVoiceInput({ target: workspaceId, draft: text, input, localOnly: (preset?.orchestrator.provider ?? chosen) === "local", onChange: setText, disabled: !trusted });
 
   useEffect(() => {
@@ -255,7 +263,7 @@ export function StartBox({
     if (preset) {
       if (attachments.length) void openSessionWithPreset(workspaceId, preset, message, attachments);
       else void openSessionWithPreset(workspaceId, preset, message);
-    } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...(localAgent && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
+    } else void openSession(workspaceId, { mode: "new" }, chosen, { ...(model ? { model } : {}), ...(message ? { message } : {}), ...((localAgent || cloudAgent) && resources ? { resources } : {}), ...(attachments.length ? { attachments } : {}) });
     for (const file of attachments) removeAttachment(attachmentKey, file.id);
     setText("");
     onStarted?.();
@@ -286,8 +294,8 @@ export function StartBox({
         rows={2}
         value={text}
       />
-      {localAgent && selectedModel && <details><summary>{t("Skills and connections")}</summary>
-        <MemberResources initialWorkspace={workspaceId} worker={{ name, provider: "local", model: selectedModel, capabilities: [], ...(resources ? { resources } : {}) }} onChange={(worker) => { setModel(worker.model ?? null); setResources(worker.resources); }} />
+      {((localAgent && selectedModel) || cloudAgent) && <details><summary>{t("Skills and connections")}</summary>
+        <MemberResources initialWorkspace={workspaceId} worker={{ name, provider: localAgent ? "local" : chosen, capabilities: [], ...(selectedModel ? { model: selectedModel } : {}), ...(resources ? { resources } : {}) }} onChange={(worker) => { if (localAgent) setModel(worker.model ?? null); setResources(worker.resources); }} />
       </details>}
       {voice.panel}
       <div className="home-start-bar">
@@ -325,7 +333,8 @@ function ModelChoice({ provider, model, onPick }: { provider: Provider; model: s
   const [browsing, setBrowsing] = useState<Provider>(provider);
   const close = useMemo(() => () => setOpen(false), []);
   const root = useDismiss(open, close);
-  const available = PROVIDERS.filter((candidate) => providers?.find((entry) => entry.provider === candidate)?.resolved);
+  // Local image models run without Ollama, so Local Models is offered when one is installed.
+  const available = PROVIDERS.filter((candidate) => providers?.find((entry) => entry.provider === candidate)?.resolved || (candidate === "local" && catalog.local?.some((entry) => isLocalImageModel(entry.id))));
   const name = (model && catalog[provider]?.find((entry) => entry.id === model)?.name) ?? (model === "opus" ? "Opus" : model) ?? t("Default model");
   const label = (candidate: Provider, id: string | null, name: string) =>
     candidate === "local" ? `${name} · ${localKindLabel(parseLocalModel(id ?? undefined).kind)}` : name;
@@ -333,6 +342,25 @@ function ModelChoice({ provider, model, onPick }: { provider: Provider; model: s
   useEffect(() => {
     if (open) void loadProviderModels(browsing);
   }, [open, browsing, loadProviderModels]);
+  useEffect(() => {
+    if (open) void loadProviderModels("local");
+  }, [open, loadProviderModels]);
+  const item = (candidate: Provider, entry: ProviderModel) => (
+    <button
+      aria-checked={candidate === provider && entry.id === model}
+      className="context-item context-item-row"
+      key={entry.id}
+      onClick={() => {
+        onPick(candidate, entry.id);
+        setOpen(false);
+      }}
+      role="menuitemradio"
+      type="button"
+    >
+      {candidate === provider && entry.id === model ? <IconCheck size={12} /> : <span className="home-choice-slot" />}
+      {label(candidate, entry.id, entry.name)}
+    </button>
+  );
 
   return (
     <div className="model-menu-anchor" ref={root}>
@@ -363,22 +391,14 @@ function ModelChoice({ provider, model, onPick }: { provider: Provider; model: s
               </button>
               {browsing === candidate && (
                 <div className="home-choice-models">
-                  {(catalog[candidate] ?? []).map((entry) => (
-                    <button
-                      aria-checked={candidate === provider && entry.id === model}
-                      className="context-item context-item-row"
-                      key={entry.id}
-                      onClick={() => {
-                        onPick(candidate, entry.id);
-                        setOpen(false);
-                      }}
-                      role="menuitemradio"
-                      type="button"
-                    >
-                      {candidate === provider && entry.id === model ? <IconCheck size={12} /> : <span className="home-choice-slot" />}
-                      {label(candidate, entry.id, entry.name)}
-                    </button>
-                  ))}
+                  {(catalog[candidate] ?? []).filter((entry) => !isLocalImageModel(entry.id)).map((entry) => item(candidate, entry))}
+                  {/* Local image models are a group of their own: a session on one makes pictures. */}
+                  {candidate === "local" && catalog.local?.some((entry) => isLocalImageModel(entry.id)) && (
+                    <>
+                      <span className="home-choice-label">{localKindLabel("image")}</span>
+                      {catalog.local.filter((entry) => isLocalImageModel(entry.id)).map((entry) => item(candidate, entry))}
+                    </>
+                  )}
                   {!catalog[candidate] && <span className="small muted home-choice-loading">{t("Loading models…")}</span>}
                 </div>
               )}

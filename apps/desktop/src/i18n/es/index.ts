@@ -15,5 +15,6 @@ import { ultrareview } from "./ultrareview";
 import { setup } from "./setup";
 import { quick } from "./quick";
 import { crew } from "./crew";
+import { catalogs } from "./catalogs";
 
-export const es: Record<string, string> = { ...logic, ...session, ...settings, ...shell, ...bigthing, ...ultrareview, ...local, ...accounts, ...memberResources, ...setup, ...quick, ...voice, ...crew };
+export const es: Record<string, string> = { ...logic, ...session, ...settings, ...shell, ...bigthing, ...ultrareview, ...local, ...accounts, ...memberResources, ...setup, ...quick, ...voice, ...crew, ...catalogs };

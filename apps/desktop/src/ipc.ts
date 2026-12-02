@@ -24,6 +24,10 @@ import {
   type UrDecision,
   type UrPullRequest,
   type LocalPullEvent,
+  type LocalImagesInstallEvent,
+  type LocalImagesPullEvent,
+  type LocalImagesStatus,
+  type LocalImagesTry,
   type AccountView,
   type LocalStatus,
   type UrSeatRecord,
@@ -71,6 +75,9 @@ import {
   type McpInstallOutcome,
   type McpOverview,
   type MemberResourceCatalog,
+  type CatalogItem,
+  type CatalogSkillPreview,
+  type CatalogStatus,
   type MemberResourceSelection,
   type ImportedSkillsProvider,
   type ImportedSkillsStatus,
@@ -483,6 +490,24 @@ export const api = {
   localDelete: (name: string) => call<void>(COMMANDS.localDelete, { name }),
   localAllowLoopback: () => call<boolean>(COMMANDS.localAllowLoopback),
   localSetWindow: (name: string, tokens: number) => call<void>(COMMANDS.localSetWindow, { name, tokens }),
+  localImagesStatus: () => call<LocalImagesStatus>(COMMANDS.localImagesStatus),
+  /** Installs the image engine, streaming its steps. Resolves when the install has started. */
+  localImagesInstall: (onEvent: (event: LocalImagesInstallEvent) => void) => {
+    const channel = new Channel<LocalImagesInstallEvent>();
+    channel.onmessage = onEvent;
+    return call<void>(COMMANDS.localImagesInstall, { onEvent: channel });
+  },
+  localImagesInstallCancel: () => call<boolean>(COMMANDS.localImagesInstallCancel),
+  /** Downloads an image model by its id (`flux2-klein-4b`), streaming progress. Resolves when the download has started. */
+  localImagesPull: (id: string, onEvent: (event: LocalImagesPullEvent) => void) => {
+    const channel = new Channel<LocalImagesPullEvent>();
+    channel.onmessage = onEvent;
+    return call<void>(COMMANDS.localImagesPull, { id, onEvent: channel });
+  },
+  localImagesPullCancel: (id: string) => call<boolean>(COMMANDS.localImagesPullCancel, { id }),
+  localImagesDelete: (id: string) => call<void>(COMMANDS.localImagesDelete, { id }),
+  /** Makes one small test picture with an installed model; resolves when it is done (tens of seconds). */
+  localImagesTry: (id: string, prompt: string) => call<LocalImagesTry>(COMMANDS.localImagesTry, { id, prompt }),
   providerVersions: (askLatest: boolean) => call<ProviderVersion[]>(COMMANDS.providerVersions, { askLatest }),
   providerUpdate: (provider: Provider) => call<ProviderUpdateResult>(COMMANDS.providerUpdate, { provider }),
   providerInstall: (provider: Provider) => call<string>(COMMANDS.providerInstall, { provider }),
@@ -570,6 +595,20 @@ export const api = {
   worktreePin: (worktreeId: string, pinned: boolean) => call<void>(COMMANDS.worktreePin, { request: { worktreeId, pinned } }),
   openInEditor: (workspaceId: string, relative: string, editor: EditorProfile, line?: number) =>
     call<void>(COMMANDS.openInEditor, { request: { workspaceId, relative, editor, line: line ?? null } }),
+  /** Team catalogs (desktop only). Every catalog the person has, as last fetched. */
+  catalogSources: () => call<CatalogStatus[]>(COMMANDS.catalogSources),
+  /** Adds a catalog (`owner/name` or a git URL) and fetches it; the new catalog's status. */
+  catalogSourceAdd: (location: string, branch?: string) => call<CatalogStatus>(COMMANDS.catalogSourceAdd, { location, branch: branch ?? null }),
+  catalogSourceRemove: (id: string) => call<void>(COMMANDS.catalogSourceRemove, { id }),
+  /** Fetches one catalog again, or all of them; their statuses. */
+  catalogRefresh: (id?: string) => call<CatalogStatus[]>(COMMANDS.catalogRefresh, { id: id ?? null }),
+  /** Stores (or with null removes) an access token for a catalog, in the system keychain. */
+  catalogTokenSet: (id: string, token: string | null) => call<void>(COMMANDS.catalogTokenSet, { id, token }),
+  /** What one catalog, or every catalog, offers. */
+  catalogItems: (id?: string) => call<CatalogItem[]>(COMMANDS.catalogItems, { id: id ?? null }),
+  catalogSkillRead: (catalogId: string, path: string) => call<CatalogSkillPreview>(COMMANDS.catalogSkillRead, { catalogId, path }),
+  /** Installs a catalog's skill; the new skill's member-resource id. */
+  catalogSkillInstall: (catalogId: string, path: string) => call<string>(COMMANDS.catalogSkillInstall, { catalogId, path }),
 };
 
 export { toDesktopError };

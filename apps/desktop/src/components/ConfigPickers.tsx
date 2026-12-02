@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { ACCOUNT_PROVIDERS, asConfigOptions, isConfigOptionGroup, isEffortOption, isRetiredModel, parseLocalModel, PROVIDER_LABELS, PROVIDERS, type ConfigOptionChoice, type LocalKind, type Provider, type ProviderModel, type SessionConfigOption } from "@thingmaker/contracts";
+import { ACCOUNT_PROVIDERS, asConfigOptions, isConfigOptionGroup, isEffortOption, isLocalImageModel, isRetiredModel, parseLocalModel, PROVIDER_LABELS, PROVIDERS, type ConfigOptionChoice, type LocalKind, type Provider, type ProviderModel, type SessionConfigOption } from "@thingmaker/contracts";
 import { t } from "../i18n";
 import { useStore } from "../store";
 import { isLocalModelId, localFacts, localKindLabel, localKindNote } from "../localModels";
@@ -62,6 +62,8 @@ function ProviderSwitch({ sessionId }: { sessionId: string }) {
   const pending = useStore((s) => s.pendingProvider[sessionId]);
   const setPending = useStore((s) => s.setPendingProvider);
   const started = useStore((s) => hasConversation(s.sessions[sessionId]?.projection.cards));
+  // Local image models need no Ollama: with one installed, Local Models is a choice.
+  const localImages = useStore((s) => (s.providerModels.local ?? []).some((model) => isLocalImageModel(model.id)));
   if (!provider) return null;
   const chosen = pending?.provider ?? provider;
   const preset = presets.find((candidate) => presetMatches(candidate, provider, team));
@@ -69,6 +71,7 @@ function ProviderSwitch({ sessionId }: { sessionId: string }) {
     if (preset) return t("This session runs the team “{preset}”, led by {provider}. Change the team to switch.", { preset: preset.name, provider: PROVIDER_LABELS[provider] });
     if (running) return t("Wait for the running turn to finish.");
     const info = providers?.find((candidate) => candidate.provider === other);
+    if (other === "local" && localImages) return null;
     if (info && (!info.resolved || info.auth?.loggedIn === false))
       return info.resolved ? t("{provider} is not signed in.", { provider: PROVIDER_LABELS[other] }) : t("{provider} is not installed.", { provider: PROVIDER_LABELS[other] });
     return null;
@@ -141,8 +144,10 @@ function ModelList({ option, onPick, sessionId }: { option: SessionConfigOption;
     [option, provider, value],
   );
   // Local Models list each model twice, as a chat and (when it uses tools)
-  // as an agent: a switch picks which, and the list shows that kind only.
+  // as an agent, and image models on their own: a switch picks which kind,
+  // and the list shows that kind only.
   const local = offered.some(({ choice }) => isLocalModelId(choice.value));
+  const images = offered.some(({ choice }) => isLocalImageModel(choice.value));
   const [kind, setKind] = useState<LocalKind>(parseLocalModel(value).kind);
   const all = useMemo(
     () => (local ? offered.filter(({ choice }) => parseLocalModel(choice.value).kind === kind).map(({ group, choice }) => ({ group, choice: { ...choice, ...(choice.description ? { description: localFacts(choice.description) ?? "" } : {}) } })) : offered),
@@ -167,7 +172,7 @@ function ModelList({ option, onPick, sessionId }: { option: SessionConfigOption;
       {local && (
         <div className="model-menu-local">
           <div className="model-menu-seg" role="group" aria-label={t("How the local model runs")}>
-            {(["chat", "agent"] as const).map((each) => (
+            {(images ? (["chat", "agent", "image"] as const) : (["chat", "agent"] as const)).map((each) => (
               <button aria-pressed={kind === each} className={kind === each ? "on" : ""} key={each} onClick={() => setKind(each)} type="button">
                 {localKindLabel(each)}
               </button>
@@ -337,6 +342,8 @@ export function ModelMenu({
   const setPending = useStore((s) => s.setPendingProvider);
   const loadProviderModels = useStore((s) => s.loadProviderModels);
   const pendingModels = useStore((s) => (pending ? s.providerModels[pending.provider] : undefined));
+  // An image session's own agent names its models without the `@image/` prefix.
+  const imageSession = useStore((s) => isLocalImageModel(s.sessions[sessionId]?.localSetup?.model));
   const started = useStore((s) => hasConversation(s.sessions[sessionId]?.projection.cards));
   useEffect(() => {
     if (pending) void loadProviderModels(pending.provider);
@@ -384,7 +391,11 @@ export function ModelMenu({
         {pending && <span className="model-chip-provider">{PROVIDER_LABELS[pending.provider]}</span>}
         {fastEnabled && <IconBolt className="model-chip-bolt" size={12} />}
         <span className="model-chip-model">{modelNow?.choice.name ?? t("Model")}</span>
-        {isLocalModelId(modelNow?.choice.value) && <span className="model-chip-effort">{localKindLabel(parseLocalModel(modelNow?.choice.value).kind)}</span>}
+        {isLocalModelId(modelNow?.choice.value) ? (
+          <span className="model-chip-effort">{localKindLabel(parseLocalModel(modelNow?.choice.value).kind)}</span>
+        ) : (
+          !pending && imageSession && <span className="model-chip-effort">{localKindLabel("image")}</span>
+        )}
         {effortNow && <span className="model-chip-effort">{effortNow.choice.name}</span>}
         <IconChevron open size={11} />
       </button>

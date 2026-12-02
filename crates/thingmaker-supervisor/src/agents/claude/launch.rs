@@ -161,7 +161,7 @@ impl ClaudeLaunchOptions {
         let mut meta = serde_json::Map::new();
         let mut disallowed = self.disallowed_tools.clone();
         if let Some(local) = &self.local {
-            if local.kind == crate::agents::local::LocalKind::Chat {
+            if !local.kind.is_agent() {
                 return None;
             }
             for tool in local.disallowed_tools() {

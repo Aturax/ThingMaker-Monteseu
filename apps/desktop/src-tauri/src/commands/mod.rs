@@ -13,6 +13,7 @@ pub mod suggestions;
 pub mod voice;
 pub mod artifacts;
 pub mod attachments;
+pub mod catalogs;
 pub mod delegation;
 pub mod continuity;
 pub mod forks;
@@ -31,6 +32,7 @@ pub mod support;
 pub mod terminal;
 pub mod ultrareview;
 pub mod local;
+pub mod local_images;
 #[cfg(windows)]
 mod local_mcp;
 pub mod accounts;

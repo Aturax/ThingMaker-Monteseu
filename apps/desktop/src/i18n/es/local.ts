@@ -1,7 +1,9 @@
 /**
  * Local Models (components/LocalModelsCard, localModels.ts and the Local
- * parts of the model menu, teams and Ultra-Review). See GLOSSARY.md: Local
- * Models are «modelos locales», a chat a «chat», an agent an «agente».
+ * parts of the model menu, teams and Ultra-Review), and Local Image
+ * Generation (components/LocalImagesCard, the Local Artist). See
+ * GLOSSARY.md: Local Models are «modelos locales», a chat a «chat», an agent
+ * an «agente», a picture an «imagen».
  */
 export const local: Record<string, string> = {
   "How the local model runs": "Cómo funciona el modelo local",
@@ -76,4 +78,42 @@ export const local: Record<string, string> = {
   "Chats answer in seconds. Agents are slow on a laptop: each step reads the agent's instructions again, so a small task can take several minutes.": "Los chats responden en segundos. Los agentes son lentos en un portátil: cada paso vuelve a leer las instrucciones del agente, así que una tarea pequeña puede tardar varios minutos.",
   "Windows did not allow it, so local agents cannot start yet. Chats still work.": "Windows no lo permitió, así que los agentes locales aún no pueden arrancar. Los chats siguen funcionando.",
   "Work on the code with this model, as an agent": "Trabajar en el código con este modelo, como agente",
+
+  // Local Image Generation
+  "Image": "Imagen",
+  "Makes pictures on this computer from a description. Free and private.": "Hace imágenes en este ordenador a partir de una descripción. Gratis y privado.",
+  "Local Image Generation": "Generación de imágenes local",
+  "Makes pictures on this computer, free and private. Nothing is sent anywhere.": "Hace imágenes en este ordenador, gratis y en privado. No se envía nada a ningún sitio.",
+  "Makes pictures on this computer. Nothing is sent anywhere.": "Hace imágenes en este ordenador. No se envía nada a ningún sitio.",
+  "Not available here": "No disponible aquí",
+  "No models yet": "Aún no hay modelos",
+  "This computer cannot run image models.": "Este ordenador no puede ejecutar modelos de imagen.",
+  "Install the image engine": "Instalar el motor de imágenes",
+  "MFLUX, in its own Python environment inside ThingMaker's folder. About 1 GB; nothing else on this Mac changes.": "MFLUX, en su propio entorno de Python dentro de la carpeta de ThingMaker. Ocupa alrededor de 1 GB; nada más cambia en este Mac.",
+  "The image engine is ready · MFLUX {version}": "El motor de imágenes está listo · MFLUX {version}",
+  "The image engine is ready": "El motor de imágenes está listo",
+  "Image models · {size} free here": "Modelos de imagen · {size} libres aquí",
+  "Image models": "Modelos de imagen",
+  "Install the engine first, then download a model.": "Instala primero el motor y luego descarga un modelo.",
+  "Its license does not allow commercial use of the pictures.": "Su licencia no permite el uso comercial de las imágenes.",
+  "Non-commercial": "No comercial",
+  "Takes reference images": "Admite imágenes de referencia",
+  "Try it": "Probarlo",
+  "What to draw with {model}": "Qué dibujar con {model}",
+  "Generate": "Generar",
+  "Making the picture… (this takes about a minute)": "Haciendo la imagen… (tarda alrededor de un minuto)",
+  "{seconds} s · {width}×{height}": "{seconds} s · {width}×{height}",
+  "Add a Local Artist to a team: Teams → Add a helper → Local Artist.": "Añade un Artista local a un equipo: Equipos → Añadir un ayudante → Artista local.",
+  "Or start a session on one: in the model menu, pick Local Models, then Image.": "O empieza una sesión con uno: en el menú de modelos, elige Local Models y luego Imagen.",
+  "Open Teams": "Abrir Equipos",
+  "The list is part of ThingMaker; nothing is looked up online. A session saves its pictures in {folder}.": "La lista forma parte de ThingMaker; no se consulta nada en internet. Cada sesión guarda sus imágenes en {folder}.",
+  "Delete {model}?": "¿Eliminar {model}?",
+  "Its files are deleted from this computer. Sessions and helpers that use it will need another model.": "Sus archivos se borran de este ordenador. Las sesiones y los ayudantes que lo usan necesitarán otro modelo.",
+  "makes pictures": "hace imágenes",
+  "No installed model can use tools or make pictures. Get one in Providers.": "Ningún modelo instalado puede usar herramientas ni hacer imágenes. Consigue uno en Proveedores.",
+  "Local Artist": "Artista local",
+  "not downloaded": "sin descargar",
+  "This image model is not downloaded. Get it in Providers.": "Este modelo de imagen no está descargado. Consíguelo en Proveedores.",
+  "Includes Local images: this agent can make pictures on this computer. To leave it out, choose Custom selection and untick it.": "Incluye Local images: este agente puede hacer imágenes en este ordenador. Para quitarla, elige Selección personalizada y desmárcala.",
+  "Claude Code and Codex sessions can also make pictures themselves with the Local images connection. It is on by default; leave it out of a session under Skills and connections.": "Las sesiones de Claude Code y Codex también pueden hacer imágenes por sí mismas con la conexión Local images. Está activada por defecto; quítala de una sesión en Skills y conexiones.",
 };
