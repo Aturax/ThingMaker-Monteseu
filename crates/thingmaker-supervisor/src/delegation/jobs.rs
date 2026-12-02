@@ -779,7 +779,7 @@ impl Delegation {
         let caller = Caller::Worker { orchestrator: session.into(), root: root.clone(), name: slot.name.clone(), provider: slot.provider, job_id: view.id.clone() };
         // A worker without the team server has no chat tools: it is told
         // how to write a message in its reply instead.
-        if !slot.provider.worker_team_server() && self.chat_open_to(&caller) {
+        if !slot.provider.worker_team_server() && !slot.is_local_image() && self.chat_open_to(&caller) {
             let members = serde_json::Value::Array(self.chat_members(&caller));
             prompt.push_str(&format!("\nTeam chat addresses: {members}. To send or reply, finish with a line TEAM_CHAT followed by a JSON object with string fields to and text, and optional numeric reply_to."));
             // It has no tool call to hear this through.
@@ -912,7 +912,10 @@ impl Delegation {
                 let _ = worker.cancel().await;
                 return;
             }
-            let outcome = self.turn(&job_id, &worker, &next_prompt).await;
+            // An image model reads its whole prompt as the picture to make,
+            // so it gets the task alone, whichever worker the job began on.
+            let sent = if spec.slot.is_local_image() { image_prompt(&args.task, &args.files, spec.slot.prompt.as_deref()) } else { next_prompt.clone() };
+            let outcome = self.turn(&job_id, &worker, &sent).await;
             match outcome {
                 TurnOutcome::Done { text, limited: None } => {
                     if !spec.slot.provider.worker_team_server() {
@@ -1546,6 +1549,27 @@ fn warm_worker(state: &State, session: &str, slot: &WorkerSlot, revision: &Optio
     None
 }
 
+/// A task for a local image model: the orchestrator's description, the
+/// helper's standing instructions as part of it (a house style, say), and
+/// the task's picture files as references. Nothing else: the model would
+/// draw any preamble.
+pub fn image_prompt(task: &str, files: &[String], standing: Option<&str>) -> String {
+    let mut prompt = cap(task.trim(), TASK_CHARS);
+    if let Some(standing) = standing.map(str::trim).filter(|text| !text.is_empty()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(standing);
+    }
+    let pictures = files.iter().map(|file| file.trim()).filter(|file| {
+        let lower = file.to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".webp"].iter().any(|extension| lower.ends_with(extension))
+    });
+    for file in pictures.take(4) {
+        prompt.push_str("\nReference: ");
+        prompt.push_str(file);
+    }
+    prompt
+}
+
 pub fn worker_prompt(task: &str, files: &[String], orchestrator: Provider, follow_up: bool, brief: Option<&str>, standing: Option<&str>) -> String {
     let mut prompt = String::new();
     if follow_up {
@@ -1625,6 +1649,16 @@ mod tests {
         assert!(!follow.contains("ignored"), "a follow-up has the brief already");
         assert!(follow.starts_with("Follow-up"));
         assert!(!follow.contains("worker on a team in ThingMaker"));
+    }
+
+    #[test]
+    fn an_image_helper_gets_only_the_picture_its_style_and_references() {
+        let prompt = image_prompt("  A knight sprite, side view\nSize: 512  ", &["art/ref.PNG".into(), "src/main.rs".into()], Some("Pixel art, 32 colours."));
+        assert_eq!(prompt, "A knight sprite, side view\nSize: 512\n\nPixel art, 32 colours.\nReference: art/ref.PNG");
+        let slot = |model: &str| WorkerSlot { name: "Local Artist".into(), provider: Provider::Local, model: Some(model.into()), effort: None, capabilities: vec!["image".into()], note: None, prompt: None, resources: None };
+        assert!(slot("@image/flux2-klein-4b").is_local_image());
+        assert!(!slot("@agent/qwen3:8b").is_local_image());
+        assert!(!WorkerSlot { provider: Provider::Codex, ..slot("@image/x") }.is_local_image(), "only a local model is an image model");
     }
 
     #[test]

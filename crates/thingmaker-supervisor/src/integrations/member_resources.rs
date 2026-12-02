@@ -120,12 +120,32 @@ impl ResourceCatalog {
         self.local_only = true;
         // The built-in Web connection has no definition here: its loopback,
         // token-protected endpoint is created per session by `web::prepare`.
-        for entry in self.entries.iter_mut().filter(|entry| entry.available && entry.kind == "mcp" && entry.id != BUILTIN_WEB) {
+        // Nor the Local images one, which runs on this computer by nature.
+        for entry in self.entries.iter_mut().filter(|entry| entry.available && entry.kind == "mcp" && entry.id != BUILTIN_WEB && entry.id != BUILTIN_IMAGES) {
             if !local_endpoint(&entry.config) {
                 entry.available = false;
                 entry.problem = Some("Local agents can only reach MCP servers on this computer".into());
             }
         }
+        self
+    }
+
+    /// Adds the built-in Local images connection where this computer can make
+    /// pictures at all: available once image generation is set up, else with
+    /// what is missing.
+    pub fn with_local_images(mut self, ready: Result<(), String>) -> Self {
+        if crate::agents::local::images::unsupported_reason().is_some() || self.entries.iter().any(|entry| entry.id == BUILTIN_IMAGES) {
+            return self;
+        }
+        self.entries.push(ResourceEntry {
+            id: BUILTIN_IMAGES.into(), name: "Local images".into(), kind: "mcp".into(),
+            description: "Let this agent make pictures on this computer with your local image models. Free and offline.".into(),
+            group: "builtin".into(), available: ready.is_ok(), problem: ready.err(), source: "ThingMaker".into(),
+            target: None, mcp_dependencies: vec![], dependency_notes: vec![],
+            runtime_name: crate::agents::local::images_mcp::SERVER_NAME.into(), config: Value::Null, revision: "1".into(),
+            provider: Some("thingmaker".into()), ..Default::default()
+        });
+        self.entries.sort_by(|a, b| a.id.cmp(&b.id));
         self
     }
 
@@ -507,11 +527,15 @@ fn provider_of(source: &str) -> Option<&'static str> {
 }
 
 pub const BUILTIN_WEB: &str = "mcp:builtin:thingmaker-web";
+/// The Local images connection (`images_mcp`), offered once image generation is set up.
+pub const BUILTIN_IMAGES: &str = "mcp:builtin:local-images";
 /// The systems whose installer carries the web runtime (its own Node.js and Chromium).
 pub const WEB_SUPPORTED: bool = cfg!(any(windows, target_os = "macos"));
 
 pub struct ResolvedResources {
     pub builtin_web: bool,
+    /// Whether the Local images connection is selected and can run.
+    pub builtin_images: bool,
     pub skills: Vec<String>,
     pub mcps: BTreeMap<String, Value>,
     pub revision: String,
@@ -729,6 +753,9 @@ pub fn resolve(catalog: &ResourceCatalog, selection: &ResourceSelection, environ
     for (kind, ids) in [("skill", &skill_ids), ("mcp", &selection.mcps)] {
         for id in ids {
             if !WEB_SUPPORTED && kind == "mcp" && id == BUILTIN_WEB { continue; }
+            // Local images comes and goes with the models on this computer: a
+            // member that selected it still starts, without it, when there are none.
+            if kind == "mcp" && id == BUILTIN_IMAGES && !catalog.entries.iter().any(|entry| entry.id == *id && entry.available) { continue; }
             let entry = catalog.entries.iter().find(|entry| entry.id == *id && entry.kind == kind && entry.available)
                 .ok_or_else(|| DesktopError::not_ready(format!("Selected resource {id} is missing or disabled. Edit this member's selection.")))?;
             revisions.insert(id, entry.revision.clone());
@@ -751,7 +778,7 @@ pub fn resolve(catalog: &ResourceCatalog, selection: &ResourceSelection, environ
                     skill_sources.push(SelectedSkill { staged_revision, path, runtime_name: entry.runtime_name.clone(), bridge: entry.bridge_skill, name: entry.name.clone(), description: entry.description.clone() });
                 }
             }
-            else if entry.id != BUILTIN_WEB {
+            else if entry.id != BUILTIN_WEB && entry.id != BUILTIN_IMAGES {
                 let mut config = entry.config.clone();
                 expand_environment(&mut config, environment)?;
                 if catalog.local_only && !local_endpoint(&config) {
@@ -770,7 +797,11 @@ pub fn resolve(catalog: &ResourceCatalog, selection: &ResourceSelection, environ
     if builtin_web && mcps.contains_key("thingmaker-web") {
         return Err(DesktopError::conflict("Choose one definition for thingmaker-web"));
     }
-    Ok(ResolvedResources { builtin_web, skills, mcps, revision, skill_sources })
+    let builtin_images = selection.mcps.iter().any(|id| id == BUILTIN_IMAGES) && catalog.entries.iter().any(|entry| entry.id == BUILTIN_IMAGES && entry.available);
+    if builtin_images && mcps.contains_key(crate::agents::local::images_mcp::SERVER_NAME) {
+        return Err(DesktopError::conflict("Choose one definition for local-images"));
+    }
+    Ok(ResolvedResources { builtin_web, builtin_images, skills, mcps, revision, skill_sources })
 }
 
 fn expand_environment(value: &mut Value, env: &HashMap<String, String>) -> Result<(), DesktopError> {
@@ -847,6 +878,29 @@ mod tests {
         write(&config.join("settings.json"), r#"{"enabledPlugins":{"art@market":true}}"#);
         let enabled = catalog(&home, &config, Some(&root)).unwrap();
         assert!(enabled.entries.iter().find(|entry| entry.id == "skill:art@market:draw").unwrap().available);
+    }
+
+    #[test]
+    fn local_images_is_offered_once_set_up_and_never_keeps_a_member_from_starting() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join(".claude");
+        let selected = ResourceSelection { skills: vec![], mcps: vec![BUILTIN_IMAGES.into()], ..Default::default() };
+        let not_ready = catalog(temp.path(), &config, None).unwrap().with_local_images(Err("Set up Local Image Generation in Providers first.".into()));
+        assert!(!resolve(&not_ready, &selected, &HashMap::new()).unwrap().builtin_images, "selected but not set up: the member starts without it");
+        if crate::agents::local::images::unsupported_reason().is_some() {
+            assert!(not_ready.entries.iter().all(|entry| entry.id != BUILTIN_IMAGES), "not offered where pictures cannot be made");
+            return;
+        }
+        let entry = not_ready.entries.iter().find(|entry| entry.id == BUILTIN_IMAGES).unwrap();
+        assert!(!entry.available && entry.problem.as_deref() == Some("Set up Local Image Generation in Providers first."));
+        assert_eq!((entry.name.as_str(), entry.group.as_str(), entry.kind.as_str()), ("Local images", "builtin", "mcp"));
+        let ready = catalog(temp.path(), &config, None).unwrap().with_local_images(Ok(())).with_local_images(Ok(()));
+        assert_eq!(ready.entries.iter().filter(|entry| entry.id == BUILTIN_IMAGES).count(), 1);
+        let resolved = resolve(&ready, &selected, &HashMap::new()).unwrap();
+        assert!(resolved.builtin_images && resolved.mcps.is_empty(), "started by the host, like ThingMaker Web");
+        assert!(!resolve(&ready, &ResourceSelection::default(), &HashMap::new()).unwrap().builtin_images, "a custom selection without it leaves it out");
+        let local = ready.local_only();
+        assert!(local.entries.iter().find(|entry| entry.id == BUILTIN_IMAGES).unwrap().available, "it runs on this computer, so local agents may select it");
     }
 
     #[test]
