@@ -23,6 +23,7 @@ import { CatalogExport } from "./components/CatalogExport";
 import { TeamsView } from "./components/TeamsView";
 import { readCatalogItems, sourceFor } from "./catalog";
 import { teamContentHash } from "./teamFile";
+import { FEATURES } from "./features";
 
 const status = (id: string, name: string, patch: Partial<CatalogStatus> = {}): CatalogStatus => ({
   source: { id, location: id === "default" ? "owner/teams" : `https://git.example.com/${id}.git`, isDefault: id === "default", hasToken: false },
@@ -92,12 +93,17 @@ function setup(patch: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  // The screens are held back in the app (features.ts); their tests turn them on.
+  FEATURES.catalogs = true;
   for (const key of Object.keys(calls.api)) delete calls.api[key];
   vi.mocked(api.memberResources).mockResolvedValue(resources);
   vi.mocked(api.prefSet).mockResolvedValue(undefined);
   setup();
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  FEATURES.catalogs = false;
+});
 
 const entryOf = (catalogId: string) => readCatalogItems(useStore.getState().catalogItems).entries.find((entry) => entry.catalogId === catalogId)!;
 
@@ -447,6 +453,24 @@ describe("the Teams page", () => {
     expect(screen.getByRole("button", { name: "Export for a catalog…" })).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "Browse" }));
     expect(screen.getByRole("article", { name: "Ops Analyst" })).toBeTruthy();
+  });
+
+  it("shows none of it while catalogs are held back, and fetches no catalog", async () => {
+    FEATURES.catalogs = false;
+    useStore.setState({ catalogs: null });
+    const entry = entryOf("default");
+    const team: TeamPreset = { id: "mine", name: "Game Crew", orchestrator: { provider: "claude" }, combo: { workers: [], nativeSubagents: false }, updatedAt: 1, source: { ...sourceFor(entry, undefined, ""), version: "1.0" } };
+    vi.mocked(api.prefGet).mockImplementation(async (key: string) => (key === "teamPresets" ? [team] : undefined) as never);
+    render(<TeamsView />);
+    expect(await screen.findByRole("button", { name: "Duplicate" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: /My teams/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Browse" })).toBeNull();
+    expect(screen.queryByText("Update available")).toBeNull();
+    expect(screen.queryByText(/^From /)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Export for a catalog…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /for a catalog/ })).toBeNull();
+    expect(api.catalogSources).not.toHaveBeenCalled();
+    expect(api.catalogItems).not.toHaveBeenCalled();
   });
 });
 

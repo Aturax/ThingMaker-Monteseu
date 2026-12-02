@@ -17,6 +17,7 @@ import { ProviderLogo } from "./ProviderLogo";
 import { IconAgents, IconBolt, IconCode, IconDoc, IconExport, IconEyeCheck, IconPalette, IconPlus, IconSearch, IconX } from "./icons";
 import { CatalogExport } from "./CatalogExport";
 import { IS_REMOTE } from "../remote/mode";
+import { FEATURES } from "../features";
 import { t } from "../i18n";
 
 export function roleLabel(role: RoleId | null): string {
@@ -346,7 +347,7 @@ function HelperPresets({ catalogs, usable, onPick, onArtist }: { catalogs: Catal
                   )}
                 </span>
               </button>
-              {!IS_REMOTE && (
+              {!IS_REMOTE && FEATURES.catalogs && (
                 <button aria-label={t("Export the helper preset “{name}” for a catalog", { name: preset.name })} className="icon-button chart-preset-export" onClick={() => setExporting(preset)} title={t("Export for a catalog…")} type="button">
                   <IconExport size={12} />
                 </button>
