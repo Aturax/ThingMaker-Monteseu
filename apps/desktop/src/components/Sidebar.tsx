@@ -625,7 +625,20 @@ function remember(key: string, value: unknown) {
   } catch {
     // Remembering is a convenience.
   }
+  // The arrangement is the same on the computer and on the phone.
+  if (SHARED_LAYOUT_KEYS.includes(key)) void api.prefSet(`sidebar:${key}`, value).catch(() => undefined);
 }
+
+/** The layout choices that follow the user between the computer and the phone, kept in the computer's preferences. */
+const SHARED_LAYOUT_KEYS = [
+  "thingmaker.sidebar.projectOrder",
+  "thingmaker.sidebar.sessionOrders",
+  "thingmaker.sidebar.collapsed",
+  "thingmaker.sidebar.pinnedCollapsed",
+  "thingmaker.sidebar.newestFirst",
+  "thingmaker.sidebar.openTeams",
+  "thingmaker.sidebar.closedForks",
+];
 
 const PROJECT_ORDER_KEY = "thingmaker.sidebar.projectOrder";
 const SESSION_ORDERS_KEY = "thingmaker.sidebar.sessionOrders";
@@ -766,6 +779,47 @@ export function Sidebar() {
     const stored = remembered<unknown>(PROJECT_ORDER_KEY, []);
     return Array.isArray(stored) ? stored.filter((id): id is string => typeof id === "string") : [];
   });
+  // Follows the other device's changes. The computer's own arrangement, from
+  // before this was shared, is handed over the first time.
+  const sharedLayout = useRef<Record<string, { value: unknown; apply: (value: any) => void }>>({});
+  sharedLayout.current = {
+    "thingmaker.sidebar.projectOrder": { value: projectOrder, apply: (v) => setProjectOrder(Array.isArray(v) ? v.filter((id): id is string => typeof id === "string") : []) },
+    "thingmaker.sidebar.sessionOrders": { value: sessionOrders, apply: (v) => setSessionOrders(v && typeof v === "object" ? v : {}) },
+    "thingmaker.sidebar.collapsed": { value: collapsed, apply: setCollapsed },
+    "thingmaker.sidebar.pinnedCollapsed": { value: pinnedCollapsed, apply: setPinnedCollapsed },
+    "thingmaker.sidebar.newestFirst": { value: newestFirstByProject, apply: setNewestFirstByProject },
+    "thingmaker.sidebar.openTeams": { value: openTeams, apply: setOpenTeams },
+    "thingmaker.sidebar.closedForks": { value: closedForks, apply: setClosedForks },
+  };
+  useEffect(() => {
+    let stopped = false;
+    const sync = async () => {
+      for (const key of SHARED_LAYOUT_KEYS) {
+        const entry = sharedLayout.current[key];
+        if (!entry) continue;
+        const stored = await api.prefGet<unknown>(`sidebar:${key}`).catch(() => undefined);
+        if (stopped || stored === undefined) continue;
+        if (stored === null) {
+          // Nothing shared yet: the computer's layout is the one to share.
+          if (!IS_REMOTE) void api.prefSet(`sidebar:${key}`, entry.value).catch(() => undefined);
+          continue;
+        }
+        if (JSON.stringify(stored) === JSON.stringify(entry.value)) continue;
+        try {
+          localStorage.setItem(key, JSON.stringify(stored));
+        } catch {
+          // A convenience.
+        }
+        entry.apply(stored);
+      }
+    };
+    void sync();
+    const timer = setInterval(() => void sync(), 4000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, []);
   const restoreProjectFocus = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
     restoreProjectFocus.current?.focus();
