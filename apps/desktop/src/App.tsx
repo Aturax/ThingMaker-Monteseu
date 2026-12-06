@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { IS_REMOTE } from "./remote/mode";
+import { usePublishAccountQuotas } from "./remote/accountQuotaShare";
 import { ConnectionBanner } from "./remote/ConnectionBanner";
 import { useStore } from "./store";
 import { TopBar } from "./components/TopBar";
@@ -127,6 +128,7 @@ export function App() {
   }, [bootstrap]);
   // The desktop widget and a paired phone follow the crew from here.
   useCrewPublisher(!IS_REMOTE);
+  usePublishAccountQuotas();
 
   // On the phone, a crew widget on the home screen opens the app on a
   // session (CrewWidgets.kt), or on Home. The session may not have arrived
