@@ -1284,14 +1284,6 @@ body.resizing-sidebar * {
   margin-left: 0;
 }
 
-.home-chip-static {
-  cursor: default;
-}
-
-.home-chip-static:hover {
-  background: var(--panel-2);
-}
-
 .home-choice-label {
   padding: 6px 10px 4px;
   font-size: 11px;

@@ -6,7 +6,7 @@
  * handoff. The host owns the team and runs the jobs; nothing here decides
  * where work goes.
  */
-import { DEFAULT_AGENT_CHAT, PROVIDER_LABELS, type Combo, type JobView, type Provider, type ProviderModel, type TeamPreset, type TeamSource, type WorkerSlot } from "@thingmaker/contracts";
+import { DEFAULT_AGENT_CHAT, PROVIDER_LABELS, type Combo, type JobView, type OrchestratorChoice, type Provider, type ProviderModel, type TeamPreset, type TeamSource, type WorkerSlot } from "@thingmaker/contracts";
 import { t } from "./i18n";
 import type { Card } from "./projection";
 
@@ -215,6 +215,15 @@ export function readPresets(value: unknown): TeamPreset[] {
   );
 }
 
+/** A preset's lead moved to another provider or model. Its effort stays only
+ *  where the new model offers it, and its skills and connections only on the
+ *  same provider. */
+export function changeLead(lead: OrchestratorChoice, provider: Provider, model: string | null, models: ProviderModel[] | undefined): OrchestratorChoice {
+  const same = lead.provider === provider;
+  const effort = same && lead.effort && models?.find((entry) => entry.id === model)?.efforts.includes(lead.effort) ? lead.effort : undefined;
+  return { provider, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(same && lead.resources ? { resources: lead.resources } : {}) };
+}
+
 /**
  * Whether a session already matches a preset: the same orchestrator
  * provider, and the same workers. Model and effort are left out, because the
@@ -223,7 +232,24 @@ export function readPresets(value: unknown): TeamPreset[] {
 export function presetMatches(preset: TeamPreset, provider: Provider, combo: Combo | undefined): boolean {
   // No helpers is no team: a session on its own is free to change model and
   // provider, rather than "running" a lead-only preset such as Solo.
-  if (!combo || combo.workers.length === 0 || preset.orchestrator.provider !== provider) return false;
-  const strip = (value: Combo) => JSON.stringify({ workers: value.workers, nativeSubagents: value.nativeSubagents, agentChat: value.agentChat ?? DEFAULT_AGENT_CHAT });
+  return preset.orchestrator.provider === provider && sameHelpers(preset, combo);
+}
+
+/** Whether a session has a preset's helpers, whoever leads them: the lead is
+ *  the preset's starting point, and a session may change it. */
+export function sameHelpers(preset: TeamPreset, combo: Combo | undefined): boolean {
+  if (!combo || combo.workers.length === 0) return false;
+  const strip = (value: Combo) => canonicalJson({ workers: value.workers, nativeSubagents: value.nativeSubagents, agentChat: value.agentChat ?? DEFAULT_AGENT_CHAT });
   return strip(preset.combo) === strip(combo);
+}
+
+/** JSON with every object's keys sorted: a session's team can hold a
+ *  helper's fields in another order than the saved team does, and it is
+ *  still the same team. Array order is kept: it is the helpers' order. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, entry: unknown) =>
+    entry && typeof entry === "object" && !Array.isArray(entry)
+      ? Object.fromEntries(Object.entries(entry as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : entry,
+  );
 }
