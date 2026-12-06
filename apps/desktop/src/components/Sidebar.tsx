@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { IS_REMOTE } from "../remote/mode";
+import { useSharedAccountQuotas } from "../remote/accountQuotaShare";
 import { PhoneAppSettings } from "../remote/PhoneAppSettings";
 import type { Provider, QuickChat, UsageSnapshot } from "@thingmaker/contracts";
 import { PROVIDERS, PROVIDER_LABELS } from "@thingmaker/contracts";
@@ -664,11 +665,15 @@ function SidebarQuotaWindows({ snapshot, provider }: { snapshot: UsageSnapshot; 
 }
 
 function SidebarQuotaMeters() {
-  const accounts = useStore((s) => s.accounts);
-  const accountUsage = useStore((s) => s.accountUsage);
+  // The phone shows the readings the computer published, account by account.
+  const shared = useSharedAccountQuotas();
+  const ownAccounts = useStore((s) => s.accounts);
+  const ownAccountUsage = useStore((s) => s.accountUsage);
+  const accounts = IS_REMOTE ? shared?.accounts ?? {} : ownAccounts;
+  const accountUsage = IS_REMOTE ? shared?.accountUsage ?? {} : ownAccountUsage;
   const usage = useStore((s) => s.usage);
   const groups = PROVIDERS.flatMap((provider) => {
-    const profiles = IS_REMOTE ? undefined : accounts[provider];
+    const profiles = accounts[provider];
     if (profiles === undefined) {
       const snapshot = usage[provider];
       if (!snapshot?.primary) return [];
