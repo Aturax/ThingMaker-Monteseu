@@ -161,6 +161,26 @@ impl<T: Serialize> Reply for Vec<T> {
 fn without_account(mut args: Value) -> Value {
     if let Some(request) = args.get_mut("request").and_then(Value::as_object_mut) {
         request.remove("accountId");
+        request.remove("fixedAccount");
+        if let Some(workers) = request.get_mut("combo").and_then(|combo| combo.get_mut("workers")).and_then(Value::as_array_mut) {
+            for worker in workers.iter_mut().filter_map(Value::as_object_mut) {
+                worker.remove("accountId");
+            }
+        }
+    }
+    args
+}
+
+fn without_goal_accounts(mut args: Value) -> Value {
+    if let Some(request) = args.get_mut("request").and_then(Value::as_object_mut) {
+        request.remove("coordinatorAccounts");
+        if let Some(team) = request.get_mut("team").and_then(Value::as_object_mut) {
+            team.remove("coordinatorAccounts");
+            if let Some(lead) = team.get_mut("orchestrator").and_then(Value::as_object_mut) { lead.remove("accountId"); }
+            if let Some(workers) = team.get_mut("combo").and_then(|combo| combo.get_mut("workers")).and_then(Value::as_array_mut) {
+                for worker in workers.iter_mut().filter_map(Value::as_object_mut) { worker.remove("accountId"); }
+            }
+        }
     }
     args
 }
@@ -254,8 +274,8 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
         "odyssey_plan_document" => sync_call!(app, args, odyssey::odyssey_plan_document, "id"),
         "odyssey_workspace_notes" => sync_call!(app, args, odyssey::odyssey_workspace_notes, "request"),
         "odyssey_spend_model" => sync_call!(app, args, odyssey::odyssey_spend_model, "odysseyId"),
-        "odyssey_create" => sync_call!(app, args, odyssey::odyssey_create, "request"),
-        "odyssey_edit_goal" => sync_call!(app, args, odyssey::odyssey_edit_goal, "request"),
+        "odyssey_create" => sync_call!(app, without_goal_accounts(args), odyssey::odyssey_create, "request"),
+        "odyssey_edit_goal" => sync_call!(app, without_goal_accounts(args), odyssey::odyssey_edit_goal, "request"),
         "odyssey_set_state" => sync_call!(app, args, odyssey::odyssey_set_state, "request"),
         "odyssey_add_milestone" => sync_call!(app, args, odyssey::odyssey_add_milestone, "request"),
         "odyssey_edit_milestone" => sync_call!(app, args, odyssey::odyssey_edit_milestone, "request"),
@@ -335,9 +355,24 @@ mod tests {
             assert!(source.contains(&format!("\"{command}\" =>")), "{command} is allowed but not routed");
         }
         assert!(!ALLOWED.iter().any(|command| command.starts_with("voice_")), "microphone and dictation must stay desktop-only");
-        for denied in ["continuity_save", "continuity_attach", "continuity_read", "account_set_active", "accounts_list", "workspace_trust", "terminal_open", "terminal_write", "git_push", "git_commit", "file_write_checked", "provider_login_start", "provider_logout", "runtime_env_set", "mcp_install", "settings_set", "odyssey_delete", "bigthing_rollback", "cleanup_run", "open_external", "app_quit", "config_write_file", "skill_create", "imported_skills_setup", "catalog_sources", "catalog_source_add", "catalog_source_remove", "catalog_refresh", "catalog_token_set", "catalog_items", "catalog_skill_read", "catalog_skill_install"] {
+        for denied in ["continuity_save", "continuity_attach", "continuity_read", "account_set_active", "accounts_list", "provider_account_quota", "workspace_trust", "terminal_open", "terminal_write", "git_push", "git_commit", "file_write_checked", "provider_login_start", "provider_logout", "runtime_env_set", "mcp_install", "settings_set", "odyssey_delete", "bigthing_rollback", "cleanup_run", "open_external", "app_quit", "config_write_file", "skill_create", "imported_skills_setup", "catalog_sources", "catalog_source_add", "catalog_source_remove", "catalog_refresh", "catalog_token_set", "catalog_items", "catalog_skill_read", "catalog_skill_install"] {
             assert!(!ALLOWED.contains(&denied), "{denied} must not be reachable from a phone");
         }
+    }
+
+    #[test]
+    fn a_phone_cannot_choose_the_accounts_used_by_a_team() {
+        let request = without_account(serde_json::json!({ "request": {
+            "workspaceId": "w", "mode": { "mode": "new" }, "provider": "claude",
+            "accountId": "lead", "fixedAccount": true,
+            "combo": { "workers": [{ "provider": "claude", "name": "worker", "accountId": "helper" }] }
+        } }));
+        let request: session::OpenRequest = arg(&request, "request").unwrap();
+        assert!(request.account_id.is_none());
+        assert!(!request.fixed_account);
+        let combo = request.combo.unwrap();
+        assert_eq!(combo.workers[0].name, "worker");
+        assert!(combo.workers[0].account_id.is_none());
     }
 
     #[test]

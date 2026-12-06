@@ -82,6 +82,25 @@ describe("the team chart", () => {
   });
   afterEach(cleanup);
 
+  it("assigns accounts independently to the lead and its helper", () => {
+    const signIn = { provider: "claude" as const, loggedIn: true };
+    useStore.setState({ accounts: { claude: [
+      { id: "default", provider: "claude", label: "", active: true, isDefault: true, auth: signIn },
+      { id: "helpers", provider: "claude", label: "Team work", active: false, isDefault: false, auth: signIn },
+      { id: "signed-out", provider: "claude", label: "Signed out account", active: false, isDefault: false, auth: { ...signIn, loggedIn: false } },
+    ] } });
+    const { rerender } = draw();
+    fireEvent.click(screen.getByRole("button", { name: /Leads/ }));
+    expect(screen.queryByRole("option", { name: "Signed out account" })).toBeNull();
+    fireEvent.change(screen.getByRole("combobox", { name: "Account" }), { target: { value: "default" } });
+    expect(orchestrator.accountId).toBe("default");
+    rerender(<TeamChart combo={combo} onChange={onChange} orchestrator={orchestrator} />);
+    fireEvent.click(screen.getByRole("button", { name: /Sonnet/ }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Account" }), { target: { value: "helpers" } });
+    expect(combo.workers[0]?.accountId).toBe("helpers");
+    expect(orchestrator.accountId).toBe("default");
+  });
+
   it("reads the team back in a sentence", () => {
     draw();
     expect(screen.getByText(/researches/)).toBeTruthy();

@@ -143,7 +143,7 @@ async fn a_claude_orchestrator_delegates_to_a_codex_worker() {
         eprintln!("set THINGMAKER_REAL_DELEGATION=1 to spend real turns; skipping");
         return;
     }
-    let worker = WorkerSlot { name: "luna".into(), provider: Provider::Codex, model: Some("gpt-6-luna".into()), effort: Some("low".into()), capabilities: vec!["fast".into()], note: None, prompt: None, resources: None };
+    let worker = WorkerSlot { name: "luna".into(), provider: Provider::Codex, account_id: None, model: Some("gpt-6-luna".into()), effort: Some("low".into()), capabilities: vec!["fast".into()], note: None, prompt: None, resources: None };
     run(Provider::Claude, worker).await;
 }
 
@@ -153,7 +153,7 @@ async fn a_codex_orchestrator_delegates_to_a_claude_worker() {
         eprintln!("set THINGMAKER_REAL_DELEGATION=1 to spend real turns; skipping");
         return;
     }
-    let worker = WorkerSlot { name: "sonnet".into(), provider: Provider::Claude, model: Some("sonnet".into()), effort: Some("low".into()), capabilities: vec!["code".into()], note: None, prompt: None, resources: None };
+    let worker = WorkerSlot { name: "sonnet".into(), provider: Provider::Claude, account_id: None, model: Some("sonnet".into()), effort: Some("low".into()), capabilities: vec!["code".into()], note: None, prompt: None, resources: None };
     run(Provider::Codex, worker).await;
 }
 
@@ -182,7 +182,7 @@ async fn chat_reopens_the_original_conversation() {
     let path = dir.path().join("chat.sock");
     let service = Delegation::new(Arc::new(ChatLauncher(path.clone())), |job| eprintln!("{} {:?} {:?}", job.id, job.status, job.error));
     let _socket = DelegationSocket::bind(service.clone(), path).unwrap();
-    let slot = |name: &str| WorkerSlot { name: name.into(), provider: Provider::Codex, model: None, effort: Some("low".into()), capabilities: vec![], note: None, prompt: None, resources: None };
+    let slot = |name: &str| WorkerSlot { name: name.into(), provider: Provider::Codex, account_id: None, model: None, effort: Some("low".into()), capabilities: vec![], note: None, prompt: None, resources: None };
     let team = "real-chat";
     service.register(team, Provider::Codex, dir.path().into(), Combo { workers: vec![slot("Keeper"),slot("Asker")], native_subagents: false, ..Default::default() });
     let word = uuid::Uuid::new_v4().simple().to_string();

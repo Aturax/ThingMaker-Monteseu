@@ -375,12 +375,23 @@ pub(super) fn can_probe_quota() -> bool {
 /// Reads each CLI’s own usage data without spending a model turn.
 #[tauri::command]
 pub async fn provider_quota(provider: Provider, state: State<'_, AppState>) -> CommandResult<Option<thingmaker_supervisor::agents::events::QuotaSnapshot>> {
+    quota_for_account(provider, None, &state).await
+}
+
+/// Reads an explicitly selected local profile without changing the active one.
+#[tauri::command]
+pub async fn provider_account_quota(provider: Provider, account_id: String, state: State<'_, AppState>) -> CommandResult<Option<thingmaker_supervisor::agents::events::QuotaSnapshot>> {
+    quota_for_account(provider, Some(&account_id), &state).await
+}
+
+pub(super) async fn quota_for_account(provider: Provider, requested: Option<&str>, state: &AppState) -> CommandResult<Option<thingmaker_supervisor::agents::events::QuotaSnapshot>> {
     if !can_probe_quota() {
         return Ok(None);
     }
+    let account = state.session_account_id(provider, requested)?;
     let resolved = state.resolve_provider(provider)?;
     let home = state.home.clone().unwrap_or_default();
-    let folder = state.try_account_folder(provider, None)?;
+    let folder = state.try_account_folder(provider, Some(&account))?;
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
         // The worker can be scheduled after the window has lost focus.
         if !can_probe_quota() {
@@ -408,8 +419,10 @@ pub async fn provider_quota(provider: Provider, state: State<'_, AppState>) -> C
     .await
     .map_err(|error| DesktopError::io(error.to_string()))??;
     // The router places work by the same reading the sidebar shows.
-    if let (Some(delegation), Some(quota)) = (state.delegation.get(), &snapshot) {
-        delegation.note_quota(quota.clone());
+    if let Some(quota) = &snapshot {
+        let account = thingmaker_supervisor::delegation::AccountKey::new(provider, account);
+        if let Some(engine) = state.engine.get() { engine.note_quota(&account, quota); }
+        if let Some(delegation) = state.delegation.get() { delegation.note_account_quota(account, quota.clone()); }
     }
     Ok(snapshot)
 }

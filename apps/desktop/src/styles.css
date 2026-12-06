@@ -9031,6 +9031,55 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   background: var(--warn);
 }
 
+.sidebar-quotas {
+  display: grid;
+  gap: 7px;
+  max-height: 28vh;
+  overflow: auto;
+}
+
+.sidebar-account-usage {
+  display: grid;
+  gap: 3px;
+}
+
+.sidebar-account-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sidebar-account-name strong {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.sidebar-account-status {
+  flex: 0 10 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-account-status::before {
+  content: "· ";
+}
+
+.sidebar-account-active {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+.sidebar-meters.sidebar-account-meters {
+  margin-inline-start: 22px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 /* The same meters in the sidebar footer, with equal-width bars so remaining
    usage is comparable across providers and windows. */
 .sidebar-meters {
@@ -12766,3 +12815,10 @@ html.crew-widget-window .crew-widget:has(.crew-pill-turn) { border-color: rgba(1
   cursor: none;
 }
 
+
+.odyssey-account-backups {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}

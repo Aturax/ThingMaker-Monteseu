@@ -16,6 +16,15 @@ const preset = (name: string, id = name): TeamPreset => ({
 });
 
 describe("exporting teams", () => {
+  it("keeps local account IDs out of portable teams and helpers", () => {
+    const team = preset("Two accounts");
+    team.orchestrator.accountId = "lead-account";
+    team.combo.workers[0]!.accountId = "helper-account";
+    const exported = exportTeams([team], [{ id: "helper", name: "Helper", worker: team.combo.workers[0]!, updatedAt: 1 }]);
+    expect(exported).not.toContain("accountId");
+    expect(readTeamsFile(exported).teams[0]?.orchestrator.provider).toBe("claude");
+  });
+
   it("preserves a Gemini lead and its mixed-provider helpers across export and import", () => {
     const team = preset("Gemini crew");
     team.orchestrator = { provider: "gemini", model: "gemini-3.1-pro", effort: "high" };

@@ -40,12 +40,12 @@ use crate::{
         Provider,
         events::{QuotaSnapshot, SubagentStatus},
     },
-    delegation::{Combo, Delegation, JobView},
+    delegation::{AccountKey, Combo, Delegation, JobStatus, JobView},
     odyssey_notes,
     storage::{
         Storage, StorageError,
         odyssey::{
-            AmendmentState, CheckSource, Dispatch, GoalEdit, JournalEntry, JournalKind, MilestoneRecord, MilestoneState, NewAmendment, NewQuestion, NewUsageSample, OdysseyRecord, OdysseyState, OdysseyView,
+            AmendmentState, CheckSource, CoordinatorAccounts, Dispatch, GoalEdit, JournalEntry, JournalKind, MilestoneRecord, MilestoneState, NewAmendment, NewQuestion, NewUsageSample, OdysseyRecord, OdysseyState, OdysseyView,
             OnPlanChange, Orchestrator, PlanChangeState, QuestionState, StepKind, StepState,
         },
     },
@@ -77,6 +77,9 @@ pub enum MoveTarget {
     Session { handle: String },
     /// A fresh session on a provider.
     New { provider: Provider },
+    /// A profile selected by the goal's local policy.
+    #[serde(skip_deserializing)]
+    Account { account: AccountKey },
 }
 
 /// The turn the runner submitted and is waiting to settle.
@@ -87,7 +90,7 @@ pub(crate) struct PendingTurn {
     pub milestone: Option<usize>,
     /// The account's 5-hour reading at submit, for the turn's measured cost.
     pub window_at_submit: Option<(f64, Option<u64>)>,
-    pub provider: Provider,
+    pub account: AccountKey,
 }
 
 #[derive(Default)]
@@ -461,56 +464,43 @@ impl Engine {
 
     // ------------------------------------------------------------ usage
 
-    pub(crate) fn usage_for(&self, provider: Provider) -> Option<UsageSnapshot> {
+    pub(crate) fn usage_for(&self, account: &AccountKey) -> Option<UsageSnapshot> {
+        let cached = self.inner.delegation.as_ref().and_then(|delegation| delegation.quota(account));
         let mut book = self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(quota) = cached { book.note_quota(account, &quota); }
         book.refresh_claude_refusal(clock::now_ms());
-        book.get(provider).cloned()
+        book.get(account).cloned()
     }
 
-    pub(crate) fn all_usage(&self) -> HashMap<Provider, UsageSnapshot> {
-        let mut book = self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        book.refresh_claude_refusal(clock::now_ms());
-        book.all()
+    fn begin_quota_probe(&self, account: &AccountKey, now: i64) -> bool {
+        self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).begin_probe(account, now)
     }
 
-    /// Asks the account again. A reading that cannot be taken leaves the
-    /// last one in place.
-    pub(crate) async fn refresh_usage(&self, provider: Provider) -> Option<UsageSnapshot> {
-        if let Some(quota) = self.inner.host.quota(provider).await.filter(|quota| quota.provider == provider) {
-            self.note_quota(&quota);
+    pub(crate) async fn refresh_usage(&self, account: &AccountKey) -> Option<UsageSnapshot> {
+        if let Some(quota) = self.inner.host.quota(account.clone()).await.filter(|quota| quota.provider == account.provider) {
+            self.note_quota(account, &quota);
         }
-        self.usage_for(provider)
+        self.usage_for(account)
     }
 
-    /// After a failure that looked like a quota wall: Claude's refusal is
-    /// itself the reading when it names one.
-    pub(crate) async fn resample_account(&self, provider: Provider, message: Option<&str>) {
-        if provider == Provider::Claude
-            && let Some(message) = message
-            && self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note_claude_limit(message, clock::now_ms())
-        {
-            return;
+    pub(crate) async fn resample_account(&self, account: &AccountKey, message: Option<&str>) {
+        if let Some(message) = message {
+            self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note_limit(account, message, clock::now_ms());
+            if account.provider == Provider::Claude { return }
         }
-        self.refresh_usage(provider).await;
+        self.refresh_usage(account).await;
     }
 
-    /// A quota report from anywhere: the book, then one usage sample per goal
-    /// running on that account.
-    pub fn note_quota(&self, quota: &QuotaSnapshot) {
-        let snapshot = self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note_quota(quota);
-        if let Some(snapshot) = snapshot {
-            self.record_samples(quota.provider, &snapshot);
-        }
-        if let Some(delegation) = &self.inner.delegation {
-            delegation.note_quota(quota.clone());
-        }
+    pub fn note_quota(&self, account: &AccountKey, quota: &QuotaSnapshot) {
+        let snapshot = self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note_quota(account, quota);
+        if let Some(snapshot) = snapshot { self.record_samples(account, &snapshot); }
     }
 
-    fn record_samples(&self, provider: Provider, snapshot: &UsageSnapshot) {
+    fn record_samples(&self, account: &AccountKey, snapshot: &UsageSnapshot) {
         let handles: Vec<(String, String)> = self.inner.session_goal.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().map(|(handle, goal)| (handle.clone(), goal.clone())).collect();
         for (handle, goal_id) in handles {
             let Some(watch) = self.watch(&handle) else { continue };
-            if watch.provider != provider {
+            if &watch.account != account {
                 continue;
             }
             let Ok(Some(goal)) = self.db(|storage| storage.odyssey_get(&goal_id)) else { continue };
@@ -532,6 +522,65 @@ impl Engine {
                 reasoning_tokens: 0,
             };
             let _ = self.db(|storage| storage.usage_sample_add(&sample));
+        }
+    }
+
+    fn goal_account(&self, goal: &OdysseyRecord, live: Option<&LiveSession>) -> AccountKey {
+        if let Some(live) = live { return live.account() }
+        goal.session_id.as_deref().and_then(|id| {
+            self.db(|storage| storage.session_get(id)).ok().flatten().map(|row| self.inner.host.recorded_account(id, row.provider))
+        }).or_else(|| coordinator_accounts(goal).and_then(|policy| policy.primary))
+            .unwrap_or_else(|| self.inner.host.active_account(Provider::default()))
+    }
+
+    fn coordinator_idle(&self, live: &LiveSession) -> bool {
+        self.watch(&live.handle).is_some_and(|watch| watch.idle())
+            && self.inner.delegation.as_ref().is_none_or(|delegation| {
+                delegation.jobs(&live.handle).iter().all(|job| !matches!(job.status, JobStatus::Starting | JobStatus::Running | JobStatus::Waiting))
+            })
+    }
+
+    pub(crate) fn alternate_accounts(&self, goal: &OdysseyRecord, current: &AccountKey) -> Vec<AccountKey> {
+        if let Some(policy) = coordinator_accounts(goal) {
+            policy.backups.into_iter().chain(policy.primary).filter(|account| account != current && self.inner.host.account_exists(account)).collect()
+        } else {
+            self.inner.host.usable_providers().into_iter()
+                .filter(|provider| matches!(provider, Provider::Claude | Provider::Codex) && *provider != current.provider)
+                .map(|provider| self.inner.host.active_account(provider)).collect()
+        }
+    }
+
+    async fn align_coordinator(&self, state: &mut GoalState, goal: &OdysseyRecord) -> Result<(), DesktopError> {
+        let Some(policy) = coordinator_accounts(goal) else { return Ok(()) };
+        let primary = policy.primary.as_ref().expect("an explicit policy has a primary account");
+        let live = self.live_for(goal, false).await;
+        let current = self.goal_account(goal, live.as_ref());
+        if &current == primary || (goal.state != OdysseyState::Draft && policy.backups.contains(&current)) { return Ok(()) }
+        let summary = format!("Moving to {}: the goal's configured coordinator account", self.inner.host.account_label(primary));
+        self.perform_move(state, &goal.id, MoveTarget::Account { account: primary.clone() }, Some(summary)).await
+    }
+
+    fn failover_target(&self, loaded: &Loaded, current: &AccountKey, parked: bool, idle: bool, now: i64) -> Option<(MoveTarget, String)> {
+        let goal = &loaded.goal;
+        if coordinator_accounts(goal).is_some() {
+            if !idle || !parked || !matches!(goal.state, OdysseyState::Running | OdysseyState::WaitingUsage) { return None }
+            let UsageVerdict::Exhausted { reason, .. } = usage_verdict(self.usage_for(current).as_ref()) else { return None };
+            let account = self.alternate_accounts(goal, current).into_iter().find(|account| {
+                self.usage_for(account).is_some_and(|usage| usage.allowed && usage.primary.is_some() && !usage_verdict(Some(&usage)).is_exhausted()
+                    && now - usage.fetched_at_unix_ms <= 2 * super::usage::PARKED_RESAMPLE_MS)
+            })?;
+            let summary = format!("Moving to {}: {} is out of quota ({reason})", self.inner.host.account_label(&account), self.inner.host.account_label(current));
+            Some((MoveTarget::Account { account }, summary))
+        } else {
+            let candidates = self.inner.host.usable_providers();
+            let mut usage: decide::AccountUsage = candidates.iter().filter_map(|provider| {
+                self.usage_for(&self.inner.host.active_account(*provider)).map(|reading| (*provider, reading))
+            }).collect();
+            usage.remove(&current.provider);
+            if let Some(reading) = self.usage_for(current) { usage.insert(current.provider, reading); }
+            let failover = decide::failover_decision(goal, &loaded.journal, current.provider, &usage, &candidates, parked, idle, now)?;
+            let summary = format!("Moving to {}: {}", failover.to.label(), failover.reason);
+            Some((MoveTarget::New { provider: failover.to }, summary))
         }
     }
 
@@ -578,14 +627,24 @@ impl Engine {
         }
         let now = clock::now_ms();
         let live = self.live_for(&goal, true).await;
-        let provider = live.as_ref().map(|live| live.provider).or_else(|| goal.session_id.as_deref().and_then(|row| self.db(|storage| storage.session_get(row)).ok().flatten()).map(|row| row.provider)).unwrap_or_default();
+        let account = self.goal_account(&goal, live.as_ref());
+        if let Some(policy) = coordinator_accounts(&goal)
+            && policy.primary.as_ref() != Some(&account) && !policy.backups.contains(&account)
+        {
+            if live.as_ref().is_none_or(|live| self.coordinator_idle(live))
+                && let Err(error) = self.align_coordinator(state, &goal).await
+            {
+                self.note(goal_id, &error.message, None);
+            }
+            return;
+        }
         let watch = live.as_ref().and_then(|live| self.watch(&live.handle));
         let submitting = state.pending.as_ref().is_some_and(|pending| Some(&pending.handle) == live.as_ref().map(|live| &live.handle)) && watch.as_ref().is_some_and(|watch| !watch.state().foreground.is_active() && watch.state().turn.started_at.is_none());
         let condition = SessionCondition {
             attached: watch.as_ref().is_some_and(|watch| watch.attached()),
             idle: watch.as_ref().is_some_and(|watch| watch.idle()) && !submitting,
         };
-        let usage = self.usage_for(provider);
+        let usage = self.usage_for(&account);
 
         // Runner dispatch first: it may put workers on tasks, which is what
         // the decision then waits for.
@@ -594,7 +653,8 @@ impl Engine {
         let (waiting_on_you, opened) = if journal::briefed_this_session(&loaded.journal) { self.open_gates(&loaded) } else { (Vec::new(), false) };
         let loaded = if opened { self.load(goal_id).unwrap_or(loaded) } else { loaded };
         let mut extra = match &live {
-            Some(live) if goal.dispatch == Dispatch::Runner && journal::briefed_this_session(&loaded.journal) => self.dispatch_ready(&loaded, live).await,
+            Some(live) if goal.dispatch == Dispatch::Runner && journal::briefed_this_session(&loaded.journal)
+                && (coordinator_accounts(&goal).is_none() || !usage_verdict(usage.as_ref()).is_exhausted()) => self.dispatch_ready(&loaded, live).await,
             _ => Extra::default(),
         };
         extra.waiting_on_you = waiting_on_you;
@@ -605,12 +665,11 @@ impl Engine {
         // The largest lever there is: a parked run on a spent account while
         // another subscription sits idle.
         let parked = matches!(decision, Decision::WaitUsage { .. }) || (matches!(decision, Decision::Idle { .. }) && journal::held_until(&loaded.journal).is_some_and(|hold| hold > now));
-        let candidates = self.inner.host.usable_providers();
-        if let Some(failover) = decide::failover_decision(&goal, &loaded.journal, provider, &self.all_usage(), &candidates, parked, condition.idle || !condition.attached, now) {
-            let summary = format!("Moving to {}: {}", failover.to.label(), failover.reason);
+        let idle = (condition.idle || !condition.attached) && live.as_ref().is_none_or(|live| self.coordinator_idle(live));
+        if let Some((target, summary)) = self.failover_target(&loaded, &account, parked, idle, now) {
             self.note(goal_id, &summary, None);
             self.announce(&goal, &summary);
-            if let Err(error) = self.perform_move(state, goal_id, MoveTarget::New { provider: failover.to }, Some(summary)).await {
+            if let Err(error) = self.perform_move(state, goal_id, target, Some(summary)).await {
                 self.note(goal_id, &format!("the move failed: {}", error.message), None);
             }
             return;
@@ -752,29 +811,37 @@ impl Engine {
         }
         let now = clock::now_ms();
         let live = self.live_for(&goal, false).await;
-        let provider = live.as_ref().map(|live| live.provider).or_else(|| goal.session_id.as_deref().and_then(|row| self.db(|storage| storage.session_get(row)).ok().flatten()).map(|row| row.provider)).unwrap_or_default();
+        let account = self.goal_account(&goal, live.as_ref());
         let resume_at = self.runtime(goal_id).resume_at;
-        if should_resample(self.usage_for(provider).as_ref(), resume_at, now) {
-            self.refresh_usage(provider).await;
-        }
-        // Another account may have room while this one is still spent.
-        let idle = live.as_ref().and_then(|live| self.watch(&live.handle)).is_none_or(|watch| watch.idle());
-        let candidates = self.inner.host.usable_providers();
-        for other in candidates.iter().copied().filter(|other| *other != provider && other.can_lead_goal()) {
-            if should_resample(self.usage_for(other).as_ref(), None, now) {
-                self.refresh_usage(other).await;
+        if should_resample(self.usage_for(&account).as_ref(), resume_at, now) && self.begin_quota_probe(&account, now) { self.refresh_usage(&account).await; }
+        let idle = live.as_ref().is_none_or(|live| self.coordinator_idle(live));
+        if idle {
+            if let Some(policy) = coordinator_accounts(&goal)
+                && policy.primary.as_ref() != Some(&account) && !policy.backups.contains(&account)
+            {
+                if let Err(error) = self.align_coordinator(&mut state, &goal).await { self.note(goal_id, &error.message, None); }
+                return;
+            }
+            let mut target = self.failover_target(&loaded, &account, true, true, now);
+            if target.is_none() {
+                for other in self.alternate_accounts(&goal, &account) {
+                    if should_resample(self.usage_for(&other).as_ref(), None, now) && self.begin_quota_probe(&other, now) {
+                        self.refresh_usage(&other).await;
+                        target = self.failover_target(&loaded, &account, true, true, now);
+                        if target.is_some() { break }
+                    }
+                }
+            }
+            if let Some((target, summary)) = target {
+                self.announce(&goal, &summary);
+                if let Err(error) = self.perform_move(&mut state, goal_id, target, Some(summary)).await {
+                    self.note(goal_id, &format!("the move failed: {}", error.message), None);
+                }
+                return;
             }
         }
-        if let Some(failover) = decide::failover_decision(&goal, &loaded.journal, provider, &self.all_usage(), &candidates, true, idle, now) {
-            let summary = format!("Moving to {}: {}", failover.to.label(), failover.reason);
-            self.announce(&goal, &summary);
-            if let Err(error) = self.perform_move(&mut state, goal_id, MoveTarget::New { provider: failover.to }, Some(summary)).await {
-                self.note(goal_id, &format!("the move failed: {}", error.message), None);
-            }
-            return;
-        }
-        let usage = self.usage_for(provider);
-        let (action, reason) = resume_decision(&goal, usage.as_ref(), resume_at, now, provider == Provider::Claude);
+        let usage = self.usage_for(&account);
+        let (action, reason) = resume_decision(&goal, usage.as_ref(), resume_at, now, account.provider == Provider::Claude);
         match action {
             ResumeAction::Hold => self.patch_runtime(goal_id, |runtime| {
                 if let Some(at) = super::usage::waiting_until(usage.as_ref(), resume_at) {
@@ -912,10 +979,10 @@ impl Engine {
         };
 
         let tokens_at_submit = self.tokens(live);
-        let window_at_submit = self.window_reading(live.provider).await;
+        let window_at_submit = self.window_reading(&live.account()).await;
         // What the tools say from here on belongs to this turn.
         self.inner.inbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&goal.id);
-        state.pending = Some(PendingTurn { handle: live.handle.clone(), tokens_at_submit, milestone: index, window_at_submit, provider: live.provider });
+        state.pending = Some(PendingTurn { handle: live.handle.clone(), tokens_at_submit, milestone: index, window_at_submit, account: live.account() });
         let outcome = live.actor.submit_text(format!("bigthing-{}", uuid::Uuid::new_v4().simple()), &text).await;
         let refusal = match outcome {
             Ok(SubmissionOutcome::Accepted) => None,
@@ -970,8 +1037,8 @@ impl Engine {
         // A spent account is a wait, and on this side it can arrive as a
         // refused prompt rather than a failed turn.
         if journal::looks_like_quota_error(Some(message)) {
-            self.resample_account(live.provider, Some(message)).await;
-            let (resume_at, reason) = match usage_verdict(self.usage_for(live.provider).as_ref()) {
+            self.resample_account(&live.account(), Some(message)).await;
+            let (resume_at, reason) = match usage_verdict(self.usage_for(&live.account()).as_ref()) {
                 UsageVerdict::Exhausted { resume_at, reason } => (resume_at, reason),
                 UsageVerdict::Ok => (None, message.to_string()),
             };
@@ -1064,7 +1131,7 @@ impl Engine {
                     );
                 }
             }
-            Signal::Quota(quota) => self.note_quota(&quota),
+            Signal::Quota(account, quota) => self.note_quota(&account, &quota),
             Signal::Exited { handle } => {
                 self.inner.watches.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&handle);
                 if let Some(goal_id) = self.goal_for_handle(&handle) {
@@ -1135,7 +1202,7 @@ impl Engine {
                 )),
             );
             if journal::looks_like_quota_error(error_text) {
-                self.resample_account(live.provider, error_text).await;
+                self.resample_account(&live.account(), error_text).await;
             }
             self.changed(goal_id);
             return;
@@ -1154,7 +1221,7 @@ impl Engine {
 
         if phase != TurnPhase::Succeeded {
             if journal::looks_like_quota_error(error_text) {
-                self.resample_account(live.provider, error_text).await;
+                self.resample_account(&live.account(), error_text).await;
                 self.changed(goal_id);
                 return;
             }
@@ -1180,11 +1247,8 @@ impl Engine {
         // An answered Claude turn: the account is read again.
         if live.provider == Provider::Claude {
             let engine = self.clone();
-            tokio::spawn(async move {
-                if engine.refresh_usage(Provider::Claude).await.is_none() {
-                    engine.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear(Provider::Claude);
-                }
-            });
+            let account = live.account();
+            tokio::spawn(async move { engine.refresh_usage(&account).await; });
         }
 
         self.apply_records(goal_id, loaded, Some(&live), &turn, &protocol).await;
@@ -1469,11 +1533,11 @@ impl Engine {
             self.isolate(&mut state, &loaded).await?;
         }
         let loaded = self.load(goal_id)?;
-        if let Some(live) = self.live_for(&loaded.goal, true).await
-            && live.provider == Provider::Claude
-            && self.refresh_usage(Provider::Claude).await.is_none()
-        {
-            self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear(Provider::Claude);
+        self.align_coordinator(&mut state, &loaded.goal).await?;
+        let loaded = self.load(goal_id)?;
+        if let Some(live) = self.live_for(&loaded.goal, true).await {
+            if coordinator_accounts(&loaded.goal).is_some() { self.inner.host.pin_account(&live)?; }
+            if live.provider == Provider::Claude { self.refresh_usage(&live.account()).await; }
         }
         self.start_locked(&mut state, goal_id).await;
         Ok(())
@@ -1525,11 +1589,26 @@ impl Engine {
         // Reject unsupported destinations before cancelling any current work.
         let target_provider = match &target {
             MoveTarget::New { provider } => *provider,
+            MoveTarget::Account { account } => account.provider,
             MoveTarget::Session { handle } => self.inner.host.live_handle(handle)
                 .ok_or_else(|| DesktopError::not_ready("that session is not attached any more"))?.provider,
         };
         validate_goal_leadership(Some(target_provider), None)?;
+        if reason.is_none() && let Some(policy) = coordinator_accounts(&goal) {
+            let account = match &target {
+                MoveTarget::New { provider } => self.inner.host.active_account(*provider),
+                MoveTarget::Account { account } => account.clone(),
+                MoveTarget::Session { handle } => self.inner.host.live_handle(handle)
+                    .ok_or_else(|| DesktopError::not_ready("that session is not attached any more"))?.account(),
+            };
+            if policy.primary.as_ref() != Some(&account) && !policy.backups.contains(&account) {
+                return Err(DesktopError::not_ready("Choose a session on one of the goal's configured coordinator accounts."));
+            }
+        }
         let current = self.live_for(&goal, false).await;
+        if reason.is_some() && current.as_ref().is_some_and(|live| !self.coordinator_idle(live)) {
+            return Err(DesktopError::not_ready("Wait for the coordinator and its delegated jobs to finish before changing accounts."));
+        }
         // A turn owns the working tree: it is cancelled before anything moves,
         // so two orchestrators never edit it at once.
         if let Some(current) = &current
@@ -1538,31 +1617,48 @@ impl Engine {
             let _ = current.actor.cancel().await;
         }
         let combo = team_of(&goal).map(|team| team.1).or_else(|| current.as_ref().and_then(|current| self.team_combo(current)));
+        let opens_session = !matches!(&target, MoveTarget::Session { .. });
         let target_live = match target {
             MoveTarget::Session { handle } => self.inner.host.live_handle(&handle).ok_or_else(|| DesktopError::not_ready("that session is not attached any more"))?,
-            MoveTarget::New { provider } => {
+            target => {
+                let (provider, account_id) = match target {
+                    MoveTarget::New { provider } => (provider, None),
+                    MoveTarget::Account { account } => (account.provider, Some(account.id)),
+                    MoveTarget::Session { .. } => unreachable!("handled above"),
+                };
                 if !provider.can_lead_goal() {
                     return Err(DesktopError::unsupported(format!("{} cannot lead a run", provider.label())));
                 }
                 // Moving onto an account that cannot answer at all is how a
                 // goal ends up on a session that never takes a prompt.
                 if provider == Provider::Claude
-                    && let Some(quota) = self.inner.host.quota(Provider::Claude).await
+                    && account_id.is_none()
+                    && let Some(quota) = self.inner.host.quota(self.inner.host.active_account(provider)).await
                     && quota.status == crate::agents::events::QuotaStatus::Rejected
                 {
                     return Err(DesktopError::not_ready("the Claude account has no room right now"));
                 }
                 let (model, effort, resources) = team_of(&goal).filter(|team| team.0.provider == Some(provider)).map(|team| (team.0.model, team.0.effort, team.0.resources)).unwrap_or_default();
-                let live = self.inner.host.open(OpenSpec { workspace_id: goal.workspace_id.clone(), provider, model, effort, resources, combo, resume: None }).await?;
-                self.inner.host.emit(EngineEvent::SessionOpened { workspace_id: live.workspace_id.clone(), handle: live.handle.clone(), agent_session_id: live.agent_session_id.clone() });
+                let live = self.inner.host.open(OpenSpec { workspace_id: goal.workspace_id.clone(), provider, account_id: account_id.clone(), model, effort, resources, combo, resume: None }).await?;
+                if account_id.as_deref().is_some_and(|id| live.account().id != id || live.provider != provider) {
+                    let _ = live.actor.stop().await;
+                    return Err(DesktopError::not_ready("The replacement session opened on a different account."));
+                }
                 live
             }
         };
+        if reason.is_some() && current.as_ref().is_some_and(|live| !self.coordinator_idle(live)) {
+            if opens_session { let _ = target_live.actor.stop().await; }
+            return Err(DesktopError::not_ready("The coordinator started work while the replacement was opening."));
+        }
         if !target_live.provider.can_lead_goal() {
             return Err(DesktopError::unsupported("Gemini can lead ordinary teams, but cannot lead a Big Thing run"));
         }
         let row = self.db(|storage| storage.odyssey_session_row(&goal.workspace_id, &target_live.agent_session_id, Some(target_live.provider)))?.ok_or_else(|| DesktopError::not_ready("that session has no desktop record"))?;
         self.db(|storage| storage.odyssey_repoint(goal_id, &row))?;
+        if opens_session {
+            self.inner.host.emit(EngineEvent::SessionOpened { workspace_id: target_live.workspace_id.clone(), handle: target_live.handle.clone(), agent_session_id: target_live.agent_session_id.clone() });
+        }
         match &reason {
             Some(reason) => self.journal(goal_id, JournalKind::State, None, reason, None),
             None => {
@@ -1720,7 +1816,10 @@ impl Engine {
         let lock = self.goal_lock(goal_id);
         let mut state = lock.lock().await;
         let loaded = self.load(goal_id)?;
+        self.align_coordinator(&mut state, &loaded.goal).await?;
+        let loaded = self.load(goal_id)?;
         let live = self.live_for(&loaded.goal, true).await.ok_or_else(|| DesktopError::not_ready("The run's session is not open."))?;
+        if coordinator_accounts(&loaded.goal).is_some() { self.inner.host.pin_account(&live)?; }
         if self.watch(&live.handle).is_some_and(|watch| !watch.idle()) {
             return Err(DesktopError::not_ready("The session is busy; wait for the current turn to finish."));
         }
@@ -1728,7 +1827,7 @@ impl Engine {
         let text = prompt::build_planning_prompt(&loaded.goal, &document, loaded.goal.plan_source.as_deref(), self.tools_available(&live));
         self.name_session(&loaded.goal);
         self.inner.inbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(goal_id);
-        state.pending = Some(PendingTurn { handle: live.handle.clone(), tokens_at_submit: None, milestone: None, window_at_submit: None, provider: live.provider });
+        state.pending = Some(PendingTurn { handle: live.handle.clone(), tokens_at_submit: None, milestone: None, window_at_submit: None, account: live.account() });
         match live.actor.submit_text(format!("bigthing-plan-{}", uuid::Uuid::new_v4().simple()), &text).await? {
             SubmissionOutcome::Accepted => {}
             SubmissionOutcome::Rejected { error } | SubmissionOutcome::OutcomeUnknown { error } => {
@@ -1824,6 +1923,7 @@ fn phase_word(phase: TurnPhase) -> &'static str {
 pub struct TeamLead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::integrations::member_resources::ResourceSelection>,
+    pub account_id: Option<String>,
     #[serde(default)]
     pub provider: Option<Provider>,
     #[serde(default)]
@@ -1847,9 +1947,20 @@ pub fn validate_goal_leadership(provider: Option<Provider>, team: Option<&serde_
     Ok(())
 }
 
+/// A local policy takes precedence over the provider-only setting.
+pub fn coordinator_accounts(goal: &OdysseyRecord) -> Option<CoordinatorAccounts> {
+    if let Some(configured) = goal.team.as_ref().and_then(|team| team.get("coordinatorAccounts")) {
+        let configured: CoordinatorAccounts = serde_json::from_value(configured.clone()).ok()?;
+        return configured.primary.is_some().then_some(configured);
+    }
+    let (lead, _) = team_of(goal)?;
+    Some(CoordinatorAccounts { primary: Some(AccountKey::new(lead.provider?, lead.account_id?)), backups: Vec::new() })
+}
+
 /// A goal's own team: `{orchestrator, combo}`.
 pub fn team_of(goal: &OdysseyRecord) -> Option<(TeamLead, Combo)> {
     let team = goal.team.as_ref()?;
+    if team.get("orchestrator").is_none() && team.get("combo").is_none() { return None }
     let lead: TeamLead = team.get("orchestrator").cloned().and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
     let combo: Combo = team.get("combo").cloned().and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
     Some((lead, combo.normalized()))

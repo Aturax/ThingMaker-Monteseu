@@ -184,6 +184,7 @@ export type OpenRequest = {
   provider?: Provider;
   /** Pin this session to an account without changing the provider's active account. */
   accountId?: string;
+  fixedAccount?: boolean;
   model?: string;
   reasoningEffort?: string;
   /** The team the session starts with; absent keeps its own, or the default. */
@@ -524,6 +525,7 @@ export const api = {
     return call<void>(COMMANDS.appUpdateInstall, { onProgress: channel });
   },
   providerQuota: (provider: Provider) => call<QuotaSnapshot | null>(COMMANDS.providerQuota, { provider }),
+  providerAccountQuota: (provider: Provider, accountId: string) => call<QuotaSnapshot | null>(COMMANDS.providerAccountQuota, { provider, accountId }),
   providerLogout: (provider: Provider, account?: string) => call<void>(COMMANDS.providerLogout, { provider, account: account ?? null }),
   accountsList: (provider: Provider) => call<AccountView[]>(COMMANDS.accountsList, { provider }),
   accountAdd: (provider: Provider, label: string) => call<AccountView>(COMMANDS.accountAdd, { provider, label }),
@@ -531,7 +533,7 @@ export const api = {
   accountRemove: (provider: Provider, id: string, localOnly = false) => call<string | null>(COMMANDS.accountRemove, { provider, id, localOnly }),
   accountSetActive: (provider: Provider, id: string) => call<void>(COMMANDS.accountSetActive, { provider, id }),
   delegationComboGet: (handle: SessionHandle) => call<Combo | null>(COMMANDS.delegationComboGet, { handle }),
-  delegationComboSet: (handle: SessionHandle, combo: Combo) => call<Combo>(COMMANDS.delegationComboSet, { request: { handle, combo } }),
+  delegationComboSet: (handle: SessionHandle, combo: Combo, accountId?: string) => call<Combo>(COMMANDS.delegationComboSet, { request: { handle, combo, ...(accountId ? { accountId } : {}) } }),
   delegationDefaultComboGet: () => call<Combo>(COMMANDS.delegationDefaultComboGet),
   delegationDefaultComboSet: (combo: Combo) => call<Combo>(COMMANDS.delegationDefaultComboSet, { combo }),
   delegationChat: (handle: SessionHandle) => call<TeamChatView>(COMMANDS.delegationChat, { handle }),

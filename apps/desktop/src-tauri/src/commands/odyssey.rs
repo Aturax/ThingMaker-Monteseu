@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
+use thingmaker_supervisor::{DesktopError, agents::Provider};
 use thingmaker_supervisor::odyssey_check::{self, CheckOutcome};
 use thingmaker_supervisor::odyssey_checkpoint::{self, Checkpoint};
 use thingmaker_supervisor::odyssey_notes::{self, WorkspaceNotes};
@@ -642,13 +643,14 @@ pub fn odyssey_claude_preflight(state: State<'_, AppState>) -> CommandResult<Cla
     // whether the account has room. A spent account is no place to move a run.
     let home = state.home.clone().unwrap_or_default();
     let script = resolved.prefix_args.first().map(std::path::PathBuf::from).unwrap_or_default();
-    let folder = state.try_account_folder(Provider::Claude, None)?;
+    let account = state.active_account(Provider::Claude);
+    let folder = state.try_account_folder(Provider::Claude, Some(&account))?;
     if let Some(binary) = thingmaker_supervisor::agents::claude::usage_probe::locate_claude_binary(&script, &home)
         && super::providers::can_probe_quota()
         && let Ok(snapshot) = thingmaker_supervisor::agents::claude::usage_probe::read_quota(&binary, folder.as_deref(), std::time::Duration::from_secs(20))
     {
         if let Some(delegation) = state.delegation.get() {
-            delegation.note_quota(snapshot.clone());
+            delegation.note_account_quota(thingmaker_supervisor::delegation::AccountKey::new(Provider::Claude, account), snapshot.clone());
         }
         if snapshot.status == thingmaker_supervisor::agents::events::QuotaStatus::Rejected {
             return Ok(ClaudeAccountStatus {
@@ -817,10 +819,44 @@ pub struct CreateRequest {
     pub team: Option<serde_json::Value>,
 }
 
+fn validate_coordinator_accounts(state: &AppState, accounts: &thingmaker_supervisor::storage::odyssey::CoordinatorAccounts) -> CommandResult<()> {
+    if accounts.primary.is_none() && !accounts.backups.is_empty() || accounts.backups.len() > 16 {
+        return Err(DesktopError::unsupported("Select a primary account and at most 16 backup accounts."));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for account in accounts.primary.iter().chain(&accounts.backups) {
+        if !matches!(account.provider, Provider::Claude | Provider::Codex) || !seen.insert(account) {
+            return Err(DesktopError::unsupported("The coordinator accounts must be distinct Claude or Codex profiles."));
+        }
+        state.session_account_id(account.provider, Some(&account.id))?;
+    }
+    Ok(())
+}
+
+fn validate_team_accounts(state: &AppState, team: Option<&serde_json::Value>) -> CommandResult<()> {
+    if let Some(value) = team.and_then(|team| team.get("coordinatorAccounts")) {
+        let accounts = serde_json::from_value(value.clone()).map_err(|_| DesktopError::unsupported("Invalid Big Thing coordinator accounts."))?;
+        return validate_coordinator_accounts(state, &accounts);
+    }
+    if let Some(lead) = team.and_then(|team| team.get("orchestrator"))
+        && let Some(id) = lead.get("accountId")
+    {
+        let provider = lead.get("provider").and_then(serde_json::Value::as_str).and_then(Provider::parse);
+        let (Some(provider), Some(id)) = (provider, id.as_str()) else {
+            return Err(DesktopError::unsupported("Invalid Big Thing coordinator account."));
+        };
+        validate_coordinator_accounts(state, &thingmaker_supervisor::storage::odyssey::CoordinatorAccounts {
+            primary: Some(thingmaker_supervisor::delegation::AccountKey::new(provider, id)), backups: Vec::new(),
+        })?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn odyssey_create(request: CreateRequest, state: State<'_, AppState>) -> CommandResult<OdysseyView> {
     use thingmaker_supervisor::bigthing::engine::validate_goal_leadership;
     validate_goal_leadership(request.provider, request.team.as_ref())?;
+    validate_team_accounts(&state, request.team.as_ref())?;
     if let Some(agent) = request.agent_session_id.as_deref()
         && let Some(record) = state.with_storage(|storage| storage.session_by_agent_id(&request.workspace_id, agent)).map_err(storage_error)?
     {
@@ -873,8 +909,12 @@ pub struct EditGoalRequest {
 pub fn odyssey_edit_goal(request: EditGoalRequest, state: State<'_, AppState>) -> CommandResult<OdysseyRecord> {
     if let Some(team) = request.edit.team.as_ref() {
         thingmaker_supervisor::bigthing::engine::validate_goal_leadership(None, team.as_ref())?;
+        validate_team_accounts(&state, team.as_ref())?;
     }
-    state.with_storage(|storage| storage.odyssey_edit_goal(&request.id, &request.edit)).map_err(storage_error)
+    if let Some(accounts) = &request.edit.coordinator_accounts { validate_coordinator_accounts(&state, accounts)?; }
+    let goal = state.with_storage(|storage| storage.odyssey_edit_goal(&request.id, &request.edit)).map_err(storage_error)?;
+    if let Some(engine) = state.engine.get() { engine.nudge(&goal.id); }
+    Ok(goal)
 }
 
 #[tauri::command]

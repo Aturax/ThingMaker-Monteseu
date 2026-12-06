@@ -47,14 +47,18 @@ export type TeamsFile = { format: typeof TEAMS_FORMAT; version: number; exported
 /** What a file holds once read. */
 export type TeamsFileContent = { teams: TeamFileEntry[]; helpers: FileHelper[] };
 
+function portableMember<T extends WorkerSlot | OrchestratorChoice>({ accountId: _accountId, ...member }: T): Omit<T, "accountId"> {
+  return member;
+}
+
 /** The file for these teams and helpers, pretty-printed so it can be read and edited by hand. */
 export function exportTeams(presets: readonly TeamPreset[], helpers: readonly HelperPreset[] = [], now = new Date()): string {
   const file: TeamsFile = {
     format: TEAMS_FORMAT,
     version: presets.some((preset) => preset.orchestrator.resources !== undefined || preset.combo.workers.some((worker) => worker.resources !== undefined)) || helpers.some((helper) => helper.worker.resources !== undefined) ? TEAMS_VERSION : 1,
     exportedAt: now.toISOString(),
-    teams: presets.map((preset) => ({ name: preset.name, orchestrator: { ...preset.orchestrator }, combo: { workers: preset.combo.workers.map((worker) => ({ ...worker })), nativeSubagents: preset.combo.nativeSubagents, ...(preset.combo.agentChat && preset.combo.agentChat !== DEFAULT_AGENT_CHAT ? { agentChat: preset.combo.agentChat } : {}) } })),
-    ...(helpers.length > 0 ? { helpers: helpers.map((helper) => ({ ...helper.worker, name: helper.name })) } : {}),
+    teams: presets.map((preset) => ({ name: preset.name, orchestrator: portableMember(preset.orchestrator), combo: { workers: preset.combo.workers.map(portableMember), nativeSubagents: preset.combo.nativeSubagents, ...(preset.combo.agentChat && preset.combo.agentChat !== DEFAULT_AGENT_CHAT ? { agentChat: preset.combo.agentChat } : {}) } })),
+    ...(helpers.length > 0 ? { helpers: helpers.map((helper) => ({ ...portableMember(helper.worker), name: helper.name })) } : {}),
   };
   return `${JSON.stringify(file, null, 2)}\n`;
 }
@@ -359,12 +363,12 @@ function memberUses(member: WorkerSlot | OrchestratorChoice, lookup: ResourceNam
 }
 
 /** A member for a catalog file: no ids, no account choices, local model names left out. */
-function catalogMember<T extends WorkerSlot | OrchestratorChoice>(member: T, lookup: ResourceNameLookup, unnamed: Set<string>): Omit<T, "resources" | "wanted"> & { uses?: ResourceNames } {
-  const { resources: _resources, wanted: _wanted, ...rest } = member;
+function catalogMember<T extends WorkerSlot | OrchestratorChoice>(member: T, lookup: ResourceNameLookup, unnamed: Set<string>): Omit<T, "resources" | "wanted" | "accountId"> & { uses?: ResourceNames } {
+  const { resources: _resources, wanted: _wanted, ...rest } = portableMember(member);
   const uses = memberUses(member, lookup, unnamed);
   // A local model's name is this computer's; the installer picks one of its own.
   const { model: _model, ...withoutModel } = rest as typeof rest & { model?: string };
-  return { ...(member.provider === "local" ? withoutModel : rest), ...(uses ? { uses } : {}) } as Omit<T, "resources" | "wanted"> & { uses?: ResourceNames };
+  return { ...(member.provider === "local" ? withoutModel : rest), ...(uses ? { uses } : {}) } as Omit<T, "resources" | "wanted" | "accountId"> & { uses?: ResourceNames };
 }
 
 function usedResources(members: Array<{ label: string; uses?: ResourceNames | undefined }>): UsedResource[] {

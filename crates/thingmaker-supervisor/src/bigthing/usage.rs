@@ -15,6 +15,7 @@ use crate::agents::{
     Provider,
     events::{QuotaSnapshot, QuotaStatus},
 };
+use crate::delegation::AccountKey;
 use crate::storage::odyssey::{OdysseyRecord, OdysseyState, OnUsageReset};
 
 /// Percent of a usage window at which a run parks rather than risk a turn.
@@ -265,74 +266,66 @@ pub fn claude_usage_from(message: &str, now: i64) -> Option<UsageSnapshot> {
 /// Every account's latest reading, kept the way the runner reads them.
 #[derive(Debug, Default, Clone)]
 pub struct UsageBook {
-    readings: HashMap<Provider, UsageSnapshot>,
+    readings: HashMap<AccountKey, UsageSnapshot>,
+    observed: HashMap<AccountKey, i64>,
+    probes: HashMap<AccountKey, i64>,
 }
 
 impl UsageBook {
-    pub fn get(&self, provider: Provider) -> Option<&UsageSnapshot> {
-        self.readings.get(&provider)
+    pub fn begin_probe(&mut self, account: &AccountKey, now: i64) -> bool {
+        if self.probes.get(account).is_some_and(|last| now - last < USAGE_RESAMPLE_MS) { return false }
+        self.probes.insert(account.clone(), now);
+        true
     }
 
-    pub fn all(&self) -> HashMap<Provider, UsageSnapshot> {
-        self.readings.clone()
+    pub fn get(&self, account: &AccountKey) -> Option<&UsageSnapshot> {
+        self.readings.get(account)
     }
 
-    /// A quota report. One that names no percentages and is not a refusal is
-    /// "allowed", which clears a refusal recorded earlier: a turn that got an
-    /// answer is the evidence the refusal was waiting for.
-    pub fn note_quota(&mut self, quota: &QuotaSnapshot) -> Option<UsageSnapshot> {
-        match usage_from_quota(quota) {
-            Some(snapshot) => {
-                self.readings.insert(quota.provider, snapshot.clone());
-                Some(snapshot)
+    /// Observations can arrive from a worker, the sidebar, or an active run.
+    /// An older report cannot erase a newer refusal.
+    pub fn note_quota(&mut self, account: &AccountKey, quota: &QuotaSnapshot) -> Option<UsageSnapshot> {
+        let at = quota.observed_at_unix_ms as i64;
+        if quota.provider != account.provider || self.observed.get(account).is_some_and(|seen| *seen >= at) { return None }
+        self.observed.insert(account.clone(), at);
+        if let Some(snapshot) = usage_from_quota(quota) {
+            self.readings.insert(account.clone(), snapshot.clone());
+            Some(snapshot)
+        } else {
+            if self.readings.get(account).is_some_and(|held| held.limit_reached) {
+                self.readings.remove(account);
             }
-            None => {
-                if quota.status != QuotaStatus::Rejected {
-                    self.readings.remove(&quota.provider);
-                }
-                None
-            }
+            None
         }
     }
 
-    /// A failure message read as the Claude account being spent. Returns
-    /// whether it was one.
-    pub fn note_claude_limit(&mut self, message: &str, now: i64) -> bool {
-        match claude_usage_from(message, now) {
-            Some(snapshot) => {
-                self.readings.insert(Provider::Claude, snapshot);
-                true
-            }
-            None => false,
-        }
+    pub fn note_limit(&mut self, account: &AccountKey, message: &str, now: i64) {
+        // Claude's refusal can name its reset; any other is a bare wall.
+        let named = (account.provider == Provider::Claude).then(|| claude_usage_from(message, now)).flatten();
+        let snapshot = named.unwrap_or(UsageSnapshot {
+            fetched_at_unix_ms: now, plan_type: None, allowed: false, limit_reached: true, primary: None, secondary: None,
+        });
+        self.observed.insert(account.clone(), now);
+        self.readings.insert(account.clone(), snapshot);
     }
 
-    /// The Claude refusal is dropped once its window has passed or it is old
-    /// enough to be worth trying again; until then it stands.
     pub fn refresh_claude_refusal(&mut self, now: i64) {
-        let Some(held) = self.readings.get(&Provider::Claude) else { return };
-        if !held.limit_reached {
-            return;
-        }
-        let window_over = held.primary.as_ref().and_then(|window| window.reset_at_unix).is_some_and(|reset| now >= reset as i64 * 1000);
-        let worth_retrying = now - held.fetched_at_unix_ms >= CLAUDE_RETRY_MS;
-        if window_over || worth_retrying {
-            self.readings.remove(&Provider::Claude);
-        }
+        self.readings.retain(|account, held| {
+            if account.provider != Provider::Claude || !held.limit_reached { return true }
+            let window_over = held.primary.as_ref().and_then(|window| window.reset_at_unix).is_some_and(|reset| now >= reset as i64 * 1000);
+            let worth_retrying = now - held.fetched_at_unix_ms >= CLAUDE_RETRY_MS;
+            !window_over && !worth_retrying
+        });
     }
 
-    pub fn clear(&mut self, provider: Provider) {
-        self.readings.remove(&provider);
+    pub fn clear(&mut self, account: &AccountKey) {
+        self.readings.remove(account);
     }
 
-    pub fn set(&mut self, provider: Provider, snapshot: Option<UsageSnapshot>) {
+    pub fn set(&mut self, account: &AccountKey, snapshot: Option<UsageSnapshot>) {
         match snapshot {
-            Some(snapshot) => {
-                self.readings.insert(provider, snapshot);
-            }
-            None => {
-                self.readings.remove(&provider);
-            }
+            Some(snapshot) => { self.readings.insert(account.clone(), snapshot); }
+            None => self.clear(account),
         }
     }
 }
@@ -421,15 +414,16 @@ pub(crate) mod tests {
     #[test]
     fn the_book_keeps_a_refusal_until_it_is_worth_asking_again() {
         let mut book = UsageBook::default();
-        assert!(book.note_claude_limit("You've hit your limit · resets 5am", 1_000));
+        let claude = AccountKey::default_for(Provider::Claude);
+        book.note_limit(&claude, "You've hit your limit · resets 5am", 1_000);
         book.refresh_claude_refusal(1_000 + CLAUDE_RETRY_MS - 1);
-        assert!(book.get(Provider::Claude).is_some());
+        assert!(book.get(&claude).is_some());
         book.refresh_claude_refusal(1_000 + CLAUDE_RETRY_MS);
-        assert!(book.get(Provider::Claude).is_none());
-        let allowed = QuotaSnapshot { provider: Provider::Claude, status: QuotaStatus::Allowed, windows: vec![], plan: None, observed_at_unix_ms: 5 };
-        book.note_claude_limit("hit your limit", 1);
-        book.note_quota(&allowed);
-        assert!(book.get(Provider::Claude).is_none(), "an allowed report clears a refusal");
+        assert!(book.get(&claude).is_none());
+        let allowed = QuotaSnapshot { provider: Provider::Claude, status: QuotaStatus::Allowed, windows: vec![], plan: None, observed_at_unix_ms: 2_001 };
+        book.note_limit(&claude, "hit your limit", 2_000);
+        book.note_quota(&claude, &allowed);
+        assert!(book.get(&claude).is_none(), "an allowed report clears a refusal");
         let codex = QuotaSnapshot {
             provider: Provider::Codex,
             status: QuotaStatus::Allowed,
@@ -440,7 +434,7 @@ pub(crate) mod tests {
             plan: Some("plus".into()),
             observed_at_unix_ms: 7,
         };
-        let snapshot = book.note_quota(&codex).unwrap();
+        let snapshot = book.note_quota(&AccountKey::default_for(Provider::Codex), &codex).unwrap();
         assert_eq!(snapshot.primary.unwrap().used_percent, 70.0, "shortest window first");
         assert_eq!(snapshot.secondary.unwrap().used_percent, 30.0);
     }

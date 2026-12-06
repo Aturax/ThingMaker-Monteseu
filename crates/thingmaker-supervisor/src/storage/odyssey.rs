@@ -611,6 +611,15 @@ pub struct NewOdyssey {
     pub team: Option<serde_json::Value>,
 }
 
+/// The coordinator's chosen profile and the profiles allowed to take over.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoordinatorAccounts {
+    pub primary: Option<crate::delegation::AccountKey>,
+    #[serde(default)]
+    pub backups: Vec<crate::delegation::AccountKey>,
+}
+
 /// Editable goal fields. Absent fields are left as they are.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -632,6 +641,7 @@ pub struct GoalEdit {
     pub review_tasks: Option<bool>,
     pub isolate: Option<bool>,
     pub account_policy: Option<AccountPolicy>,
+    pub coordinator_accounts: Option<CoordinatorAccounts>,
     /// `Some(None)` clears the team; absent leaves it alone.
     pub team: Option<Option<serde_json::Value>>,
 }
@@ -949,6 +959,12 @@ impl Storage {
         if max < 1 {
             return Err(StorageError::Io("a goal needs at least one continuation".into()));
         }
+        let mut team = edit.team.clone().unwrap_or(existing.team);
+        if let Some(accounts) = &edit.coordinator_accounts {
+            let value = team.get_or_insert_with(|| serde_json::json!({}));
+            let team = value.as_object_mut().ok_or_else(|| StorageError::Io("invalid Big Thing team".into()))?;
+            team.insert("coordinatorAccounts".into(), serde_json::to_value(accounts).map_err(|error| StorageError::Io(error.to_string()))?);
+        }
         self.conn().execute(
             "UPDATE odysseys SET title = ?2, brief = ?3, stop_condition = ?4, on_usage_reset = ?5, max_continuations = ?6, token_budget = ?7, updated_at = ?8, on_report = ?9, dead_turn_minutes = ?10, default_check = ?11, on_plan_change = ?12, orchestrator = ?13, dispatch = ?14, review_tasks = ?15, isolate = ?16, account_policy = ?17, team = ?18 WHERE id = ?1",
             params![
@@ -972,10 +988,7 @@ impl Storage {
                 edit.review_tasks.unwrap_or(existing.review_tasks) as i64,
                 edit.isolate.unwrap_or(existing.isolate) as i64,
                 edit.account_policy.unwrap_or(existing.account_policy).as_str(),
-                match &edit.team {
-                    Some(value) => value.as_ref().map(|team| team.to_string()),
-                    None => existing.team.as_ref().map(|team| team.to_string()),
-                },
+                team.as_ref().map(serde_json::Value::to_string),
             ],
         )?;
         self.odyssey_get(id)?.ok_or_else(|| StorageError::NotFound(format!("odyssey {id} not found")))

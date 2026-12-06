@@ -5,6 +5,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null), Channe
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 
 import { useStore } from "./store";
+import { api } from "./ipc";
 
 const measured = { provider: "claude" as const, status: "allowed" as const, observedAtUnixMs: 1, windows: [{ kind: "five_hour", usedPercent: 38, windowMinutes: 300 }] };
 const bare = { provider: "claude" as const, status: "allowed" as const, observedAtUnixMs: 2, windows: [] };
@@ -37,4 +38,37 @@ it("keeps every Antigravity model bucket with its own label and reset", () => {
   expect(usage.windows?.map(w => w.label)).toEqual(["Gemini · 5h", "Gemini · 7d", "Claude/GPT · 7d"]);
   expect(usage.windows?.[2]?.resetAtUnix).toBe(300);
   expect(usage.limitReached).toBe(false);
+});
+
+it("does not put an unlabelled active reading on the main profile before loading accounts", () => {
+  useStore.setState({ accounts: {}, usage: {}, quotas: {}, accountUsage: {} });
+  useStore.getState().noteQuota(measured);
+  expect(useStore.getState().usage.claude?.primary?.usedPercent).toBe(38);
+  expect(useStore.getState().accountUsage.claude).toBeUndefined();
+});
+
+it("samples signed-in profiles independently, without changing the active account", async () => {
+  const auth = { provider: "claude" as const, loggedIn: true };
+  useStore.setState({ usage: {}, quotas: {}, accountUsage: {}, accounts: { claude: [
+    { id: "default", provider: "claude", label: "", active: true, isDefault: true, auth },
+    { id: "work", provider: "claude", label: "Work", active: false, isDefault: false, auth },
+    { id: "away", provider: "claude", label: "Away", active: false, isDefault: false, auth: { ...auth, loggedIn: false } },
+  ] } });
+  const probe = vi.spyOn(api, "providerAccountQuota").mockImplementation(async (_provider, account) => ({
+    ...measured, windows: [{ ...measured.windows[0]!, usedPercent: account === "work" ? 75 : 12 }],
+  }));
+  try {
+    await useStore.getState().refreshAccountQuotas("claude");
+    expect(probe.mock.calls).toEqual([["claude", "default"], ["claude", "work"]]);
+    const { accountUsage, usage, accounts } = useStore.getState();
+    expect(accountUsage.claude?.work?.primary?.usedPercent).toBe(75);
+    expect(accountUsage.claude?.default?.primary?.usedPercent).toBe(12);
+    expect(usage.claude?.primary?.usedPercent).toBe(12);
+    expect(accounts.claude?.find((account) => account.active)?.id).toBe("default");
+    useStore.getState().noteQuota({ ...bare, status: "rejected" }, "work");
+    expect(useStore.getState().accountUsage.claude?.work?.limitReached).toBe(true);
+    expect(useStore.getState().usage.claude?.limitReached).toBe(false);
+  } finally {
+    probe.mockRestore();
+  }
 });

@@ -112,7 +112,7 @@ impl EngineHost for Host {
         let host = self.0.clone();
         Box::pin(async move { host.launch().await })
     }
-    fn quota(&self, _provider: Provider) -> BoxFuture<Option<QuotaSnapshot>> {
+    fn quota(&self, _account: thingmaker_supervisor::delegation::AccountKey) -> BoxFuture<Option<QuotaSnapshot>> {
         Box::pin(async { None })
     }
     fn session_tokens(&self, _session: &LiveSession) -> Option<i64> {

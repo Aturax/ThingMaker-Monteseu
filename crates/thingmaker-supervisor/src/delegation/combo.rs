@@ -30,6 +30,9 @@ pub struct WorkerSlot {
     /// Unique within the combo; what the orchestrator names it by.
     pub name: String,
     pub provider: Provider,
+    /// A locally configured account. An absent value follows the existing account policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     /// By the provider's own id; `None` is the account default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -162,59 +165,78 @@ impl Combo {
     }
 }
 
-/// The latest quota each provider reported, from any session on it, and the
-/// capabilities a provider has a limit of its own on (Codex's image tool has
-/// one apart from the account's).
+/// The provider and local account whose quota is being used.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AccountKey {
+    pub provider: Provider,
+    pub id: String,
+}
+
+impl AccountKey {
+    pub fn new(provider: Provider, id: impl Into<String>) -> Self {
+        Self { provider, id: id.into() }
+    }
+
+    pub fn default_for(provider: Provider) -> Self {
+        Self::new(provider, crate::agents::accounts::DEFAULT_ACCOUNT)
+    }
+
+    pub fn for_slot(slot: &WorkerSlot) -> Self {
+        Self::new(slot.provider, slot.account_id.as_deref().unwrap_or(crate::agents::accounts::DEFAULT_ACCOUNT))
+    }
+}
+
+/// The latest quota per account and capabilities with a separate limit.
 #[derive(Debug, Clone, Default)]
 pub struct QuotaBook {
-    latest: HashMap<Provider, QuotaSnapshot>,
-    blocked: HashMap<(Provider, String), u64>,
+    latest: HashMap<AccountKey, QuotaSnapshot>,
+    blocked: HashMap<(AccountKey, String), u64>,
 }
 
 impl QuotaBook {
-    /// Keeps the newer of two reports for a provider.
-    pub fn note(&mut self, snapshot: QuotaSnapshot) {
-        match self.latest.get(&snapshot.provider) {
+    /// Keeps the newer of two reports for an account.
+    pub fn note(&mut self, account: AccountKey, snapshot: QuotaSnapshot) {
+        match self.latest.get(&account) {
             Some(existing) if existing.observed_at_unix_ms > snapshot.observed_at_unix_ms => {}
             _ => {
-                self.latest.insert(snapshot.provider, snapshot);
+                self.latest.insert(account, snapshot);
             }
         }
     }
 
-    /// Marks a provider spent now, from a turn that failed as a rate limit
+    /// Marks an account spent now, from a turn that failed as a rate limit
     /// before any quota report said so.
-    pub fn note_refusal(&mut self, provider: Provider, now_unix_ms: u64) {
-        let windows = self.latest.get(&provider).map(|snapshot| snapshot.windows.clone()).unwrap_or_default();
-        self.note(QuotaSnapshot { provider, status: QuotaStatus::Rejected, windows, plan: None, observed_at_unix_ms: now_unix_ms });
+    pub fn note_refusal(&mut self, account: &AccountKey, now_unix_ms: u64) {
+        let windows = self.latest.get(account).map(|snapshot| snapshot.windows.clone()).unwrap_or_default();
+        self.note(account.clone(), QuotaSnapshot { provider: account.provider, status: QuotaStatus::Rejected, windows, plan: None, observed_at_unix_ms: now_unix_ms });
     }
 
-    pub fn get(&self, provider: Provider) -> Option<&QuotaSnapshot> {
-        self.latest.get(&provider)
+    pub fn get(&self, account: &AccountKey) -> Option<&QuotaSnapshot> {
+        self.latest.get(account)
     }
 
-    /// Records that a provider cannot do one capability until `until`.
-    pub fn block_capability(&mut self, provider: Provider, capability: &str, until_unix_ms: u64) {
-        self.blocked.insert((provider, capability.to_ascii_lowercase()), until_unix_ms);
+    /// Records that an account cannot do one capability until `until`.
+    pub fn block_capability(&mut self, account: &AccountKey, capability: &str, until_unix_ms: u64) {
+        self.blocked.insert((account.clone(), capability.to_ascii_lowercase()), until_unix_ms);
     }
 
-    /// Until when a provider cannot do a capability, if it cannot now.
-    pub fn capability_blocked(&self, provider: Provider, capability: &str, now_unix_ms: u64) -> Option<u64> {
-        self.blocked.get(&(provider, capability.to_ascii_lowercase())).copied().filter(|until| *until > now_unix_ms)
+    /// Until when an account cannot do a capability, if it cannot now.
+    pub fn capability_blocked(&self, account: &AccountKey, capability: &str, now_unix_ms: u64) -> Option<u64> {
+        self.blocked.get(&(account.clone(), capability.to_ascii_lowercase())).copied().filter(|until| *until > now_unix_ms)
     }
 
-    /// When the provider is usable again, for a spent one: in milliseconds.
-    pub fn available_again_ms(&self, provider: Provider, now_unix_ms: u64) -> Option<u64> {
-        if !self.is_spent(provider, now_unix_ms) {
+    /// When the account is usable again, for a spent one: in milliseconds.
+    pub fn available_again_ms(&self, account: &AccountKey, now_unix_ms: u64) -> Option<u64> {
+        if !self.is_spent(account, now_unix_ms) {
             return None;
         }
-        self.latest.get(&provider).and_then(QuotaSnapshot::available_again_at).map(|reset| reset.saturating_mul(1000))
+        self.latest.get(account).and_then(QuotaSnapshot::available_again_at).map(|reset| reset.saturating_mul(1000))
     }
 
-    /// Whether the provider is spent at `now`: it said so, and the reset it
+    /// Whether the account is spent at `now`: it said so, and the reset it
     /// named (if any) has not passed.
-    pub fn is_spent(&self, provider: Provider, now_unix_ms: u64) -> bool {
-        let Some(snapshot) = self.latest.get(&provider) else { return false };
+    pub fn is_spent(&self, account: &AccountKey, now_unix_ms: u64) -> bool {
+        let Some(snapshot) = self.latest.get(account) else { return false };
         if snapshot.status != QuotaStatus::Rejected {
             return false;
         }
@@ -224,66 +246,114 @@ impl QuotaBook {
         }
     }
 
-    /// How much of the provider's tightest window is used, 0–100; 0 when it
+    /// How much of the account's tightest window is used, 0–100; 0 when it
     /// has not said.
-    pub fn pressure(&self, provider: Provider) -> f64 {
+    pub fn pressure(&self, account: &AccountKey) -> f64 {
+        self.pressure_for(account, None)
+    }
+
+    /// Whether a worker running `model` on `account` is out of quota at
+    /// `now`, and until when (milliseconds; `None` inside when no reset was
+    /// named). The whole account when it said it is spent; for Antigravity,
+    /// also the bucket `model` draws on, which fills on its own.
+    pub fn spent_for(&self, account: &AccountKey, model: Option<&str>, now_unix_ms: u64) -> Option<Option<u64>> {
+        if self.is_spent(account, now_unix_ms) {
+            return Some(self.latest.get(account).and_then(QuotaSnapshot::available_again_at).map(|reset| reset.saturating_mul(1000)));
+        }
+        let bucket = bucket_of(account.provider, model)?;
+        let snapshot = self.latest.get(account)?;
+        let full: Vec<Option<u64>> = snapshot
+            .windows
+            .iter()
+            .filter(|window| window.kind.starts_with(bucket) && window.used_percent.is_some_and(|used| used >= 100.0))
+            .map(|window| window.resets_at.map(|reset| reset.saturating_mul(1000)))
+            .filter(|reset| reset.is_none_or(|at| at > now_unix_ms))
+            .collect();
+        if full.is_empty() {
+            return None;
+        }
+        // Usable again once every full window has reset.
+        Some(full.into_iter().collect::<Option<Vec<u64>>>().and_then(|resets| resets.into_iter().max()))
+    }
+
+    /// `pressure`, counting only the windows `model` draws on.
+    pub fn pressure_for(&self, account: &AccountKey, model: Option<&str>) -> f64 {
+        let bucket = bucket_of(account.provider, model);
         self.latest
-            .get(&provider)
-            .map(|snapshot| snapshot.windows.iter().filter_map(|window| window.used_percent).fold(0.0, f64::max))
+            .get(account)
+            .map(|snapshot| {
+                snapshot
+                    .windows
+                    .iter()
+                    .filter(|window| bucket.is_none_or(|bucket| window.kind.starts_with(bucket)))
+                    .filter_map(|window| window.used_percent)
+                    .fold(0.0, f64::max)
+            })
             .unwrap_or(0.0)
     }
+}
+
+/// The quota bucket a model draws on, for a provider that splits one
+/// account's quota by model family. Antigravity reports "gemini-…" windows
+/// for its own models and "3p-…" windows for the Claude and GPT models it
+/// hosts; a full one stops only the models it counts. No model means agy's
+/// default, a Gemini model.
+fn bucket_of(provider: Provider, model: Option<&str>) -> Option<&'static str> {
+    if provider != Provider::Gemini {
+        return None;
+    }
+    let model = model.unwrap_or_default().trim().to_ascii_lowercase();
+    Some(if model.starts_with("claude") || model.starts_with("gpt") { "3p-" } else { "gemini-" })
 }
 
 /// Where a task goes, and why.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
     pub slot: WorkerSlot,
+    pub account: AccountKey,
     /// Set when the worker asked for was passed over, with the reason.
     pub rerouted_from: Option<String>,
 }
 
 /// Picks the worker for a task.
 ///
-/// - A named worker is used unless its provider is spent; then another
+/// - A named worker is used unless its account is spent; then another
 ///   worker with one of its capabilities is found instead, and the result
 ///   says so.
 /// - Otherwise the workers with the capability asked for (all of them when
 ///   none is asked for) are ranked by headroom.
-/// - `exclude` names providers to skip, for a retry after a refusal.
-pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quotas: &QuotaBook, exclude: &[Provider], now_unix_ms: u64) -> Result<Route, String> {
+/// - `exclude` names accounts to skip, for a retry after a refusal.
+pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quotas: &QuotaBook, exclude: &[AccountKey], now_unix_ms: u64, account_for: impl Fn(&WorkerSlot) -> AccountKey) -> Result<Route, String> {
     if combo.workers.is_empty() {
         return Err("This session has no workers. The user adds them in ThingMaker's team panel; until then, do the work yourself.".into());
     }
     let wanted = capability.filter(|capability| !capability.trim().is_empty());
     let usable = |slot: &WorkerSlot| {
-        !exclude.contains(&slot.provider)
-            && !quotas.is_spent(slot.provider, now_unix_ms)
-            && wanted.is_none_or(|capability| quotas.capability_blocked(slot.provider, capability, now_unix_ms).is_none())
+        let account = account_for(slot);
+        !exclude.contains(&account)
+            && quotas.spent_for(&account, slot.model.as_deref(), now_unix_ms).is_none()
+            && wanted.is_none_or(|capability| quotas.capability_blocked(&account, capability, now_unix_ms).is_none())
     };
     let rank = |candidates: Vec<&WorkerSlot>| -> Option<WorkerSlot> {
         let mut ordered: Vec<(usize, &WorkerSlot)> = candidates.into_iter().enumerate().collect();
         // Stable: equal pressure keeps the user's order.
         ordered.sort_by(|(a_index, a), (b_index, b)| {
             quotas
-                .pressure(a.provider)
-                .partial_cmp(&quotas.pressure(b.provider))
+                .pressure_for(&account_for(a), a.model.as_deref())
+                .partial_cmp(&quotas.pressure_for(&account_for(b), b.model.as_deref()))
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a_index.cmp(b_index))
         });
         ordered.first().map(|(_, slot)| (*slot).clone())
     };
     let spent_note = |slot: &WorkerSlot| {
+        let account = account_for(slot);
         if let Some(capability) = wanted
-            && let Some(until) = quotas.capability_blocked(slot.provider, capability, now_unix_ms)
+            && let Some(until) = quotas.capability_blocked(&account, capability, now_unix_ms)
         {
             return format!("{}'s {capability} limit is spent until {}", slot.provider.label(), format_reset(until / 1000));
         }
-        let when = quotas
-            .get(slot.provider)
-            .and_then(QuotaSnapshot::available_again_at)
-            .map(|reset| format!(" until {}", format_reset(reset)))
-            .unwrap_or_default();
-        format!("{} is out of quota{when}", slot.provider.label())
+        spent_reason(quotas, &account, slot, now_unix_ms)
     };
 
     if let Some(name) = worker.filter(|name| !name.trim().is_empty()) {
@@ -292,9 +362,9 @@ pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quot
             return Err(format!("No worker is called {name:?}. The team is: {}.", names.join(", ")));
         };
         if usable(named) {
-            return Ok(Route { slot: named.clone(), rerouted_from: None });
+            return Ok(Route { account: account_for(named), slot: named.clone(), rerouted_from: None });
         }
-        let reason = if exclude.contains(&named.provider) { format!("{} refused the task", named.provider.label()) } else { spent_note(named) };
+        let reason = if exclude.contains(&account_for(named)) { format!("{} refused the task", named.provider.label()) } else { spent_note(named) };
         let alternatives: Vec<&WorkerSlot> = combo
             .workers
             .iter()
@@ -302,7 +372,7 @@ pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quot
             .filter(|slot| named.capabilities.is_empty() || named.capabilities.iter().any(|capability| slot.has(capability)))
             .collect();
         return match rank(alternatives) {
-            Some(slot) => Ok(Route { rerouted_from: Some(format!("{} ({reason})", named.name)), slot }),
+            Some(slot) => Ok(Route { account: account_for(&slot), rerouted_from: Some(format!("{} ({reason})", named.name)), slot }),
             None => Err(format!("{} cannot take the task: {reason}, and no other worker has its capabilities.", named.name)),
         };
     }
@@ -320,11 +390,28 @@ pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quot
     };
     let open: Vec<&WorkerSlot> = candidates.iter().copied().filter(|slot| usable(slot)).collect();
     match rank(open) {
-        Some(slot) => Ok(Route { slot, rerouted_from: None }),
+        Some(slot) => Ok(Route { account: account_for(&slot), slot, rerouted_from: None }),
         None => {
             let reasons: Vec<String> = candidates.iter().map(|slot| format!("{}: {}", slot.name, spent_note(slot))).collect();
             Err(format!("Every worker that fits is unavailable ({}). Do the task yourself or wait for a reset.", reasons.join("; ")))
         }
+    }
+}
+
+/// Why a worker cannot work now, for a spent one, as the orchestrator reads it.
+pub fn spent_reason(quotas: &QuotaBook, account: &AccountKey, slot: &WorkerSlot, now_unix_ms: u64) -> String {
+    format!("the {} account is {}", slot.provider.label(), spent_detail(quotas, account, slot, now_unix_ms))
+}
+
+/// "out of quota", with the model when only its bucket is full and the reset
+/// when one was named.
+pub fn spent_detail(quotas: &QuotaBook, account: &AccountKey, slot: &WorkerSlot, now_unix_ms: u64) -> String {
+    let until = quotas.spent_for(account, slot.model.as_deref(), now_unix_ms).flatten();
+    let when = until.map(|reset| format!(" until {}", format_reset(reset / 1000))).unwrap_or_default();
+    if quotas.is_spent(account, now_unix_ms) {
+        format!("out of quota{when}")
+    } else {
+        format!("out of quota for {}{when}", slot.model.as_deref().unwrap_or("its default model"))
     }
 }
 
@@ -359,6 +446,7 @@ mod tests {
         WorkerSlot {
             name: name.into(),
             provider,
+            account_id: None,
             model: None,
             effort: None,
             capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
@@ -386,55 +474,77 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_account_does_not_block_another_account_of_the_same_provider() {
+        let mut first = slot("claude-a", Provider::Claude, &["code"]);
+        first.account_id = Some("account-a".into());
+        let mut second = slot("claude-b", Provider::Claude, &["code"]);
+        second.account_id = Some("account-b".into());
+        let first_key = AccountKey::for_slot(&first);
+        let second_key = AccountKey::for_slot(&second);
+        let team = Combo { workers: vec![first, second], ..Default::default() };
+        let mut quotas = QuotaBook::default();
+        quotas.note(first_key.clone(), quota(Provider::Claude, QuotaStatus::Rejected, 100.0, 60));
+        quotas.note(second_key.clone(), quota(Provider::Claude, QuotaStatus::Allowed, 15.0, 60));
+        let picked = route(&team, Some("claude-a"), None, &quotas, &[], 1_000, AccountKey::for_slot).unwrap();
+        assert_eq!(picked.account, second_key);
+        assert_eq!(picked.slot.name, "claude-b");
+        assert_eq!(quotas.pressure(&second_key), 15.0);
+        quotas.block_capability(&first_key, "code", 90_000);
+        assert_eq!(quotas.capability_blocked(&second_key, "code", 1_000), None);
+        let retry = route(&team, Some("claude-a"), None, &QuotaBook::default(), &[first_key], 1_000, AccountKey::for_slot).unwrap();
+        assert_eq!(retry.account, second_key);
+    }
+
+    #[test]
     fn a_named_worker_is_used_and_a_capability_finds_its_workers() {
         let quotas = QuotaBook::default();
-        assert_eq!(route(&team(), Some("LUNA"), None, &quotas, &[], 0).unwrap().slot.name, "luna");
-        assert_eq!(route(&team(), None, Some("image"), &quotas, &[], 0).unwrap().slot.name, "luna");
-        assert_eq!(route(&team(), None, Some("review"), &quotas, &[], 0).unwrap().slot.name, "sonnet");
-        let unknown = route(&team(), Some("gemini"), None, &quotas, &[], 0).unwrap_err();
+        assert_eq!(route(&team(), Some("LUNA"), None, &quotas, &[], 0, AccountKey::for_slot).unwrap().slot.name, "luna");
+        assert_eq!(route(&team(), None, Some("image"), &quotas, &[], 0, AccountKey::for_slot).unwrap().slot.name, "luna");
+        assert_eq!(route(&team(), None, Some("review"), &quotas, &[], 0, AccountKey::for_slot).unwrap().slot.name, "sonnet");
+        let unknown = route(&team(), Some("gemini"), None, &quotas, &[], 0, AccountKey::for_slot).unwrap_err();
         assert!(unknown.contains("sonnet, luna"), "{unknown}");
-        assert!(route(&team(), None, Some("audio"), &quotas, &[], 0).unwrap_err().contains("luna [image, fast, code]"));
-        assert!(route(&Combo::default(), None, None, &quotas, &[], 0).unwrap_err().contains("no workers"));
+        assert!(route(&team(), None, Some("audio"), &quotas, &[], 0, AccountKey::for_slot).unwrap_err().contains("luna [image, fast, code]"));
+        assert!(route(&Combo::default(), None, None, &quotas, &[], 0, AccountKey::for_slot).unwrap_err().contains("no workers"));
     }
 
     #[test]
     fn the_least_used_account_takes_the_work_and_a_spent_one_is_passed_over() {
         let mut quotas = QuotaBook::default();
-        quotas.note(quota(Provider::Claude, QuotaStatus::Allowed, 80.0, 10_000));
-        quotas.note(quota(Provider::Codex, QuotaStatus::Allowed, 10.0, 10_000));
-        assert_eq!(route(&team(), None, Some("code"), &quotas, &[], 0).unwrap().slot.name, "luna", "spread: Codex has more room");
+        quotas.note(AccountKey::new(Provider::Claude, "default"), quota(Provider::Claude, QuotaStatus::Allowed, 80.0, 10_000));
+        quotas.note(AccountKey::new(Provider::Codex, "default"), quota(Provider::Codex, QuotaStatus::Allowed, 10.0, 10_000));
+        assert_eq!(route(&team(), None, Some("code"), &quotas, &[], 0, AccountKey::for_slot).unwrap().slot.name, "luna", "spread: Codex has more room");
 
-        quotas.note(QuotaSnapshot { observed_at_unix_ms: 2, ..quota(Provider::Codex, QuotaStatus::Rejected, 100.0, 10_000) });
-        let rerouted = route(&team(), Some("luna"), None, &quotas, &[], 5_000_000).unwrap();
+        quotas.note(AccountKey::new(Provider::Codex, "default"), QuotaSnapshot { observed_at_unix_ms: 2, ..quota(Provider::Codex, QuotaStatus::Rejected, 100.0, 10_000) });
+        let rerouted = route(&team(), Some("luna"), None, &quotas, &[], 5_000_000, AccountKey::for_slot).unwrap();
         assert_eq!(rerouted.slot.name, "sonnet");
-        assert!(rerouted.rerouted_from.unwrap().contains("Codex is out of quota until 1970-01-01 02:46 UTC"));
+        assert!(rerouted.rerouted_from.unwrap().contains("the Codex account is out of quota until 1970-01-01 02:46 UTC"));
         // Nobody else can make images.
-        let error = route(&team(), None, Some("image"), &quotas, &[], 5_000_000).unwrap_err();
-        assert!(error.contains("luna: Codex is out of quota"), "{error}");
+        let error = route(&team(), None, Some("image"), &quotas, &[], 5_000_000, AccountKey::for_slot).unwrap_err();
+        assert!(error.contains("luna: the Codex account is out of quota"), "{error}");
         // Once the window has reset, Codex is back.
-        assert_eq!(route(&team(), None, Some("image"), &quotas, &[], 10_000_001).unwrap().slot.name, "luna");
+        assert_eq!(route(&team(), None, Some("image"), &quotas, &[], 10_000_001, AccountKey::for_slot).unwrap().slot.name, "luna");
         // A refusal the stream reported excludes the provider for the retry.
-        let retry = route(&team(), None, Some("code"), &QuotaBook::default(), &[Provider::Claude], 0).unwrap();
+        let retry = route(&team(), None, Some("code"), &QuotaBook::default(), &[AccountKey::new(Provider::Claude, "default")], 0, AccountKey::for_slot).unwrap();
         assert_eq!(retry.slot.name, "luna");
     }
 
     #[test]
     fn a_capability_with_its_own_limit_is_routed_around_until_it_lifts() {
         let mut quotas = QuotaBook::default();
-        quotas.block_capability(Provider::Codex, "Image", 10_000);
-        let error = route(&team(), None, Some("image"), &quotas, &[], 5_000).unwrap_err();
+        quotas.block_capability(&AccountKey::new(Provider::Codex, "default"), "Image", 10_000);
+        let error = route(&team(), None, Some("image"), &quotas, &[], 5_000, AccountKey::for_slot).unwrap_err();
         assert!(error.contains("Codex's image limit is spent until"), "{error}");
         // Codex still takes code; only images are limited.
-        assert_eq!(route(&team(), Some("luna"), None, &quotas, &[], 5_000).unwrap().slot.name, "luna");
-        assert_eq!(quotas.capability_blocked(Provider::Codex, "image", 5_000), Some(10_000));
-        assert_eq!(route(&team(), None, Some("image"), &quotas, &[], 10_001).unwrap().slot.name, "luna", "lifted");
+        assert_eq!(route(&team(), Some("luna"), None, &quotas, &[], 5_000, AccountKey::for_slot).unwrap().slot.name, "luna");
+        assert_eq!(quotas.capability_blocked(&AccountKey::new(Provider::Codex, "default"), "image", 5_000), Some(10_000));
+        assert_eq!(route(&team(), None, Some("image"), &quotas, &[], 10_001, AccountKey::for_slot).unwrap().slot.name, "luna", "lifted");
     }
 
     #[test]
     fn a_combo_is_tidied_before_it_is_kept() {
         let combo = Combo {
             workers: vec![
-                WorkerSlot { model: Some("gpt-6-luna".into()), ..slot(" ", Provider::Codex, &[" Image ", ""]) },
+                WorkerSlot { account_id: None, model: Some("gpt-6-luna".into()), ..slot(" ", Provider::Codex, &[" Image ", ""]) },
                 slot("luna", Provider::Codex, &[]),
                 slot("coder", Provider::Claude, &[]),
             ],
@@ -467,5 +577,40 @@ mod tests {
         let all = Combo { agent_chat: AgentChat::All, ..Combo::default() };
         assert_eq!(serde_json::to_value(&all).unwrap()["agentChat"], "all");
         assert_eq!(serde_json::from_value::<Combo>(serde_json::to_value(&all).unwrap()).unwrap(), all);
+    }
+
+    #[test]
+    fn a_full_antigravity_bucket_stops_only_the_models_it_counts() {
+        let account = AccountKey::new(Provider::Gemini, "default");
+        let window = |kind: &str, used: f64, resets_at: u64| QuotaWindow { kind: kind.into(), used_percent: Some(used), window_minutes: Some(10080), resets_at: Some(resets_at) };
+        let mut quotas = QuotaBook::default();
+        quotas.note(account.clone(), QuotaSnapshot {
+            provider: Provider::Gemini,
+            // A full bucket is a warning to the account as a whole.
+            status: QuotaStatus::Warning,
+            windows: vec![window("gemini-weekly", 40.0, 9_000), window("3p-weekly", 100.0, 5_000)],
+            plan: None,
+            observed_at_unix_ms: 1,
+        });
+        let mut hosted = slot("opus-on-agy", Provider::Gemini, &["code"]);
+        hosted.model = Some("claude-opus-4-6-thinking".into());
+        let mut native = slot("pro", Provider::Gemini, &["code"]);
+        native.model = Some("gemini-3.1-pro-high".into());
+        let default_model = slot("agy", Provider::Gemini, &["code"]);
+
+        assert_eq!(quotas.spent_for(&account, hosted.model.as_deref(), 1_000), Some(Some(5_000_000)));
+        assert_eq!(quotas.spent_for(&account, native.model.as_deref(), 1_000), None);
+        assert_eq!(quotas.spent_for(&account, None, 1_000), None, "agy's default is a Gemini model");
+        assert_eq!(quotas.spent_for(&account, hosted.model.as_deref(), 5_000_001), None, "the bucket reset");
+        assert_eq!(quotas.pressure_for(&account, native.model.as_deref()), 40.0);
+        assert!(spent_reason(&quotas, &account, &hosted, 1_000).contains("out of quota for claude-opus-4-6-thinking until"));
+
+        let team = Combo { workers: vec![hosted, native, default_model], ..Default::default() };
+        let rerouted = route(&team, Some("opus-on-agy"), None, &quotas, &[], 1_000, AccountKey::for_slot).unwrap();
+        assert_eq!(rerouted.slot.name, "pro");
+        assert!(rerouted.rerouted_from.unwrap().contains("out of quota for claude-opus-4-6-thinking"));
+        // Other providers are not split by model.
+        quotas.note(AccountKey::new(Provider::Claude, "default"), quota(Provider::Claude, QuotaStatus::Allowed, 100.0, 9_000));
+        assert_eq!(quotas.spent_for(&AccountKey::new(Provider::Claude, "default"), Some("sonnet"), 1_000), None);
     }
 }

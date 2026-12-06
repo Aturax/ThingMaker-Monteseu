@@ -22,10 +22,10 @@ it("polls Windows account usage only while focused and catches up on return", as
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Windows");
   // An initially hidden WebView2 can claim focus before it receives a blur.
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
-  const refreshUsage = vi.fn(async () => null);
+  const refreshAccountQuotas = vi.fn(async () => undefined);
   const idle = async () => undefined;
   useStore.setState({
-    refreshUsage,
+    refreshAccountQuotas,
     loadSettings: idle,
     loadUiPrefs: idle,
     loadContinuations: idle,
@@ -43,20 +43,20 @@ it("polls Windows account usage only while focused and catches up on return", as
     const reportFocus = nativeWindow.onFocusChanged.mock.calls[0]?.[0];
     if (!reportFocus) throw new Error("Missing native focus listener");
     vi.advanceTimersByTime(20 * 60_000);
-    expect(refreshUsage).not.toHaveBeenCalled();
+    expect(refreshAccountQuotas).not.toHaveBeenCalled();
 
     reportFocus({ payload: true });
-    expect(refreshUsage.mock.calls).toEqual([["claude"], ["codex"], ["gemini"]]);
+    expect(refreshAccountQuotas.mock.calls).toEqual([["claude"], ["codex"], ["gemini"]]);
 
     reportFocus({ payload: false });
     vi.advanceTimersByTime(20 * 60_000);
-    expect(refreshUsage).toHaveBeenCalledTimes(3);
+    expect(refreshAccountQuotas).toHaveBeenCalledTimes(3);
 
     reportFocus({ payload: true });
     reportFocus({ payload: true });
-    expect(refreshUsage).toHaveBeenCalledTimes(6);
+    expect(refreshAccountQuotas).toHaveBeenCalledTimes(6);
     vi.advanceTimersByTime(5 * 60_000);
-    expect(refreshUsage).toHaveBeenCalledTimes(9);
+    expect(refreshAccountQuotas).toHaveBeenCalledTimes(9);
   } finally {
     vi.useRealTimers();
     vi.restoreAllMocks();

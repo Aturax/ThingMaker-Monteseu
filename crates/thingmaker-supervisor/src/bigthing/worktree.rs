@@ -81,10 +81,13 @@ impl Engine {
         // The run's orchestrator, in the worktree, leading the run's team.
         let current = self.live_for(goal, false).await;
         let team = team_of(goal);
-        let provider = team.as_ref().and_then(|team| team.0.provider).or_else(|| current.as_ref().map(|live| live.provider)).unwrap_or_default();
+        let primary = super::engine::coordinator_accounts(goal).and_then(|accounts| accounts.primary);
+        let provider = primary.as_ref().map(|account| account.provider).or_else(|| team.as_ref().and_then(|team| team.0.provider));
+        let provider = provider.or_else(|| current.as_ref().map(|live| live.provider)).unwrap_or_default();
+        let account_id = primary.map(|account| account.id);
         let combo = team.as_ref().map(|team| team.1.clone()).or_else(|| current.as_ref().and_then(|live| self.inner.delegation.as_ref().and_then(|delegation| delegation.combo(&live.handle))));
         let lead = team.map(|team| team.0).unwrap_or_default();
-        let live = self.inner.host.open(OpenSpec { workspace_id: workspace.id.clone(), provider, model: lead.model, effort: lead.effort, resources: lead.resources, combo, resume: None }).await?;
+        let live = self.inner.host.open(OpenSpec { workspace_id: workspace.id.clone(), provider, account_id, model: lead.model.filter(|_| lead.provider == Some(provider)), effort: lead.effort.filter(|_| lead.provider == Some(provider)), resources: lead.resources.filter(|_| lead.provider == Some(provider)), combo, resume: None }).await?;
         self.inner.host.emit(EngineEvent::SessionOpened { workspace_id: live.workspace_id.clone(), handle: live.handle.clone(), agent_session_id: live.agent_session_id.clone() });
         let row = self.db(|storage| storage.odyssey_session_row(&workspace.id, &live.agent_session_id, Some(live.provider)))?.ok_or_else(|| DesktopError::not_ready("the run's session has no desktop record"))?;
         self.db(|storage| storage.odyssey_repoint(&goal.id, &row))?;

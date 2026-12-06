@@ -228,6 +228,7 @@ type State = {
   usage: Partial<Record<Provider, UsageSnapshot | null>>;
   /** The last quota each provider reported, verbatim, for the strip and Context tab. */
   quotas: Partial<Record<Provider, QuotaSnapshot>>;
+  accountUsage: Partial<Record<Provider, Record<string, UsageSnapshot | null>>>;
   /** Desktop records per workspace (archive and pin flags), keyed by workspace id. */
   records: Record<string, SessionRecord[]>;
   /** Git head per workspace. `null` means checked and not a repository. */
@@ -431,10 +432,11 @@ type State = {
    */
   refreshUsage: (provider: Provider) => Promise<UsageSnapshot | null>;
   /** Records what a provider reported about its quota. */
-  noteQuota: (quota: QuotaSnapshot) => void;
+  noteQuota: (quota: QuotaSnapshot, accountId?: string) => void;
+  refreshAccountQuotas: (provider: Provider) => Promise<void>;
   loadTeam: (sessionId: string) => Promise<void>;
   /** Changes a live session's team; the next `delegate` uses it. */
-  saveTeam: (sessionId: string, combo: Combo) => Promise<void>;
+  saveTeam: (sessionId: string, combo: Combo, accountId?: string) => Promise<void>;
   loadDefaultCombo: () => Promise<void>;
   saveDefaultCombo: (combo: Combo) => Promise<void>;
   /** A provider's models, asked once; `fresh` asks again (Local Models change when a model is downloaded). */
@@ -716,7 +718,7 @@ export function basenameOf(path: string): string {
  * so every caller names a session the same way.
  */
 /** Where a session's next message goes when it is another provider. */
-export type PendingProvider = { resources?: WorkerSlot["resources"]; provider: Provider; model?: string; effort?: string };
+export type PendingProvider = { accountId?: string; combo?: Combo; resources?: WorkerSlot["resources"]; provider: Provider; model?: string; effort?: string };
 /** The session a fork is copied from: open (`key`) or only in the list. */
 export type ForkSource = { workspaceId: string; agentSessionId: string; provider: Provider; key?: string };
 
@@ -1025,7 +1027,7 @@ function launchDefaults(defaults: SessionDefaults, provider: Provider): { model?
  * override the remembered ones, a team, and a first message that goes out as
  * soon as the agent is ready.
  */
-export type NewSessionLaunch = { resources?: WorkerSlot["resources"]; model?: string; reasoningEffort?: string; combo?: Combo; message?: string; attachments?: AttachmentSnapshot[]; /** The account to open the session on, instead of the one it was on or the active one. */ accountId?: string };
+export type NewSessionLaunch = { resources?: WorkerSlot["resources"]; model?: string; reasoningEffort?: string; combo?: Combo; message?: string; attachments?: AttachmentSnapshot[]; /** The account to open the session on, instead of the one it was on or the active one. */ accountId?: string; fixedAccount?: boolean };
 
 /** The adapter's alias for its current Opus. */
 const CLAUDE_DEFAULT_MODEL = "opus";
@@ -1234,7 +1236,8 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
       }
       if (payload.type === "quota") {
         const { type: _type, ...quota } = payload;
-        if (sessionUsesActiveAccount(current.snapshot, get().accounts)) get().noteQuota(quota);
+        if (!IS_REMOTE) get().noteQuota(quota, current.snapshot.accountId ?? undefined);
+        else if (sessionUsesActiveAccount(current.snapshot, get().accounts)) get().noteQuota(quota);
       }
       if (payload.type === "turn" && payload.effect === "settled" && payload.kind === "foreground") {
         turnStartedAt = null;
@@ -1286,10 +1289,11 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
  * Gemini session opened without one runs in a mode that cannot take one
  * while it runs, so helpers to lead move it to a new Gemini session too.
  */
-export function switchesSession(session: { snapshot: Parameters<typeof isLocalChat>[0] & { leadsTeam?: boolean }; localSetup?: LocalSessionSetup } | undefined, pending: PendingProvider, team?: Combo): boolean {
+export function switchesSession(session: { snapshot: Parameters<typeof isLocalChat>[0] & { leadsTeam?: boolean; accountId?: string | null }; localSetup?: LocalSessionSetup } | undefined, pending: PendingProvider, team?: Combo): boolean {
   const snapshot = session?.snapshot;
   if (!snapshot || pending.provider !== snapshot.provider) return true;
-  if (pending.provider === "gemini") return snapshot.leadsTeam === false && (team?.workers.length ?? 0) > 0;
+  if (pending.accountId && pending.accountId !== (snapshot.accountId ?? "default")) return true;
+  if (pending.provider === "gemini") return snapshot.leadsTeam === false && ((pending.combo ?? team)?.workers.length ?? 0) > 0;
   if (pending.provider !== "local" || !pending.model) return false;
   const harness = localAgentHarness(pending.model);
   if (harness && !isLocalChat(snapshot)) {
@@ -1312,12 +1316,14 @@ const modelRequests = new Map<Provider, symbol>();
 
 function refreshAccountModels(get: Get, set: Set, provider: Provider) {
   const { [provider]: _oldModels, ...providerModels } = get().providerModels;
-  set({ providerModels, usage: { ...get().usage, [provider]: null } });
+  const { [provider]: _oldQuota, ...quotas } = get().quotas;
+  set({ providerModels, quotas, usage: { ...get().usage, [provider]: null } });
   void get().loadProviderModels(provider, true);
 }
 
 /** Receipt checks under way, by session and token, so a card redrawn while one runs does not ask again. */
 const teamChatChecks = new Set<string>();
+const accountQuotaPolls = new Set<Provider>();
 
 export const useStore = create<State>((set, get) => ({
   providers: null,
@@ -1329,6 +1335,7 @@ export const useStore = create<State>((set, get) => ({
   inspections: {},
   usage: {},
   quotas: {},
+  accountUsage: {},
   records: {},
   repoInfo: {},
   odyssey: {},
@@ -1436,7 +1443,10 @@ export const useStore = create<State>((set, get) => ({
       // checks foreground ownership before starting a CLI, including for calls from the phone.
       const usageInterval = 5 * 60_000;
       const readUsage = () => {
-        for (const provider of PROVIDERS) if (provider !== "local") void get().refreshUsage(provider);
+        for (const provider of ACCOUNT_PROVIDERS) {
+          if (IS_REMOTE) void get().refreshUsage(provider);
+          else void get().refreshAccountQuotas(provider);
+        }
       };
       if (!IS_REMOTE && navigator.userAgent.includes("Windows")) {
         let nextUsagePoll = 0;
@@ -1714,11 +1724,13 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async refreshUsage(provider) {
-    // Ask each CLI for its own account usage without spending a model turn.
+    // Ask each CLI for its active account's usage without spending a model turn.
+    const activeAccount = () => get().accounts[provider]?.find((account) => account.active)?.id;
+    const requestedAccount = activeAccount();
     try {
       const quota = await api.providerQuota(provider);
       // A reading is for the account it was asked about, or it is not one.
-      if (quota) {
+      if (quota && requestedAccount === activeAccount()) {
         if (quota.provider !== provider) throw new Error("reading for another provider");
         get().noteQuota(quota);
       }
@@ -1731,17 +1743,52 @@ export const useStore = create<State>((set, get) => ({
     return get().usage[provider] ?? null;
   },
 
-  noteQuota(quota) {
-    const quotas = { ...get().quotas, [quota.provider]: quota };
-    const snapshot = usageFromQuota(quota);
-    const usage = { ...get().usage };
-    // A report with no percentages (what a Claude session says on every turn)
-    // says only "allowed": it clears a refusal recorded earlier — a turn that
-    // got an answer is the positive evidence the refusal was waiting for —
-    // but leaves a measured reading in place, so the sidebar keeps it.
-    if (snapshot) usage[quota.provider] = snapshot;
-    else if (quota.status !== "rejected" && usage[quota.provider]?.limitReached) usage[quota.provider] = null;
-    set({ quotas, usage });
+  async refreshAccountQuotas(provider) {
+    if (IS_REMOTE || accountQuotaPolls.has(provider)) return;
+    accountQuotaPolls.add(provider);
+    try {
+      if (get().accounts[provider] === undefined) await get().loadAccounts(provider);
+      const accounts = get().accounts[provider];
+      if (accounts === undefined) {
+        await get().refreshUsage(provider);
+        return;
+      }
+      // One probe at a time per provider. The host can stop starting probes if the app loses focus.
+      for (const { id } of accounts) {
+        const account = get().accounts[provider]?.find((entry) => entry.id === id);
+        if (!account?.auth?.loggedIn || account.auth.setupRequired) continue;
+        const quota = await api.providerAccountQuota(provider, id).catch(() => null);
+        const current = get().accounts[provider]?.find((entry) => entry.id === id);
+        if (quota?.provider === provider && current?.auth?.loggedIn && current.auth.account === account.auth.account) get().noteQuota(quota, id);
+      }
+    } finally {
+      accountQuotaPolls.delete(provider);
+    }
+  },
+
+  noteQuota(quota, accountId) {
+    const { provider } = quota;
+    const { accounts, accountUsage, quotas, usage } = get();
+    const activeId = accounts[provider]?.find((account) => account.active)?.id;
+    const id = accountId ?? activeId;
+    // An unlabelled reading came from the legacy active-account probe.
+    const updatesActive = accountId === undefined || (activeId !== undefined ? accountId === activeId : accountId === "default");
+    const measured = usageFromQuota(quota);
+    const merge = (previous: UsageSnapshot | null | undefined) => {
+      if (previous && previous.fetchedAtUnixMs > quota.observedAtUnixMs) return previous;
+      // An allowed report without percentages clears a refusal but keeps a measured sample.
+      return measured ?? (previous?.limitReached ? null : previous ?? null);
+    };
+
+    const knownAccount = accounts[provider]?.some((account) => account.id === id) ?? true;
+    const scoped = id !== undefined && knownAccount && !IS_REMOTE ? {
+      accountUsage: { ...accountUsage, [provider]: { ...accountUsage[provider], [id]: merge(accountUsage[provider]?.[id]) } },
+    } : {};
+    if (updatesActive && (quotas[provider]?.observedAtUnixMs ?? 0) <= quota.observedAtUnixMs) {
+      set({ ...scoped, quotas: { ...quotas, [provider]: quota }, usage: { ...usage, [provider]: merge(usage[provider]) } });
+    } else if (scoped.accountUsage) {
+      set(scoped);
+    }
   },
 
   /**
@@ -2945,7 +2992,7 @@ export const useStore = create<State>((set, get) => ({
         ...(launch?.reasoningEffort ? { reasoningEffort: launch.reasoningEffort } : {}),
         ...(launch?.resources ? { resources: launch.resources } : {}),
         ...(launch?.combo ? { combo: launch.combo } : {}),
-        ...(launch?.accountId ? { accountId: launch.accountId } : {}),
+        ...(launch?.accountId ? { accountId: launch.accountId, ...(launch.fixedAccount ? { fixedAccount: true } : {}) } : {}),
       });
       // Keep the preparation view visible through snapshot, subscription and
       // history loading. A half-attached session otherwise looks like a blank chat.
@@ -2998,7 +3045,7 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  async saveTeam(sessionId, combo) {
+  async saveTeam(sessionId, combo, accountId) {
     const session = get().sessions[sessionId];
     if (!session) return;
     // A Gemini session opened without a team has no team tools and cannot be
@@ -3015,7 +3062,7 @@ export const useStore = create<State>((set, get) => ({
       return;
     }
     try {
-      const saved = await api.delegationComboSet(session.handle, combo);
+      const saved = await (accountId ? api.delegationComboSet(session.handle, combo, accountId) : api.delegationComboSet(session.handle, combo));
       set({ teams: { ...get().teams, [sessionId]: saved } });
     } catch (error) {
       set({ error: asError(error) });
@@ -3247,6 +3294,7 @@ export const useStore = create<State>((set, get) => ({
           mode: { mode: "new" },
           provider: preset?.orchestrator.provider ?? provider,
           ...launchDefaults(get().sessionDefaults, preset?.orchestrator.provider ?? provider),
+          ...(preset?.orchestrator.accountId ? { accountId: preset.orchestrator.accountId, fixedAccount: true } : {}),
           ...(preset?.orchestrator.resources ? { resources: preset.orchestrator.resources } : {}),
           ...(preset?.orchestrator.model ? { model: preset.orchestrator.model } : {}),
           ...(preset?.orchestrator.effort ? { reasoningEffort: preset.orchestrator.effort } : {}),
@@ -3500,7 +3548,7 @@ export const useStore = create<State>((set, get) => ({
     const from = session.snapshot.provider;
     const fromAgentSessionId = session.snapshot.agentSessionId;
     const title = sessionTitle(session);
-    const team = get().teams[sessionId];
+    const team = pending.combo ?? get().teams[sessionId];
     const provider = PROVIDER_LABELS[pending.provider];
     // The model the chip shows when none was picked: the provider's default,
     // else its first. Local Models has no account default to fall back on.
@@ -3526,6 +3574,7 @@ export const useStore = create<State>((set, get) => ({
         provider: pending.provider,
         ...launchDefaults(get().sessionDefaults, pending.provider),
         ...(model ? { model } : {}),
+        ...(pending.accountId ? { accountId: pending.accountId, fixedAccount: true } : {}),
         ...(pending.resources ? { resources: pending.resources } : {}),
         ...(pending.effort ? { reasoningEffort: pending.effort } : {}),
         ...(team ? { combo: team } : {}),
@@ -3854,8 +3903,9 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async openSessionWithPreset(workspaceId, preset, message, attachments) {
-    const { provider, model, effort, resources } = preset.orchestrator;
+    const { provider, model, effort, resources, accountId } = preset.orchestrator;
     await get().openSession(workspaceId, { mode: "new" }, provider, {
+      ...(accountId ? { accountId, fixedAccount: true } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       combo: preset.combo,
@@ -3869,7 +3919,8 @@ export const useStore = create<State>((set, get) => ({
     const session = get().sessions[sessionId];
     if (!session) return "applied";
     if (switchesSession(session, preset.orchestrator, preset.combo)) return "needs_handoff";
-    await get().saveTeam(sessionId, preset.combo);
+    if (preset.orchestrator.accountId) await get().saveTeam(sessionId, preset.combo, preset.orchestrator.accountId);
+    else await get().saveTeam(sessionId, preset.combo);
     const options = asConfigOptions(session.snapshot.configOptions);
     const model = options.find((option) => option.configId === "model");
     const effort = options.find((option) => isEffortOption(option.configId));
@@ -4178,7 +4229,7 @@ export const useStore = create<State>((set, get) => ({
             next = { ...run, state: event.success ? "success" : event.cancelled ? "cancelled" : event.timedOut ? "timed_out" : "failed" };
             if (event.success) {
               void get().loadProviders();
-              if (ACCOUNT_PROVIDERS.includes(provider)) void get().loadAccounts(provider);
+              if (ACCOUNT_PROVIDERS.includes(provider)) void get().loadAccounts(provider).then(() => get().refreshAccountQuotas(provider));
             }
             break;
         }
@@ -4199,7 +4250,22 @@ export const useStore = create<State>((set, get) => ({
   async loadAccounts(provider) {
     try {
       const list = await api.accountsList(provider);
-      set({ accounts: { ...get().accounts, [provider]: list } });
+      const { accounts, accountUsage, quotas, usage } = get();
+      const previous = accounts[provider];
+      const byAccount = accountUsage[provider] ?? {};
+      const kept = Object.fromEntries(list.filter((account) => {
+        const oldIdentity = previous?.find((entry) => entry.id === account.id)?.auth?.account;
+        return !oldIdentity || !account.auth?.account || oldIdentity === account.auth.account;
+      }).map(({ id }) => [id, byAccount[id] ?? null]));
+      const oldActive = previous?.find((account) => account.active);
+      const newActive = list.find((account) => account.active);
+      const activeChanged = oldActive && (oldActive.id !== newActive?.id || !Object.hasOwn(kept, oldActive.id));
+      const { [provider]: _oldQuota, ...otherQuotas } = quotas;
+      set({
+        accounts: { ...accounts, [provider]: list },
+        accountUsage: { ...accountUsage, [provider]: kept },
+        ...(activeChanged ? { quotas: otherQuotas, usage: { ...usage, [provider]: null } } : {}),
+      });
     } catch {
       // A provider that is not installed has no accounts to list.
     }
@@ -4302,7 +4368,7 @@ export const useStore = create<State>((set, get) => ({
       const { terminal: _terminal, ...finished } = run;
       set({ signIn: { ...finished, state: "success" }, error: null });
       await get().loadProviders();
-      void get().refreshUsage("gemini");
+      void get().refreshAccountQuotas("gemini");
     } catch (error) { set({ error: asError(error) }); }
     finally {
       const current = get().signIn;

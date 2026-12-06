@@ -45,6 +45,7 @@ it("moves a Gemini session without the team tools to a new one only when there a
   const plain = useStore.getState().sessions.plain!;
   const lead = useStore.getState().sessions.lead!;
   expect(switchesSession(plain, { provider: "gemini" }, team)).toBe(true);
+  expect(switchesSession(plain, { provider: "gemini", accountId: "default", combo: team }, solo)).toBe(true);
   expect(switchesSession(plain, { provider: "gemini" }, solo)).toBe(false);
   expect(switchesSession(plain, { provider: "gemini" })).toBe(false);
   expect(switchesSession(lead, { provider: "gemini" }, team)).toBe(false);

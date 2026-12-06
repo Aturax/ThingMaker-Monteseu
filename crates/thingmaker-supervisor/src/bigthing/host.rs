@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::{
     DesktopError,
     agents::{Provider, events::QuotaSnapshot},
-    delegation::{Combo, jobs::BoxFuture},
+    delegation::{AccountKey, Combo, jobs::BoxFuture},
     supervisor::SessionActor,
 };
 
@@ -34,11 +34,18 @@ pub struct LiveSession {
     pub model: Option<String>,
 }
 
+impl LiveSession {
+    pub fn account(&self) -> AccountKey {
+        self.actor.account_id().map_or_else(|| AccountKey::default_for(self.provider), |id| AccountKey::new(self.provider, id))
+    }
+}
+
 /// A session the engine asks the host to open.
 #[derive(Debug, Clone, Default)]
 pub struct OpenSpec {
     pub workspace_id: String,
     pub provider: Provider,
+    pub account_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub resources: Option<crate::integrations::member_resources::ResourceSelection>,
@@ -107,7 +114,17 @@ pub trait EngineHost: Send + Sync {
     /// own, leading the team it is given.
     fn open(&self, spec: OpenSpec) -> BoxFuture<Result<LiveSession, DesktopError>>;
     /// The account's usage as its provider reports it, without a turn.
-    fn quota(&self, provider: Provider) -> BoxFuture<Option<QuotaSnapshot>>;
+    fn quota(&self, account: AccountKey) -> BoxFuture<Option<QuotaSnapshot>>;
+    fn active_account(&self, provider: Provider) -> AccountKey {
+        AccountKey::default_for(provider)
+    }
+    /// The account used when a parked goal has no live attachment.
+    fn recorded_account(&self, _row_id: &str, provider: Provider) -> AccountKey {
+        self.active_account(provider)
+    }
+    fn pin_account(&self, _live: &LiveSession) -> Result<(), DesktopError> { Ok(()) }
+    fn account_exists(&self, _account: &AccountKey) -> bool { true }
+    fn account_label(&self, account: &AccountKey) -> String { account.provider.label().to_string() }
     /// Paid input plus output so far, from the provider's own transcript.
     fn session_tokens(&self, session: &LiveSession) -> Option<i64>;
     /// Installs the `big-thing` skill; whether it is there.
