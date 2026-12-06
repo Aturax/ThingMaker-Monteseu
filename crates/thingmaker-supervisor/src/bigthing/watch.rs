@@ -83,13 +83,13 @@ pub enum Signal {
     Settled { handle: String, phase: TurnPhase, error: Option<String>, turn: TurnRecord },
     AgentsChanged { handle: String },
     Permission { handle: String, title: Option<String>, decision: &'static str },
-    Quota(QuotaSnapshot),
+    Quota(crate::delegation::AccountKey, QuotaSnapshot),
     Exited { handle: String },
 }
 
 pub struct Watch {
     pub handle: String,
-    pub provider: Provider,
+    pub account: crate::delegation::AccountKey,
     pub actor: SessionActor,
     state: Mutex<WatchState>,
 }
@@ -116,7 +116,8 @@ impl Watch {
             stream_tokens: 0,
             queue_busy: snapshot.as_ref().is_some_and(|snapshot| snapshot.queue.holds_next_turn()),
         };
-        let watch = Arc::new(Self { handle: handle.clone(), provider, actor: actor.clone(), state: Mutex::new(state) });
+        let account = actor.account_id().map_or_else(|| crate::delegation::AccountKey::default_for(provider), |id| crate::delegation::AccountKey::new(provider, id));
+        let watch = Arc::new(Self { handle: handle.clone(), account, actor: actor.clone(), state: Mutex::new(state) });
         let weak = Arc::downgrade(&watch);
         tokio::spawn(async move {
             while let Some(event) = subscription.recv().await {
@@ -213,7 +214,7 @@ impl Watch {
                     state.turn.tool_ids.push(id.clone());
                 }
             }
-            SessionEvent::Update(SessionUpdate::Usage(usage)) if self.provider == crate::agents::Provider::Gemini => {
+            SessionEvent::Update(SessionUpdate::Usage(usage)) if self.account.provider == crate::agents::Provider::Gemini => {
                 // Gemini reports each step's input and output tokens.
                 if let Some(used) = usage.used {
                     state.turn.stream_tokens += used as i64;
@@ -234,7 +235,7 @@ impl Watch {
                     state.exited = true;
                 }
             }
-            SessionEvent::Quota(snapshot) => return Some(Ok(Signal::Quota(snapshot.clone()))),
+            SessionEvent::Quota(snapshot) => return Some(Ok(Signal::Quota(self.account.clone(), snapshot.clone()))),
             SessionEvent::PermissionRequest { title, decision, .. } => {
                 return Some(Ok(Signal::Permission { handle: self.handle.clone(), title: title.clone(), decision }));
             }

@@ -108,6 +108,16 @@ describe("team chip", () => {
     expect(screen.getByRole("button", { name: /team: Art Fixer/ })).toBeTruthy();
   });
 
+  it("defers a lead account switch on the same provider with the new team", () => {
+    const alternate = { ...studio, orchestrator: { ...studio.orchestrator, accountId: "work" } };
+    useStore.setState({ teamPresets: [alternate] });
+    render(<TeamChip disabled={false} sessionId="s1" />);
+    fireEvent.click(screen.getByRole("button", { name: /team: / }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Art Fixer/ }));
+    expect(useStore.getState().pendingProvider.s1).toMatchObject({ provider: "claude", accountId: "work", combo: studio.combo });
+    expect(saveTeam).not.toHaveBeenCalled();
+  });
+
   it("leaves a lead on another provider for the next message", async () => {
     render(<TeamChip disabled={false} sessionId="s1" />);
     fireEvent.click(screen.getByRole("button", { name: /team: / }));

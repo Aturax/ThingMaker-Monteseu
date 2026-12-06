@@ -22,6 +22,8 @@ use thingmaker_supervisor::{
     bigthing::{Engine, EngineEvent, EngineHost, LiveSession, MoveTarget, OpenSpec, RuntimeView, TICK_INTERVAL, worktree::RunCommit},
 };
 
+use thingmaker_supervisor::delegation::AccountKey;
+
 use super::{CommandResult, storage_error};
 use crate::state::AppState;
 
@@ -80,20 +82,45 @@ impl EngineHost for HostEngine {
                 Some(session_id) => super::session::OpenRequestMode::Resume { session_id },
                 None => super::session::OpenRequestMode::New,
             };
-            let request = super::session::OpenRequest { workspace_id: spec.workspace_id, mode, fork_source: None, provider: Some(spec.provider), account_id: None, model: spec.model, resources: spec.resources, reasoning_effort: spec.effort, combo: spec.combo, side_of: None, fork_at: None };
+            let request = super::session::OpenRequest { workspace_id: spec.workspace_id, mode, fork_source: None, provider: Some(spec.provider), fixed_account: spec.account_id.is_some(), account_id: spec.account_id, model: spec.model, resources: spec.resources, reasoning_effort: spec.effort, combo: spec.combo, side_of: None, fork_at: None };
             let opened = super::session::session_open(request, app.state::<AppState>()).await?;
             host.live_by(&opened.handle.id).ok_or_else(|| DesktopError::not_ready("the session opened but is not attached"))
         })
     }
 
-    fn quota(&self, provider: Provider) -> BoxFuture<Option<QuotaSnapshot>> {
+    fn quota(&self, account: AccountKey) -> BoxFuture<Option<QuotaSnapshot>> {
         let app = self.app.clone();
         Box::pin(async move {
-            if provider == Provider::Gemini {
-                return None;
-            }
-            super::providers::provider_quota(provider, app.state::<AppState>()).await.ok().flatten()
+            if !matches!(account.provider, Provider::Claude | Provider::Codex) { return None }
+            super::providers::quota_for_account(account.provider, Some(&account.id), &app.state::<AppState>()).await.ok().flatten()
         })
+    }
+
+    fn active_account(&self, provider: Provider) -> AccountKey {
+        AccountKey::new(provider, self.state().active_account(provider))
+    }
+
+    fn recorded_account(&self, row_id: &str, provider: Provider) -> AccountKey {
+        let state = self.state();
+        AccountKey::new(provider, super::session::stored_session_account(&state, row_id).unwrap_or_else(|| state.active_account(provider)))
+    }
+
+    fn pin_account(&self, live: &LiveSession) -> Result<(), DesktopError> {
+        let state = self.state();
+        let account = live.account();
+        super::session::store_fixed_account(&state, &live.row_id, &account.id)?;
+        state.set_pinned_account(&live.handle, account.provider, &account.id);
+        Ok(())
+    }
+
+    fn account_exists(&self, account: &AccountKey) -> bool {
+        let state = self.state();
+        state.session_account_id(account.provider, Some(&account.id)).is_ok() && state.resolve_provider(account.provider).is_ok()
+    }
+
+    fn account_label(&self, account: &AccountKey) -> String {
+        let label = self.state().accounts().into_iter().find(|entry| entry.provider == account.provider && entry.id == account.id).map(|entry| entry.label);
+        label.map_or_else(|| account.provider.label().to_string(), |label| format!("{} · {label}", account.provider.label()))
     }
 
     fn session_tokens(&self, session: &LiveSession) -> Option<i64> {

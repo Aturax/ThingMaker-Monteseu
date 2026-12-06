@@ -19,12 +19,13 @@ use serde::{Deserialize, Serialize};
 use super::{
     clock,
     decide::FAILOVER_COOLDOWN_MS,
-    engine::{Engine, GoalState, Loaded, MoveTarget, PendingTurn, goal_scope},
+    engine::{Engine, GoalState, Loaded, MoveTarget, PendingTurn, coordinator_accounts, goal_scope},
     host::LiveSession,
     journal,
     usage::{USAGE_FLOOR_PERCENT, UsageSnapshot},
 };
-use crate::agents::Provider;
+use crate::agents::{Provider, accounts::DEFAULT_ACCOUNT};
+use crate::delegation::AccountKey;
 use crate::storage::odyssey::{AccountPolicy, JournalKind, Orchestrator};
 
 const COSTS_KEY: &str = "bigthingTurnCosts";
@@ -46,6 +47,8 @@ const FRESH_READING_MS: i64 = 60_000;
 pub struct TurnCost {
     pub at: i64,
     pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     /// Index of the milestone the turn worked; none for a briefing.
     #[serde(default)]
     pub milestone: Option<usize>,
@@ -128,23 +131,23 @@ impl Engine {
     }
 
     /// The 5-hour reading, taken fresh when the one in the book is old.
-    pub(crate) async fn window_reading(&self, provider: Provider) -> Option<(f64, Option<u64>)> {
+    pub(crate) async fn window_reading(&self, account: &AccountKey) -> Option<(f64, Option<u64>)> {
         let now = clock::now_ms();
-        let stale = self.usage_for(provider).is_none_or(|usage| now - usage.fetched_at_unix_ms > FRESH_READING_MS);
-        let usage = if stale { self.refresh_usage(provider).await } else { self.usage_for(provider) };
+        let stale = self.usage_for(account).is_none_or(|usage| now - usage.fetched_at_unix_ms > FRESH_READING_MS);
+        let usage = if stale { self.refresh_usage(account).await } else { self.usage_for(account) };
         usage.and_then(|usage| usage.primary).map(|window| (window.used_percent, window.reset_at_unix))
     }
 
     /// Charges a settled turn in percent of the window it ran in.
     pub(crate) async fn measure_turn(&self, goal_id: &str, pending: &PendingTurn) {
         let Some((before, reset_before)) = pending.window_at_submit else { return };
-        let Some((after, reset_after)) = self.window_reading(pending.provider).await else { return };
+        let Some((after, reset_after)) = self.window_reading(&pending.account).await else { return };
         // A different reset means the window rolled over under the turn.
         if reset_before != reset_after || after < before {
             return;
         }
         let mut costs = self.turn_costs(goal_id);
-        costs.push(TurnCost { at: clock::now_ms(), provider: pending.provider, milestone: pending.milestone, percent: after - before });
+        costs.push(TurnCost { at: clock::now_ms(), provider: pending.account.provider, account_id: Some(pending.account.id.clone()), milestone: pending.milestone, percent: after - before });
         let start = costs.len().saturating_sub(MAX_COSTS);
         let _ = self.db(|storage| storage.setting_set(COSTS_KEY, &goal_scope(goal_id), &costs[start..].to_vec()));
     }
@@ -154,12 +157,23 @@ impl Engine {
     /// Returns whether it acted instead of the prompt.
     pub(crate) async fn forecast_guard(&self, state: &mut GoalState, loaded: &Loaded, live: &LiveSession, index: usize, now: i64) -> bool {
         let goal = &loaded.goal;
-        let costs = self.turn_costs(&goal.id);
-        let usage = self.usage_for(live.provider);
+        let account = live.account();
+        let costs: Vec<_> = self.turn_costs(&goal.id).into_iter().filter(|cost| {
+            cost.provider == account.provider && cost.account_id.as_deref().unwrap_or(DEFAULT_ACCOUNT) == account.id
+        }).collect();
+        let usage = self.usage_for(&account);
         let last_milestone = loaded.journal.iter().find(|entry| entry.kind == JournalKind::Continuation).and_then(|entry| entry.milestone_id.clone());
         let starting = last_milestone.as_deref() != Some(loaded.milestones[index].id.as_str());
-        let may_move = goal.orchestrator == Orchestrator::Either && journal::last_move_at(&loaded.journal).is_none_or(|at| now - at >= FAILOVER_COOLDOWN_MS);
-        let others: Vec<Provider> = self.inner.host.usable_providers().into_iter().filter(|provider| *provider != live.provider && provider.can_lead_goal()).collect();
+        let explicit = coordinator_accounts(goal).is_some();
+        let may_move = (explicit || goal.orchestrator == Orchestrator::Either) && journal::last_move_at(&loaded.journal).is_none_or(|at| now - at >= FAILOVER_COOLDOWN_MS);
+        let others = self.alternate_accounts(goal, &account);
+        let measured_room = |account: &AccountKey| {
+            let reading = self.usage_for(account)?;
+            if !reading.allowed || super::usage::usage_verdict(Some(&reading)).is_exhausted() { return None }
+            if explicit && now - reading.fetched_at_unix_ms > 2 * super::usage::PARKED_RESAMPLE_MS { return None }
+            headroom(Some(&reading))
+        };
+        let target = |account: &AccountKey| if explicit { MoveTarget::Account { account: account.clone() } } else { MoveTarget::New { provider: account.provider } };
 
         let verdict = forecast(&costs, live.provider, usage.as_ref(), starting, now);
         let note = match &verdict {
@@ -172,15 +186,15 @@ impl Engine {
         if let Some(reason) = note {
             if may_move {
                 for other in &others {
-                    let room = headroom(self.usage_for(*other).as_ref());
+                    let room = measured_room(other);
                     let need = match verdict {
                         Forecast::TurnTooBig { need, .. } | Forecast::MilestoneWaits { need, .. } => need,
                         Forecast::Fits => 0.0,
                     };
                     if room.is_some_and(|room| room >= need) {
-                        let summary = format!("Moving to {} before the turn: {reason}", other.label());
+                        let summary = format!("Moving to {} before the turn: {reason}", self.inner.host.account_label(other));
                         self.announce(goal, &summary);
-                        if self.perform_move(state, &goal.id, MoveTarget::New { provider: *other }, Some(summary)).await.is_ok() {
+                        if self.perform_move(state, &goal.id, target(other), Some(summary)).await.is_ok() {
                             return true;
                         }
                     }
@@ -196,13 +210,13 @@ impl Engine {
         // Spread: at a milestone boundary, the account with clearly more room.
         if starting && may_move && goal.account_policy == AccountPolicy::Spread {
             let here = headroom(usage.as_ref()).unwrap_or(USAGE_FLOOR_PERCENT);
-            let best = others.iter().filter_map(|other| headroom(self.usage_for(*other).as_ref()).map(|room| (*other, room))).max_by(|a, b| a.1.total_cmp(&b.1));
+            let best = others.iter().filter_map(|other| measured_room(other).map(|room| (other, room))).max_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((other, room)) = best
                 && room >= here + SPREAD_MARGIN
             {
-                let summary = format!("Moving to {} at milestone {}: it has {} of its window left and {} has {}", other.label(), index + 1, points(room), live.provider.label(), points(here));
+                let summary = format!("Moving to {} at milestone {}: it has {} of its window left and {} has {}", self.inner.host.account_label(other), index + 1, points(room), live.provider.label(), points(here));
                 self.announce(goal, &summary);
-                if self.perform_move(state, &goal.id, MoveTarget::New { provider: other }, Some(summary)).await.is_ok() {
+                if self.perform_move(state, &goal.id, target(other), Some(summary)).await.is_ok() {
                     return true;
                 }
             }
@@ -217,7 +231,7 @@ mod tests {
     use crate::bigthing::usage::tests::{usage, window};
 
     fn cost(milestone: usize, percent: f64) -> TurnCost {
-        TurnCost { at: 0, provider: Provider::Codex, milestone: Some(milestone), percent }
+        TurnCost { at: 0, provider: Provider::Codex, account_id: None, milestone: Some(milestone), percent }
     }
 
     #[test]

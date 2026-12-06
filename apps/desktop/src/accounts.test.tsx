@@ -69,11 +69,12 @@ describe("accounts in Providers", () => {
 });
 
 describe("the model menu", () => {
-  it.each(["claude", "gemini"] as const)("switches %s account and moves the idle conversation to it", async (provider) => {
+  it.each([["claude", true], ["gemini", true], ["claude", false], ["gemini", false]] as const)("switches %s account and moves the idle conversation to it (said something: %s)", async (provider, spoken) => {
     vi.mocked(api.accountsList).mockResolvedValue([{ ...main, provider }, { ...personal, provider }]);
     const handle = { id: "s1", attachmentGeneration: "1" };
+    const cards = spoken ? [{ kind: "message", message: { role: "user" } }] : [];
     useStore.setState({
-      sessions: { s1: { handle, workspaceId: "w1", snapshot: { handle, provider, agentSessionId: "agent-1", configOptions: [] }, projection: { foreground: "idle", process: "running", cards: [] }, inFlightRequestId: null } },
+      sessions: { s1: { handle, workspaceId: "w1", snapshot: { handle, provider, agentSessionId: "agent-1", configOptions: [] }, projection: { foreground: "idle", process: "running", cards }, inFlightRequestId: null } },
       sessionOrder: ["s1"],
       records: {},
     } as never);
@@ -84,7 +85,7 @@ describe("the model menu", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Personal" }));
     await waitFor(() => expect(api.accountSetActive).toHaveBeenCalledWith(provider, "acct-1"));
     await waitFor(() => expect(api.sessionStop).toHaveBeenCalledWith(handle));
-    await waitFor(() => expect(api.sessionOpen).toHaveBeenCalledWith(expect.objectContaining({ mode: { mode: "resume", session_id: "agent-1" }, provider })));
+    await waitFor(() => expect(api.sessionOpen).toHaveBeenCalledWith(expect.objectContaining({ mode: spoken ? { mode: "resume", session_id: "agent-1" } : { mode: "new" }, provider, accountId: "acct-1" })));
   });
 });
 

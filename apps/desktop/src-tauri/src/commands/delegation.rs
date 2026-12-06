@@ -15,16 +15,16 @@ use thingmaker_supervisor::{
     acp::SessionId,
     agents::Provider,
     delegation::{
-        Combo, Delegation, JobView, WorkerLauncher, WorkerSpec,
+        AccountKey, Combo, Delegation, JobView, WorkerLauncher, WorkerSpec,
         jobs::{
-            BoxFuture, RetryPolicy,
+            BoxFuture, RetryPolicy, looks_rate_limited,
             chat::{ChatEvent, ChatView, Receipt},
         },
         orchestrator_guidance,
         socket::{DelegationSocket, RELAY_ARG, server_entry, socket_path},
     },
     storage::{settings::GLOBAL_SCOPE, workspaces::SessionOrigin},
-    supervisor::{AgentLaunch, SessionActor, SessionActorConfig, SessionEvent},
+    supervisor::{AgentLaunch, SessionActor, SessionActorConfig, SessionEvent, TurnEffect, TurnPhase},
 };
 
 use super::{CommandResult, storage_error};
@@ -209,14 +209,16 @@ pub fn prepare_orchestrator(state: &AppState, key: &str, root: PathBuf, combo: &
 }
 
 /// After the orchestrator is open: its quota reports feed the router.
-pub fn watch_orchestrator(state: &AppState, actor: &SessionActor) {
+pub fn watch_orchestrator(state: &AppState, actor: &SessionActor, account: AccountKey) {
     let Some(delegation) = state.delegation.get().cloned() else { return };
     delegation.attach_chat_lead(actor);
     let mut subscription = actor.subscribe();
     tauri::async_runtime::spawn(async move {
         while let Some(event) = subscription.recv().await {
             match &event.payload {
-                SessionEvent::Quota(snapshot) => delegation.note_quota(snapshot.clone()),
+                SessionEvent::Quota(snapshot) => delegation.note_account_quota(account.clone(), snapshot.clone()),
+                SessionEvent::Turn(TurnEffect::Settled { phase: TurnPhase::Failed, error, stop_reason, .. })
+                    if error.as_deref().or(stop_reason.as_deref()).is_some_and(looks_rate_limited) => delegation.note_account_refusal(&account),
                 SessionEvent::Exited(_) => break,
                 _ => {}
             }
@@ -258,10 +260,18 @@ struct HostLauncher {
 }
 
 impl WorkerLauncher for HostLauncher {
+    fn account(&self, orchestrator: &str, slot: &thingmaker_supervisor::delegation::WorkerSlot) -> AccountKey {
+        let state = self.app.state::<AppState>();
+        let id = slot.account_id.clone().unwrap_or_else(|| worker_account(&state, orchestrator, slot.provider));
+        AccountKey::new(slot.provider, id)
+    }
+
     fn revision(&self, orchestrator: &str, root: &std::path::Path, slot: &thingmaker_supervisor::delegation::WorkerSlot) -> CommandResult<Option<String>> {
         let state = self.app.state::<AppState>();
         let resolved = super::member_resources::resolve(&state, root, slot)?;
-        Ok(Some(revision_of(&worker_account(&state, orchestrator, slot.provider), root, resolved.as_ref())))
+        let account = self.account(orchestrator, slot);
+        let account = state.session_account_id(slot.provider, Some(&account.id))?;
+        Ok(Some(revision_of(&account, root, resolved.as_ref())))
     }
     fn launch(&self, spec: WorkerSpec) -> BoxFuture<Result<SessionActor, DesktopError>> {
         let launched = self.launch_with_revision(spec);
@@ -278,7 +288,7 @@ impl WorkerLauncher for HostLauncher {
                 .ok_or_else(|| DesktopError::not_ready("the orchestrator's workspace is gone"))?;
             let record = super::workspace::ensure_trusted(&state, record)?;
             let reserved = SessionId::reserve();
-            let account = worker_account(&state, &spec.orchestrator, spec.slot.provider);
+            let account = spec.account.id.clone();
             let (target, mut launch) = super::session::build_launch_for_account(&state, &record, spec.slot.provider, spec.slot.model.clone(), spec.slot.effort.clone(), spec.resume.clone(), reserved.clone(), &account)?;
             // Resolved once: the revision recorded is the one this launch used.
             let resolved = super::member_resources::resolve(&state, &spec.root, &spec.slot)?;
@@ -324,9 +334,9 @@ impl WorkerLauncher for HostLauncher {
             if spec.resume.is_some() {
                 state.with_storage(|s| s.session_set_archive(&row.id, thingmaker_supervisor::storage::workspaces::ArchiveState::Active)).map_err(storage_error)?;
             }
-            // Opened on its leader's pinned account: the worker's own
-            // conversation is reopened on it too.
-            if state.pinned_account(&spec.orchestrator).is_some_and(|(provider, _)| provider == spec.slot.provider) {
+            if spec.slot.account_id.is_some() {
+                super::session::store_fixed_account(&state, &row.id, &account)?;
+            } else if state.pinned_account(&spec.orchestrator).is_some_and(|(provider, _)| provider == spec.slot.provider) {
                 state.with_storage(|s| s.setting_set(thingmaker_supervisor::storage::workspaces::SESSION_ACCOUNT, &row.id, &account)).map_err(storage_error)?;
             }
             if spec.slot.provider == Provider::Local && let Some(model) = &spec.slot.model {
@@ -343,6 +353,18 @@ impl WorkerLauncher for HostLauncher {
             state.insert_actor(actor.handle().id.clone(), recorded, actor.clone(), spec.root.clone());
             state.set_actor_model(&actor.handle().id, spec.slot.model.as_deref());
             Ok((actor, Some(revision)))
+        })
+    }
+
+    /// The same reading the sidebar shows, taken now for the team list. It
+    /// comes back empty while ThingMaker is not the window in front, which
+    /// every quota probe here waits for.
+    fn read_quota(&self, account: &AccountKey) -> BoxFuture<Result<Option<thingmaker_supervisor::agents::events::QuotaSnapshot>, String>> {
+        let app = self.app.clone();
+        let account = account.clone();
+        Box::pin(async move {
+            let state = app.state::<AppState>();
+            super::providers::quota_for_account(account.provider, Some(&account.id), &state).await.map_err(|error| error.to_string())
         })
     }
 
@@ -392,17 +414,31 @@ pub fn delegation_combo_get(handle: SessionHandle, state: State<'_, AppState>) -
 pub struct ComboSetRequest {
     pub handle: SessionHandle,
     pub combo: Combo,
+    pub account_id: Option<String>,
 }
 
 /// Changes a live session's team; the next `delegate` uses it. Kept for the
 /// session's next attachment too.
 #[tauri::command]
-pub fn delegation_combo_set(request: ComboSetRequest, state: State<'_, AppState>) -> CommandResult<Combo> {
+pub async fn delegation_combo_set(request: ComboSetRequest, state: State<'_, AppState>) -> CommandResult<Combo> {
     if request.combo.workers.len() > 16 {
         return Err(DesktopError::io("a team has at most 16 workers"));
     }
-    let combo = delegation(&state)?.set_combo(&request.handle.id, request.combo)?;
-    if let Some(row) = row_id(&state, &request.handle) {
+    let delegation = delegation(&state)?;
+    let row = row_id(&state, &request.handle);
+    if let Some(account) = request.account_id.as_deref() {
+        let actor = super::session::actor_for(&state, &request.handle)?;
+        let snapshot = actor.snapshot().await?;
+        let account = state.session_account_id(snapshot.provider, Some(account))?;
+        if snapshot.account_id.as_deref() != Some(account.as_str()) {
+            return Err(DesktopError::not_ready("Open a new session to use the assigned team account."));
+        }
+        let row = row.as_deref().ok_or_else(|| DesktopError::not_ready("This session has no desktop record."))?;
+        super::session::store_fixed_account(&state, row, &account)?;
+        state.set_pinned_account(&request.handle.id, snapshot.provider, &account);
+    }
+    let combo = delegation.set_combo(&request.handle.id, request.combo)?;
+    if let Some(row) = row {
         state.with_storage(|s| s.setting_set(COMBO_KEY, &session_scope(&row), &combo)).map_err(storage_error)?;
     }
     Ok(combo)
@@ -463,7 +499,7 @@ pub async fn delegation_job_cancel(request: JobCancelRequest, state: State<'_, A
 /// Whether a provider is spent as far as the router knows, for the picker.
 #[tauri::command]
 pub fn delegation_quota(provider: Provider, state: State<'_, AppState>) -> CommandResult<Option<thingmaker_supervisor::agents::events::QuotaSnapshot>> {
-    Ok(delegation(&state)?.quota(provider))
+    Ok(delegation(&state)?.quota(&AccountKey::new(provider, state.active_account(provider))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -554,7 +590,7 @@ mod leader_tests {
     };
 
     fn helper() -> Combo {
-        Combo { workers: vec![WorkerSlot { name: "helper".into(), provider: Provider::Codex, model: None, effort: None, capabilities: Vec::new(), note: None, prompt: None, resources: None }], ..Default::default() }
+        Combo { workers: vec![WorkerSlot { name: "helper".into(), provider: Provider::Codex, account_id: None, model: None, effort: None, capabilities: Vec::new(), note: None, prompt: None, resources: None }], ..Default::default() }
     }
 
     #[test]

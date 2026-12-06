@@ -177,7 +177,7 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
 async fn call_tool(delegation: &Delegation, session: &str, name: &str, arguments: &Value) -> Value {
     let string = |key: &str| arguments.get(key).and_then(Value::as_str).map(str::to_string);
     match name {
-        "list_workers" => match delegation.list_workers(session) {
+        "list_workers" => match delegation.list_workers(session).await {
             Ok(value) => text_result(&value, false),
             Err(error) => error_result(&error),
         },

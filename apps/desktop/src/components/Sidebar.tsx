@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { IS_REMOTE } from "../remote/mode";
 import { PhoneAppSettings } from "../remote/PhoneAppSettings";
-import type { Provider, QuickChat } from "@thingmaker/contracts";
+import type { Provider, QuickChat, UsageSnapshot } from "@thingmaker/contracts";
 import { PROVIDERS, PROVIDER_LABELS } from "@thingmaker/contracts";
 import { useStore, sessionTitle, basenameOf as basename, isWorkerIn } from "../store";
 import { api } from "../ipc";
@@ -9,6 +9,7 @@ import { ProviderBadge } from "./ProviderMark";
 import { NavArrows } from "./TopBar";
 import { pairWindows, UsageMeter, type WindowPair } from "./UsageMeter";
 import { ProviderLogo } from "./ProviderLogo";
+import { accountName } from "./ProviderAccounts";
 import { WipeDialog } from "./WipeDialog";
 import { RenameFolderDialog } from "./RenameFolderDialog";
 import { t } from "../i18n";
@@ -647,6 +648,64 @@ function HomeButton() {
   );
 }
 
+function SidebarQuotaWindows({ snapshot, provider }: { snapshot: UsageSnapshot; provider?: Provider }) {
+  const pairs: WindowPair[] = snapshot.windows
+    ? pairWindows(snapshot.windows)
+    : [{ ...(snapshot.primary ? { short: snapshot.primary } : {}), ...(snapshot.secondary ? { long: snapshot.secondary } : {}) }];
+  return pairs.map((pair, row) => (
+    <div className="sidebar-meter-row" key={row}>
+      {provider && <span className={`sidebar-meter-name ${snapshot.limitReached ? "sidebar-meter-limit" : ""}`}>{row === 0 && <ProviderLogo provider={provider} size={16} />}</span>}
+      {pair.short
+        ? <UsageMeter usage={pair.short} fetchedAtUnixMs={snapshot.fetchedAtUnixMs} {...(pair.group ? { shortName: `${pair.group} · 5h` } : {})} />
+        : <span className="sidebar-meter-group">{pair.group}</span>}
+      {pair.long ? <UsageMeter usage={pair.long} fetchedAtUnixMs={snapshot.fetchedAtUnixMs} {...(pair.group ? { shortName: "7d" } : {})} /> : <span />}
+    </div>
+  ));
+}
+
+function SidebarQuotaMeters() {
+  const accounts = useStore((s) => s.accounts);
+  const accountUsage = useStore((s) => s.accountUsage);
+  const usage = useStore((s) => s.usage);
+  const groups = PROVIDERS.flatMap((provider) => {
+    const profiles = IS_REMOTE ? undefined : accounts[provider];
+    if (profiles === undefined) {
+      const snapshot = usage[provider];
+      if (!snapshot?.primary) return [];
+      const title = t("{provider}, account-wide. Details in a session's Context tab.", { provider: `${PROVIDER_LABELS[provider]}${snapshot.planType ? ` (${snapshot.planType})` : ""}` });
+      return [(
+        <div className="sidebar-meters" key={provider} title={title}>
+          <SidebarQuotaWindows provider={provider} snapshot={snapshot} />
+        </div>
+      )];
+    }
+    return profiles.flatMap((account) => {
+      const snapshot = accountUsage[provider]?.[account.id] ?? (account.active ? usage[provider] : undefined);
+      if (account.isDefault && !account.auth && !snapshot) return [];
+      const label = accountName(account);
+      const signedOut = account.auth?.loggedIn === false || account.auth?.setupRequired === true;
+      const measured = Boolean(snapshot?.primary || snapshot?.secondary || snapshot?.windows?.length);
+      const state = signedOut ? t("Not signed in") : snapshot?.limitReached ? t("limit reached") : null;
+      const status = state ? `${state}${signedOut && measured ? ` · ${t("Last reading")}` : ""}` : measured ? null : t("Quota unavailable");
+      const title = `${PROVIDER_LABELS[provider]} · ${label}${snapshot?.planType ? ` (${snapshot.planType})` : ""}${status ? ` · ${status}` : ""}`;
+      return [(
+        <section aria-label={title} className="sidebar-account-usage" key={`${provider}/${account.id}`}>
+          <div className={`sidebar-account-name ${snapshot?.limitReached ? "sidebar-meter-limit" : ""}`} title={title}>
+            <ProviderLogo provider={provider} size={16} />
+            <strong>{label}</strong>
+            {status && <span className="sidebar-account-status">{status}</span>}
+            {account.active && <span className="sidebar-account-active">{t("Active")}</span>}
+          </div>
+          {measured && snapshot && (
+            <div className="sidebar-meters sidebar-account-meters"><SidebarQuotaWindows snapshot={snapshot} /></div>
+          )}
+        </section>
+      )];
+    });
+  });
+  return groups.length > 0 ? <div aria-label={t("Account quotas")} className="sidebar-quotas small muted" role="region">{groups}</div> : null;
+}
+
 export function Sidebar() {
   const workspaces = useStore((s) => s.workspaces);
   const inspections = useStore((s) => s.inspections);
@@ -677,7 +736,6 @@ export function Sidebar() {
   const unseenUpdate = updateKeys.split(" ").some((key) => key && !seenUpdates.includes(key));
   const loadSettings = useStore((s) => s.loadSettings);
   const providers = useStore((s) => s.providers);
-  const usage = useStore((s) => s.usage);
   useEffect(() => {
     if (view.kind !== "signin" || !unseenUpdate) return;
     const seen = updateKeys.split(" ").filter(Boolean);
@@ -1298,25 +1356,7 @@ export function Sidebar() {
       )}
 
       <div className="sidebar-footer">
-        {PROVIDERS.some((provider) => usage[provider]?.primary) && <div className="sidebar-meters small muted">
-          {PROVIDERS.map((provider) => {
-            const snapshot = usage[provider];
-            if (!snapshot?.primary) return null;
-            const title = t("{provider}, account-wide. Details in a session's Context tab.", { provider: `${PROVIDER_LABELS[provider]}${snapshot.planType ? ` (${snapshot.planType})` : ""}` });
-            const pairs: WindowPair[] = snapshot.windows
-              ? pairWindows(snapshot.windows)
-              : [{ short: snapshot.primary, ...(snapshot.secondary ? { long: snapshot.secondary } : {}) }];
-            return pairs.map((pair, row) => (
-              <div className="sidebar-meter-row" key={`${provider}-${row}`} title={snapshot.limitReached ? `${title} · ${t("limit reached")}` : title}>
-                <span className={`sidebar-meter-name ${snapshot.limitReached ? "sidebar-meter-limit" : ""}`}>{row === 0 && <ProviderLogo provider={provider} size={16} />}</span>
-                {pair.short
-                  ? <UsageMeter usage={pair.short} fetchedAtUnixMs={snapshot.fetchedAtUnixMs} {...(pair.group ? { shortName: `${pair.group} · 5h` } : {})} />
-                  : <span className="sidebar-meter-group">{pair.group}</span>}
-                {pair.long ? <UsageMeter usage={pair.long} fetchedAtUnixMs={snapshot.fetchedAtUnixMs} {...(pair.group ? { shortName: "7d" } : {})} /> : <span />}
-              </div>
-            ));
-          })}
-        </div>}
+        <SidebarQuotaMeters />
         {IS_REMOTE && <PhoneAppSettings />}
         <div className="row remote-hidden">
           <button

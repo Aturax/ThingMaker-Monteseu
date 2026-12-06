@@ -5,8 +5,10 @@
  * memory. All of it reads the record; actions go to the engine.
  */
 import { Fragment, useCallback, useEffect, useState, type ReactNode } from "react";
-import { PROVIDER_LABELS, type AccountPolicy, type Dispatch, type GoalEdit, type MemoryEntry, type MemoryKind, type OdysseyView, type Provider, type RunCommit } from "@thingmaker/contracts";
+import { PROVIDER_LABELS, type AccountPolicy, type CoordinatorAccount, type CoordinatorAccounts, type Dispatch, type GoalEdit, type GoalTeam, type MemoryEntry, type MemoryKind, type OdysseyView, type Provider, type RunCommit } from "@thingmaker/contracts";
 import { api } from "../ipc";
+import { IS_REMOTE } from "../remote/mode";
+import { accountName } from "./ProviderAccounts";
 import { useStore } from "../store";
 import { t } from "../i18n";
 
@@ -48,12 +50,73 @@ const KIND_LABEL: Record<MemoryKind, string> = {
   warning: t("warning"),
 };
 
+function accountValue(account: CoordinatorAccount) { return `${account.provider}/${account.id}`; }
+
+export function coordinatorAccounts(team: GoalTeam | undefined): CoordinatorAccounts {
+  if (team?.coordinatorAccounts) return team.coordinatorAccounts;
+  const lead = team?.orchestrator;
+  return { primary: lead?.provider && lead.accountId ? { provider: lead.provider, id: lead.accountId } : null, backups: [] };
+}
+
+function CoordinatorAccountOptions({ view, onEdit }: { view: OdysseyView; onEdit: (edit: GoalEdit) => void }) {
+  const accounts = useStore((state) => state.accounts);
+  const loadAccounts = useStore((state) => state.loadAccounts);
+  const policy = coordinatorAccounts(view.goal.team);
+  useEffect(() => {
+    if (IS_REMOTE) return;
+    for (const provider of ["claude", "codex"] as const) if (accounts[provider] === undefined) void loadAccounts(provider);
+  }, [accounts, loadAccounts]);
+  if (IS_REMOTE) return null;
+  const options = (["claude", "codex"] as const).flatMap((provider) => (accounts[provider] ?? []).filter((account) => account.auth?.loggedIn === true && !account.auth.setupRequired).map((account) => ({
+    account: { provider, id: account.id }, label: `${PROVIDER_LABELS[provider]} \u00b7 ${accountName(account)}`,
+  })));
+  const current = policy.primary ? accountValue(policy.primary) : "";
+  const missing = current && !options.some(({ account }) => accountValue(account) === current);
+  const backups = new Set(policy.backups.map(accountValue));
+  const backupOptions = [...options, ...policy.backups.filter((backup) => !options.some(({ account }) => accountValue(account) === accountValue(backup))).map((account) => ({
+    account, label: `${PROVIDER_LABELS[account.provider]} \u00b7 ${t("Assigned account unavailable")}`,
+  }))];
+  return (
+    <>
+      <label className="odyssey-field">
+        <span className="small">{t("Coordinator account")}</span>
+        <select className="select" value={current} onChange={(event) => {
+          const value = event.target.value;
+          const primary = options.find(({ account }) => accountValue(account) === value)?.account ?? null;
+          onEdit({ coordinatorAccounts: { primary, backups: primary ? policy.backups.filter((backup) => accountValue(backup) !== value) : [] } });
+        }}>
+          <option value="">{t("Use the provider setting")}</option>
+          {missing && <option disabled value={current}>{t("Assigned account unavailable")}</option>}
+          {options.map(({ account, label }) => <option key={accountValue(account)} value={accountValue(account)}>{label}</option>)}
+        </select>
+      </label>
+      {policy.primary && backupOptions.some(({ account }) => accountValue(account) !== current) && (
+        <fieldset className="odyssey-field odyssey-account-backups">
+          <legend className="small">{t("Coordinator backup accounts")}</legend>
+          {backupOptions.filter(({ account }) => accountValue(account) !== current).map(({ account, label }) => {
+            const value = accountValue(account);
+            return (
+              <label className="odyssey-toggle" key={value}>
+                <input type="checkbox" checked={backups.has(value)} onChange={(event) => onEdit({ coordinatorAccounts: {
+                  ...policy, backups: event.target.checked ? [...policy.backups, account] : policy.backups.filter((backup) => accountValue(backup) !== value),
+                } })} />
+                <span className="small">{label}</span>
+              </label>
+            );
+          })}
+        </fieldset>
+      )}
+    </>
+  );
+}
+
 /** Settings rows for the engine's options. */
 export function RunOptions({ view, onEdit }: { view: OdysseyView; onEdit: (edit: GoalEdit) => void }) {
   const { goal } = view;
   const dispatch = goal.dispatch ?? "agent";
   const policy = goal.accountPolicy ?? "drain";
   const isolated = !!goal.worktreePath;
+  const explicitAccounts = coordinatorAccounts(goal.team).primary !== null;
   return (
     <>
       <label className="odyssey-field">
@@ -73,6 +136,7 @@ export function RunOptions({ view, onEdit }: { view: OdysseyView; onEdit: (edit:
           <span className="small">{t("Review every finished task on another provider before it counts as done")}</span>
         </label>
       )}
+      <CoordinatorAccountOptions onEdit={onEdit} view={view} />
       <label className="odyssey-field">
         <span className="small">{t("How it spends the accounts")}</span>
         <select aria-label={t("How it spends the accounts")} className="select" onChange={(event) => onEdit({ accountPolicy: event.target.value as AccountPolicy })} value={policy}>
@@ -83,7 +147,7 @@ export function RunOptions({ view, onEdit }: { view: OdysseyView; onEdit: (edit:
           ))}
         </select>
         <span className="small muted">
-          {POLICY_HINT[policy]} {t("Either way, a turn the forecast says would not fit is moved or held until the reset before it is sent.")}
+          {explicitAccounts && policy === "spread" ? t("At a milestone boundary, Big Thing can move to a selected account with clearly more quota.") : POLICY_HINT[policy]} {t("Either way, a turn the forecast says would not fit is moved or held until the reset before it is sent.")}
         </span>
       </label>
       <label className="odyssey-toggle">

@@ -401,6 +401,7 @@ enum Internal {
 #[derive(Clone)]
 pub struct SessionActor {
     handle: SessionHandle,
+    account_id: Option<String>,
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<Arc<EventEnvelope>>,
     /// Ollama endpoint and exact served name, retained until explicit stop.
@@ -426,6 +427,7 @@ impl SessionActor {
         {
             options.native_acp = true;
         }
+        let account_id = config.account_id.clone();
         let launch = config.launch.clone();
         let session_id = launch.session_id();
         let mut environment = config.environment.clone();
@@ -512,6 +514,7 @@ impl SessionActor {
         match ready_rx.await {
             Ok(Ok(())) => Ok(SessionActor {
                 handle,
+                account_id,
                 commands: commands_tx,
                 events: events_tx,
                 local_model,
@@ -519,6 +522,10 @@ impl SessionActor {
             Ok(Err(error)) => Err(error),
             Err(_) => Err(DesktopError::not_ready("session actor stopped during startup")),
         }
+    }
+
+    pub fn account_id(&self) -> Option<&str> {
+        self.account_id.as_deref()
     }
 
     pub fn handle(&self) -> &SessionHandle {

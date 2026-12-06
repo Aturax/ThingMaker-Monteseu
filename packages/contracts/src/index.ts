@@ -659,6 +659,7 @@ export const WORKER_CAPABILITIES = ["code", "image", "fast", "review", "research
 
 /** One worker an orchestrator may delegate to. */
 export type WorkerSlot = {
+  accountId?: string;
   /** Unique within the team; what the orchestrator names it by. */
   name: string;
   provider: Provider;
@@ -728,7 +729,7 @@ export function withAgentChat(combo: Combo, agentChat: AgentChat): Combo {
 export const EMPTY_COMBO: Combo = { workers: [], nativeSubagents: false };
 
 /** Who leads a team: a provider, and optionally its model and effort. */
-export type OrchestratorChoice = { resources?: MemberResourceSelection; provider: Provider; model?: string; effort?: string; wanted?: WantedResources };
+export type OrchestratorChoice = { accountId?: string; resources?: MemberResourceSelection; provider: Provider; model?: string; effort?: string; wanted?: WantedResources };
 
 /** A saved team: an orchestrator and its workers, ready to start a session with or apply to one. */
 export type TeamPreset = {
@@ -1134,6 +1135,7 @@ export type OdysseyRecord = {
   baseRef?: string;
   /** Stay on one account until it is spent, or spread across them. */
   accountPolicy?: AccountPolicy;
+  coordinatorAccounts?: CoordinatorAccounts;
   /** The team the run started with, from a preset. */
   team?: GoalTeam;
   createdAt: number;
@@ -1143,7 +1145,9 @@ export type OdysseyRecord = {
 export type Dispatch = "agent" | "runner";
 export type AccountPolicy = "drain" | "spread";
 /** The orchestrator and workers a goal runs with. */
-export type GoalTeam = { orchestrator?: { provider?: Provider; model?: string; effort?: string }; combo?: Combo };
+export type CoordinatorAccount = { provider: Provider; id: string };
+export type CoordinatorAccounts = { primary: CoordinatorAccount | null; backups: CoordinatorAccount[] };
+export type GoalTeam = { orchestrator?: { provider?: Provider; accountId?: string; model?: string; effort?: string }; combo?: Combo; coordinatorAccounts?: CoordinatorAccounts };
 
 export type OdysseyStep = {
   id: string;
@@ -1336,6 +1340,7 @@ export type GoalEdit = {
   reviewTasks?: boolean;
   isolate?: boolean;
   accountPolicy?: AccountPolicy;
+  coordinatorAccounts?: CoordinatorAccounts;
   /** `null` clears it. */
   team?: GoalTeam | null;
 };
@@ -2243,6 +2248,7 @@ export const COMMANDS = {
   providerLoginCancel: "provider_login_cancel",
   providerModels: "provider_models",
   providerQuota: "provider_quota",
+  providerAccountQuota: "provider_account_quota",
   providerLogout: "provider_logout",
   delegationComboGet: "delegation_combo_get",
   delegationComboSet: "delegation_combo_set",

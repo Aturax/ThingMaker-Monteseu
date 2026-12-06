@@ -3,6 +3,7 @@
 //! Codex mocks) opened through a launcher like the host's.
 
 use std::{
+    collections::HashMap,
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -14,7 +15,7 @@ use thingmaker_supervisor::{
     acp::LaunchTarget,
     agents::{PermissionStance, Provider, claude::launch::ClaudeLaunchOptions, codex::CodexLaunchOptions},
     delegation::{
-        AgentChat, Combo, Delegation, JobStatus, JobView, WorkerLauncher, WorkerSlot, WorkerSpec,
+        AccountKey, AgentChat, Combo, Delegation, JobStatus, JobView, WorkerLauncher, WorkerSlot, WorkerSpec,
         jobs::{BoxFuture, DelegateArgs, RetryPolicy},
         socket::{DelegationSocket, relay_to},
     },
@@ -106,6 +107,7 @@ impl WorkerLauncher for MockLauncher {
         let actors = self.actors.clone();
         Box::pin(async move {
             let mut config = SessionActorConfig::new(target, launch);
+            config.account_id = Some(spec.account.id);
             config.timeouts.turn = Duration::from_secs(10);
             config.timeouts.control = Duration::from_secs(5);
             config.timeouts.shutdown = Duration::from_secs(5);
@@ -127,8 +129,8 @@ impl WorkerLauncher for MockLauncher {
 fn team() -> Combo {
     Combo {
         workers: vec![
-            WorkerSlot { name: "luna".into(), provider: Provider::Codex, model: Some("gpt-6-luna".into()), effort: Some("low".into()), capabilities: vec!["image".into(), "fast".into(), "code".into()], note: Some("images and quick edits".into()), prompt: None, resources: None },
-            WorkerSlot { name: "sonnet".into(), provider: Provider::Claude, model: Some("sonnet".into()), effort: None, capabilities: vec!["code".into(), "review".into()], note: None, prompt: None, resources: None },
+            WorkerSlot { name: "luna".into(), provider: Provider::Codex, account_id: None, model: Some("gpt-6-luna".into()), effort: Some("low".into()), capabilities: vec!["image".into(), "fast".into(), "code".into()], note: Some("images and quick edits".into()), prompt: None, resources: None },
+            WorkerSlot { name: "sonnet".into(), provider: Provider::Claude, account_id: None, model: Some("sonnet".into()), effort: None, capabilities: vec!["code".into(), "review".into()], note: None, prompt: None, resources: None },
         ],
         native_subagents: false,
         ..Default::default()
@@ -300,8 +302,8 @@ async fn a_spent_worker_hands_its_job_to_one_with_room() {
     assert_eq!(job.worker, "sonnet", "moved to the worker with the same capability");
     assert!(job.rerouted_from.as_deref().unwrap().starts_with("luna (Codex refused"), "{:?}", job.rerouted_from);
     assert_eq!(launcher.released.lock().unwrap().len(), 1, "the refused worker was stopped");
-    assert!(delegation.is_spent(Provider::Codex), "the refusal counts as a spent account");
-    let workers = delegation.list_workers("cx-o").unwrap();
+    assert!(delegation.is_spent(&AccountKey::new(Provider::Codex, "default")), "the refusal counts as a spent account");
+    let workers = delegation.list_workers("cx-o").await.unwrap();
     assert!(workers["workers"][0]["availability"].as_str().unwrap().starts_with("out of quota"));
 
     // With Codex spent, a new image task waits for it rather than failing…
@@ -319,7 +321,7 @@ async fn a_spent_worker_hands_its_job_to_one_with_room() {
     let mut combo = team();
     combo.workers.retain(|worker| worker.provider == Provider::Claude);
     delegation.set_combo("cx-o", combo).unwrap();
-    assert_eq!(delegation.list_workers("cx-o").unwrap()["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(delegation.list_workers("cx-o").await.unwrap()["workers"].as_array().unwrap().len(), 1);
     delegation.release("cx-o").await;
 }
 
@@ -428,8 +430,29 @@ async fn an_overloaded_server_is_waited_out_and_the_task_sent_again() {
     let done = delegation.await_jobs("cx-o", std::slice::from_ref(&job.id), Duration::from_secs(30), false).await.unwrap();
     assert_eq!(done[0].status, JobStatus::Succeeded, "{:?}", done[0]);
     assert!(changes.lock().unwrap().iter().any(|view| view.status == JobStatus::Waiting && view.waiting_reason.as_deref().is_some_and(|reason| reason.contains("temporary error"))));
-    assert!(!delegation.is_spent(Provider::Codex), "an overloaded server is not a spent account");
+    assert!(!delegation.is_spent(&AccountKey::new(Provider::Codex, "default")), "an overloaded server is not a spent account");
     delegation.release("cx-o").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_lead_limit_only_blocks_workers_on_the_same_account() {
+    let Some((delegation, launcher, _)) = service(&[]) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut team = team();
+    team.workers[1].account_id = Some("account-b".into());
+    team.workers[1].capabilities = vec!["review".into()];
+    let mut same_as_lead = team.workers[1].clone();
+    same_as_lead.name = "same-as-lead".into();
+    same_as_lead.account_id = Some("account-a".into());
+    team.workers.push(same_as_lead);
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), team);
+    delegation.note_account_refusal(&AccountKey::new(Provider::Claude, "account-a"));
+    let job = delegation.delegate("lead", DelegateArgs { task: "Review the patch".into(), worker: Some("same-as-lead".into()), ..Default::default() }).unwrap();
+    let done = delegation.await_jobs("lead", std::slice::from_ref(&job.id), Duration::from_secs(30), false).await.unwrap();
+    assert_eq!(done[0].status, JobStatus::Succeeded);
+    assert_eq!(done[0].worker, "sonnet");
+    assert_eq!(launcher.launched.lock().unwrap()[0].account.id, "account-b");
+    delegation.release("lead").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -439,7 +462,7 @@ async fn a_job_for_a_spent_account_is_queued_until_it_resets_then_runs() {
     let dir = tempfile::tempdir().unwrap();
     delegation.register("cx-o", Provider::Claude, dir.path().to_path_buf(), team());
     let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
-    delegation.note_quota(thingmaker_supervisor::agents::events::QuotaSnapshot {
+    delegation.note_account_quota(AccountKey::new(Provider::Codex, "default"), thingmaker_supervisor::agents::events::QuotaSnapshot {
         provider: Provider::Codex,
         status: thingmaker_supervisor::agents::events::QuotaStatus::Rejected,
         windows: vec![thingmaker_supervisor::agents::events::QuotaWindow { kind: "primary".into(), used_percent: Some(100.0), window_minutes: Some(300), resets_at: Some(now / 1000 + 2) }],
@@ -511,7 +534,7 @@ async fn a_free_worker_takes_the_next_job_and_closes_once_idle() {
 async fn local_jobs_take_turns_on_the_one_gpu() {
     let Some((delegation, launcher, _)) = service(&[]) else { return };
     let dir = tempfile::tempdir().unwrap();
-    let slot = |name: &str| WorkerSlot { name: name.into(), provider: Provider::Local, model: Some("@agent/qwen3:8b".into()), effort: None, capabilities: vec!["code".into()], note: None, prompt: None, resources: None };
+    let slot = |name: &str| WorkerSlot { name: name.into(), provider: Provider::Local, account_id: None, model: Some("@agent/qwen3:8b".into()), effort: None, capabilities: vec!["code".into()], note: None, prompt: None, resources: None };
     delegation.register("lm-o", Provider::Local, dir.path().to_path_buf(), Combo { workers: vec![slot("first"), slot("second")], native_subagents: false, ..Default::default() });
     let task = |worker: &str| serde_json::from_value::<thingmaker_supervisor::delegation::jobs::DelegateArgs>(json!({ "task": "tidy the notes", "worker": worker })).unwrap();
     let one = delegation.delegate("lm-o", task("first")).unwrap();
@@ -615,7 +638,7 @@ async fn a_job_a_chat_message_started_takes_none_of_the_orchestrators_slots() {
     until(|| service.jobs("lead").iter().any(|job| job.chat && job.status == JobStatus::Running)).await;
 
     // The worker is answering, and the orchestrator neither counts nor awaits it.
-    assert_eq!(service.list_workers("lead").unwrap()["runningJobs"], 0);
+    assert_eq!(service.list_workers("lead").await.unwrap()["runningJobs"], 0);
     let started = std::time::Instant::now();
     assert!(service.await_jobs("lead", &[], Duration::from_secs(20), false).await.unwrap().is_empty());
     assert!(started.elapsed() < Duration::from_secs(1), "nothing of its own to wait for");
@@ -681,7 +704,7 @@ async fn a_local_member_is_left_out_of_the_chat_unless_the_team_lets_it_in() {
     let Some((service, launcher, _)) = service(&[]) else { return };
     let dir = tempfile::tempdir().unwrap();
     let mut combo = team();
-    combo.workers.push(WorkerSlot { name: "qwen".into(), provider: Provider::Local, model: Some("@agent/qwen3:8b".into()), effort: None, capabilities: vec!["code".into()], note: None, prompt: None, resources: None });
+    combo.workers.push(WorkerSlot { name: "qwen".into(), provider: Provider::Local, account_id: None, model: Some("@agent/qwen3:8b".into()), effort: None, capabilities: vec!["code".into()], note: None, prompt: None, resources: None });
     let token = service.register("lead", Provider::Claude, dir.path().into(), combo.clone());
     let lead = service.caller_for_token(&token).unwrap();
     let job = service.delegate("lead", DelegateArgs { task: "Tidy the notes".into(), worker: Some("qwen".into()), ..Default::default() }).unwrap();
@@ -843,7 +866,7 @@ async fn a_gemini_member_has_one_way_into_the_chat_and_the_teams_setting_decides
     let Some((service, launcher, _)) = service(&[]) else { return };
     let dir = tempfile::tempdir().unwrap();
     let mut combo = team();
-    combo.workers.push(WorkerSlot { name: "flash".into(), provider: Provider::Gemini, model: None, effort: None, capabilities: vec!["code".into()], note: None, prompt: None, resources: None });
+    combo.workers.push(WorkerSlot { name: "flash".into(), provider: Provider::Gemini, account_id: None, model: None, effort: None, capabilities: vec!["code".into()], note: None, prompt: None, resources: None });
     // Gemini leads this team, which it does on native ACP with the team
     // server: it has the tools, like any other leader.
     let token = service.register("lead", Provider::Gemini, dir.path().into(), combo.clone());
@@ -947,4 +970,67 @@ async fn a_message_is_written_as_the_senders_with_a_receipt_kept_before_it_goes(
         }
         service.release("lead").await;
     }
+}
+
+/// Opens nobody; it only answers what a provider would say about each
+/// account's quota, the way the host reads it for the team list.
+struct ReadingLauncher {
+    readings: HashMap<Provider, thingmaker_supervisor::agents::events::QuotaSnapshot>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl WorkerLauncher for ReadingLauncher {
+    fn launch(&self, _spec: WorkerSpec) -> BoxFuture<Result<SessionActor, DesktopError>> {
+        Box::pin(async { Err(DesktopError::not_ready("this test opens no worker")) })
+    }
+
+    fn released(&self, _worker_handle: &str) {}
+
+    fn read_quota(&self, account: &AccountKey) -> BoxFuture<Result<Option<thingmaker_supervisor::agents::events::QuotaSnapshot>, String>> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let reading = self.readings.get(&account.provider).cloned();
+        Box::pin(async move { Ok(reading) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_team_list_reads_a_spent_account_before_any_job_has_run_there() {
+    use thingmaker_supervisor::agents::events::{QuotaSnapshot, QuotaStatus, QuotaWindow};
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    let resets_at = now / 1000 + 3 * 3600;
+    // Claude says it is spent; Codex cannot be read right now.
+    let spent = QuotaSnapshot {
+        provider: Provider::Claude,
+        status: QuotaStatus::Rejected,
+        windows: vec![QuotaWindow { kind: "five_hour".into(), used_percent: Some(100.0), window_minutes: Some(300), resets_at: Some(resets_at) }],
+        plan: None,
+        observed_at_unix_ms: now,
+    };
+    let launcher = Arc::new(ReadingLauncher { readings: HashMap::from([(Provider::Claude, spent)]), reads: Default::default() });
+    let delegation = Delegation::new(launcher.clone(), |_: &JobView| {});
+    let dir = tempfile::tempdir().unwrap();
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), team());
+
+    let listed = delegation.list_workers("lead").await.unwrap();
+    let availability = |name: &str| listed["workers"].as_array().unwrap().iter().find(|worker| worker["name"] == name).unwrap()["availability"].as_str().unwrap().to_string();
+    let until = thingmaker_supervisor::delegation::combo::format_reset(resets_at);
+    assert_eq!(availability("sonnet"), format!("out of quota until {until}"), "known on the first listing");
+    assert!(availability("luna").starts_with("quota unknown"), "never claimed available unread: {}", availability("luna"));
+    assert_eq!(launcher.reads.load(std::sync::atomic::Ordering::SeqCst), 2, "one reading per account");
+
+    // A reading is kept for a while rather than taken on every listing; an
+    // account that could not be read is asked again.
+    delegation.list_workers("lead").await.unwrap();
+    assert_eq!(launcher.reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // A task for the spent worker goes to one with room for it, at once.
+    let job = delegation.delegate("lead", DelegateArgs { task: "Fix the bug".into(), worker: Some("sonnet".into()), ..Default::default() }).unwrap();
+    assert_eq!(job.worker, "luna");
+    assert!(job.rerouted_from.as_deref().unwrap().starts_with(&format!("sonnet (the Claude Code account is out of quota until {until}")), "{:?}", job.rerouted_from);
+
+    // With nobody else able to review, the task is refused at once, saying
+    // when the quota resets.
+    let refused = delegation.delegate("lead", DelegateArgs { task: "Review the patch".into(), capability: Some("review".into()), ..Default::default() }).unwrap_err();
+    assert!(refused.ends_with(&format!("or wait for a reset. The quota resets at {until}, later than the 120 min a job may wait.")), "{refused}");
+    delegation.release("lead").await;
 }

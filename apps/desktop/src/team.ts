@@ -221,7 +221,7 @@ export function readPresets(value: unknown): TeamPreset[] {
 export function changeLead(lead: OrchestratorChoice, provider: Provider, model: string | null, models: ProviderModel[] | undefined): OrchestratorChoice {
   const same = lead.provider === provider;
   const effort = same && lead.effort && models?.find((entry) => entry.id === model)?.efforts.includes(lead.effort) ? lead.effort : undefined;
-  return { provider, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(same && lead.resources ? { resources: lead.resources } : {}) };
+  return { provider, ...(same && lead.accountId ? { accountId: lead.accountId } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(same && lead.resources ? { resources: lead.resources } : {}) };
 }
 
 /**
@@ -229,10 +229,10 @@ export function changeLead(lead: OrchestratorChoice, provider: Provider, model: 
  * provider, and the same workers. Model and effort are left out, because the
  * session's live picker can move them without changing the team.
  */
-export function presetMatches(preset: TeamPreset, provider: Provider, combo: Combo | undefined): boolean {
+export function presetMatches(preset: TeamPreset, provider: Provider, combo: Combo | undefined, accountId = "default"): boolean {
   // No helpers is no team: a session on its own is free to change model and
   // provider, rather than "running" a lead-only preset such as Solo.
-  return preset.orchestrator.provider === provider && sameHelpers(preset, combo);
+  return preset.orchestrator.provider === provider && (!preset.orchestrator.accountId || preset.orchestrator.accountId === accountId) && sameHelpers(preset, combo);
 }
 
 /** Whether a session has a preset's helpers, whoever leads them: the lead is

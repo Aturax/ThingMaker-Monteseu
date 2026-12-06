@@ -131,8 +131,8 @@ export function localArtistWorker(model: string, taken: string[], name: string):
  * person wrote), and one moved off it becomes an Artist again.
  */
 export function onModel(worker: WorkerSlot, provider: Provider, model: ProviderModel | undefined): WorkerSlot {
-  const { model: _model, effort: _effort, ...rest } = worker;
-  let next: WorkerSlot = { ...rest, provider, ...(model ? { model: model.id } : {}) };
+  const { model: _model, effort: _effort, accountId, ...rest } = worker;
+  let next: WorkerSlot = { ...rest, provider, ...(provider === worker.provider && accountId ? { accountId } : {}), ...(model ? { model: model.id } : {}) };
   if (isLocalImageModel(model?.id)) {
     // It uses no skills or connections either.
     const { resources: _resources, ...plain } = next;

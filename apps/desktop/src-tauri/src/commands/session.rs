@@ -71,6 +71,9 @@ pub struct OpenRequest {
     /// (`remote::dispatch`).
     #[serde(default)]
     pub account_id: Option<String>,
+    /// A team assignment stays fixed even when it names the active account.
+    #[serde(default)]
+    pub fixed_account: bool,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -227,7 +230,7 @@ pub(crate) fn build_launch_for_account(
             options.effort = effort;
             options.permission_mode = permission_for(record);
             options.resume = resume;
-            // The active account; its folder shares everything but the sign-in.
+            // The selected account's profile, with its own sign-in.
             options.config_dir = account_folder;
             (LaunchTarget::executable(resolved.program), AgentLaunch::Claude(options))
         }
@@ -408,34 +411,49 @@ fn source_record(storage: &Storage, workspace: &str, mode: &OpenRequestMode, sou
     }
 }
 
-/// The account a session about to open is pinned to, if any.
-///
-/// One asked for is checked and refused when it is not an account of this
-/// provider: nothing falls back to another identity. Asking for the active
-/// account is not a pin: the session goes on following it, which is what
-/// moving a session to the account just made active means. One kept from
-/// before (`recorded` is the session being reopened, or the one being
-/// copied) is used while the account still exists; once it has been removed
-/// the session follows the active account again, since its history is shared.
-fn pinned_account(state: &AppState, provider: Provider, requested: Option<&str>, recorded: Option<&SessionRecord>) -> CommandResult<Option<String>> {
-    if let Some(requested) = requested {
-        let account = state.session_account_id(provider, Some(requested))?;
-        return Ok(Some(account).filter(|account| *account != state.active_account(provider)));
-    }
-    let Some(row) = recorded else { return Ok(None) };
-    let kept = state.with_storage(|s| s.setting_get::<String>(SESSION_ACCOUNT, &row.id)).map_err(storage_error)?;
-    Ok(kept.and_then(|account| state.session_account_id(provider, Some(&account)).ok()))
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum AccountPin {
+    Fixed { id: String },
+    Legacy(String),
 }
 
-/// Keeps what [`pinned_account`] decided with the session's row, and with
-/// its live attachment for its workers to follow. The pin is the session's,
-/// not the attachment's: it has to be there when the session is reopened,
-/// after a restart too. A session that is not pinned (any more) has none.
-fn keep_pin(state: &AppState, row_id: &str, handle: &str, provider: Provider, pinned: Option<&str>) -> CommandResult<()> {
+impl AccountPin {
+    fn id(&self) -> &str {
+        match self { Self::Fixed { id } | Self::Legacy(id) => id }
+    }
+}
+
+fn pinned_account(state: &AppState, provider: Provider, requested: Option<&str>, fixed: bool, recorded: Option<&SessionRecord>) -> CommandResult<Option<AccountPin>> {
+    if let Some(requested) = requested {
+        let id = state.session_account_id(provider, Some(requested))?;
+        return Ok(if fixed { Some(AccountPin::Fixed { id }) } else if id != state.active_account(provider) { Some(AccountPin::Legacy(id)) } else { None });
+    }
+    let Some(row) = recorded else { return Ok(None) };
+    let pin = state.with_storage(|s| s.setting_get::<AccountPin>(SESSION_ACCOUNT, &row.id)).map_err(storage_error)?;
+    match pin {
+        Some(pin @ AccountPin::Fixed { .. }) => {
+            state.session_account_id(provider, Some(pin.id()))?;
+            Ok(Some(pin))
+        }
+        Some(pin @ AccountPin::Legacy(_)) if state.session_account_id(provider, Some(pin.id())).is_ok() => Ok(Some(pin)),
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn stored_session_account(state: &AppState, row_id: &str) -> Option<String> {
+    state.with_storage(|s| s.setting_get::<AccountPin>(SESSION_ACCOUNT, row_id)).ok().flatten().map(|pin| pin.id().to_owned())
+}
+
+pub(super) fn store_fixed_account(state: &AppState, row_id: &str, id: &str) -> CommandResult<()> {
+    state.with_storage(|s| s.setting_set(SESSION_ACCOUNT, row_id, &AccountPin::Fixed { id: id.into() })).map_err(storage_error)
+}
+
+fn keep_pin(state: &AppState, row_id: &str, handle: &str, provider: Provider, pinned: Option<&AccountPin>) -> CommandResult<()> {
     match pinned {
-        Some(account) => {
-            state.with_storage(|s| s.setting_set(SESSION_ACCOUNT, row_id, &account)).map_err(storage_error)?;
-            state.set_pinned_account(handle, provider, account);
+        Some(pin) => {
+            state.with_storage(|s| s.setting_set(SESSION_ACCOUNT, row_id, pin)).map_err(storage_error)?;
+            state.set_pinned_account(handle, provider, pin.id());
         }
         None => state.with_storage(|s| s.setting_delete(SESSION_ACCOUNT, row_id)).map_err(storage_error)?,
     }
@@ -476,9 +494,9 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     let provider = recorded.as_ref().map(|row| row.provider).or(request.provider).unwrap_or_default();
     // The account asked for, else the one this session (or the one it is
     // copied from) was pinned to, else the provider's active account.
-    let pinned = pinned_account(&state, provider, request.account_id.as_deref(), recorded.as_ref())?;
+    let pinned = pinned_account(&state, provider, request.account_id.as_deref(), request.fixed_account, recorded.as_ref())?;
     let account_id = match &pinned {
-        Some(account) => account.clone(),
+        Some(pin) => pin.id().to_owned(),
         None => state.session_account_id(provider, None)?,
     };
     // A session that never got a prompt has no transcript, so its provider
@@ -543,7 +561,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     let generation = 1;
     let program = program_of(&target, &launch);
     let mut config = SessionActorConfig::new(target, launch.clone());
-    config.account_id = Some(account_id);
+    config.account_id = Some(account_id.clone());
     config.environment = launch_environment(&state).with_program_dir(&program);
     config.attachment_generation = generation;
     if let OpenRequestMode::Fork { session_id } = &request.mode {
@@ -613,7 +631,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     if gemini_native {
         state.with_storage(|s| s.setting_set(super::delegation::GEMINI_NATIVE_KEY, &desktop_session.id, &true)).map_err(storage_error)?;
     }
-    keep_pin(&state, &desktop_session.id, &handle.id, provider, pinned.as_deref())?;
+    keep_pin(&state, &desktop_session.id, &handle.id, provider, pinned.as_ref())?;
     // A fork is listed under the session it was copied from.
     if request.side_of.is_none()
         && matches!(request.mode, OpenRequestMode::Fork { .. })
@@ -634,7 +652,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     }
     let _ = state.with_storage(|storage| storage.session_touch(&desktop_session.id));
     let _ = state.with_storage(|storage| storage.setting_set(super::delegation::COMBO_KEY, &super::delegation::session_scope(&desktop_session.id), &combo));
-    super::delegation::watch_orchestrator(&state, &actor);
+    super::delegation::watch_orchestrator(&state, &actor, thingmaker_supervisor::delegation::AccountKey::new(provider, account_id));
     super::forks::watch_nested(&state, &actor);
     super::web::attach(&state, &actor, web);
     state.insert_actor(handle.id.clone(), recorded_id.clone(), actor, PathBuf::from(&record.canonical_root));
@@ -1354,6 +1372,28 @@ mod recovery_tests {
     use super::*;
 
     #[test]
+    fn two_claude_accounts_get_independent_launch_profiles() {
+        use thingmaker_supervisor::{agents::accounts, storage::settings::GLOBAL_SCOPE};
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AppState::initialize(&temp.path().join("data"), None).unwrap();
+        state.home = Some(temp.path().join("home"));
+        let list = ["lead", "worker"].map(|id| accounts::Account { id: id.into(), provider: Provider::Claude, label: id.into() });
+        state.with_storage(|s| s.setting_set(accounts::ACCOUNTS_SETTING, GLOBAL_SCOPE, &list)).unwrap();
+        let adapter = temp.path().join("adapter.js");
+        std::fs::write(&adapter, "").unwrap();
+        let location = crate::state::ProviderLocation { program: temp.path().join("node"), script: Some(adapter) };
+        state.with_storage(|s| s.setting_set(crate::state::PROVIDER_LOCATION_KEY, "provider:claude", &location)).unwrap();
+        let record = state.with_storage(|s| s.workspace_upsert("/project", "/project", "project")).unwrap();
+        let profiles = ["lead", "worker"].map(|id| {
+            let (_, launch) = build_launch_for_account(&state, &record, Provider::Claude, None, None, None, SessionId::reserve(), id).unwrap();
+            let AgentLaunch::Claude(options) = launch else { panic!("wrong provider") };
+            options.config_dir.unwrap()
+        });
+        assert_eq!(profiles, ["lead", "worker"].map(|id| accounts::account_folder(&state.data_dir, Provider::Claude, id)));
+        assert_eq!(state.active_account(Provider::Claude), accounts::DEFAULT_ACCOUNT);
+    }
+
+    #[test]
     fn explicit_session_account_routes_profile_without_changing_active_account() {
         use thingmaker_supervisor::{agents::accounts, storage::settings::GLOBAL_SCOPE};
         let temp = tempfile::tempdir().unwrap();
@@ -1406,9 +1446,9 @@ mod recovery_tests {
         let other = state.with_storage(|s| s.session_upsert(&record.id, "unpinned", SessionOrigin::Desktop, Provider::Codex)).unwrap();
 
         // Opened on an account the person chose, while "default" stays active.
-        let pinned = pinned_account(&state, Provider::Codex, Some("work"), None).unwrap();
-        assert_eq!(pinned.as_deref(), Some("work"));
-        keep_pin(&state, &row.id, "handle", Provider::Codex, pinned.as_deref()).unwrap();
+        let pinned = pinned_account(&state, Provider::Codex, Some("work"), false, None).unwrap();
+        assert_eq!(pinned.as_ref().map(AccountPin::id), Some("work"));
+        keep_pin(&state, &row.id, "handle", Provider::Codex, pinned.as_ref()).unwrap();
         assert_eq!(state.pinned_account("handle"), Some((Provider::Codex, "work".into())));
         assert_eq!(state.active_account(Provider::Codex), "default");
         state.remove_actor("handle");
@@ -1417,32 +1457,41 @@ mod recovery_tests {
 
         // The application restarts; the session is reopened with no account named.
         let state = open();
-        let pinned = pinned_account(&state, Provider::Codex, None, Some(&row)).unwrap();
-        assert_eq!(pinned.as_deref(), Some("work"));
-        let (_, launch) = build_launch_for_account(&state, &record, Provider::Codex, None, None, Some("thread".into()), SessionId::reserve(), pinned.as_deref().unwrap()).unwrap();
+        let pinned = pinned_account(&state, Provider::Codex, None, false, Some(&row)).unwrap();
+        assert_eq!(pinned.as_ref().map(AccountPin::id), Some("work"));
+        let (_, launch) = build_launch_for_account(&state, &record, Provider::Codex, None, None, Some("thread".into()), SessionId::reserve(), pinned.as_ref().map(AccountPin::id).unwrap()).unwrap();
         let AgentLaunch::Codex(options) = launch else { panic!("wrong provider") };
         assert_eq!(options.codex_home, Some(accounts::account_folder(&state.data_dir, Provider::Codex, "work")));
         // A session nobody pinned follows the active account, as before.
-        assert!(pinned_account(&state, Provider::Codex, None, Some(&other)).unwrap().is_none());
+        assert!(pinned_account(&state, Provider::Codex, None, false, Some(&other)).unwrap().is_none());
+        let fixed = pinned_account(&state, Provider::Codex, Some("default"), true, None).unwrap();
+        assert!(matches!(fixed.as_ref(), Some(AccountPin::Fixed { id }) if id == "default"));
+        keep_pin(&state, &other.id, "fixed-handle", Provider::Codex, fixed.as_ref()).unwrap();
+        state.with_storage(|s| s.setting_set(accounts::ACTIVE_ACCOUNT_SETTING, "codex", &"work")).unwrap();
+        assert_eq!(pinned_account(&state, Provider::Codex, None, false, Some(&other)).unwrap().as_ref().map(AccountPin::id), Some("default"));
+        state.with_storage(|s| s.setting_delete(accounts::ACTIVE_ACCOUNT_SETTING, "codex")).unwrap();
+        store_fixed_account(&state, &other.id, "spare").unwrap();
+
         // Moving it to another account by hand pins it there instead.
-        let moved = pinned_account(&state, Provider::Codex, Some("spare"), Some(&row)).unwrap();
-        keep_pin(&state, &row.id, "handle", Provider::Codex, moved.as_deref()).unwrap();
-        assert_eq!(pinned_account(&state, Provider::Codex, None, Some(&row)).unwrap().as_deref(), Some("spare"));
+        let moved = pinned_account(&state, Provider::Codex, Some("spare"), false, Some(&row)).unwrap();
+        keep_pin(&state, &row.id, "handle", Provider::Codex, moved.as_ref()).unwrap();
+        assert_eq!(pinned_account(&state, Provider::Codex, None, false, Some(&row)).unwrap().as_ref().map(AccountPin::id), Some("spare"));
         // Moving it to the active account is no pin at all: it follows that one again.
-        let followed = pinned_account(&state, Provider::Codex, Some("default"), Some(&row)).unwrap();
+        let followed = pinned_account(&state, Provider::Codex, Some("default"), false, Some(&row)).unwrap();
         assert!(followed.is_none());
-        keep_pin(&state, &row.id, "handle", Provider::Codex, followed.as_deref()).unwrap();
-        assert!(pinned_account(&state, Provider::Codex, None, Some(&row)).unwrap().is_none());
-        keep_pin(&state, &row.id, "handle", Provider::Codex, Some("spare")).unwrap();
+        keep_pin(&state, &row.id, "handle", Provider::Codex, followed.as_ref()).unwrap();
+        assert!(pinned_account(&state, Provider::Codex, None, false, Some(&row)).unwrap().is_none());
+        keep_pin(&state, &row.id, "handle", Provider::Codex, Some(&AccountPin::Legacy("spare".into()))).unwrap();
         // An account named but not this provider's is refused, not replaced.
-        assert!(pinned_account(&state, Provider::Codex, Some("missing"), Some(&row)).is_err());
+        assert!(pinned_account(&state, Provider::Codex, Some("missing"), false, Some(&row)).is_err());
 
         // Once the pinned account is removed the session follows the active
         // one again, and the stale pin is forgotten on that opening.
         state.with_storage(|s| s.setting_set(accounts::ACCOUNTS_SETTING, GLOBAL_SCOPE, &list[..1].to_vec())).unwrap();
-        let pinned = pinned_account(&state, Provider::Codex, None, Some(&row)).unwrap();
+        assert!(pinned_account(&state, Provider::Codex, None, false, Some(&other)).is_err());
+        let pinned = pinned_account(&state, Provider::Codex, None, false, Some(&row)).unwrap();
         assert!(pinned.is_none());
-        keep_pin(&state, &row.id, "handle", Provider::Codex, pinned.as_deref()).unwrap();
+        keep_pin(&state, &row.id, "handle", Provider::Codex, pinned.as_ref()).unwrap();
         assert!(state.with_storage(|s| s.setting_get::<String>(SESSION_ACCOUNT, &row.id)).unwrap().is_none());
     }
 

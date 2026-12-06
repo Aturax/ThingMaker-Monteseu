@@ -6,7 +6,7 @@
  * hands both back.
  */
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { DEFAULT_AGENT_CHAT, ORCHESTRATOR_PROVIDERS, PROVIDERS, PROVIDER_LABELS, WORKER_CAPABILITIES, isLocalImageModel, withAgentChat, type AgentChat, type Combo, type OrchestratorChoice, type Provider, type ProviderModel, type WorkerSlot } from "@thingmaker/contracts";
+import { ACCOUNT_PROVIDERS, DEFAULT_AGENT_CHAT, ORCHESTRATOR_PROVIDERS, PROVIDERS, PROVIDER_LABELS, WORKER_CAPABILITIES, isLocalImageModel, withAgentChat, type AgentChat, type Combo, type OrchestratorChoice, type Provider, type ProviderModel, type WorkerSlot } from "@thingmaker/contracts";
 import { api } from "../ipc";
 import { useStore } from "../store";
 import { MemberResources } from "./MemberResources";
@@ -14,6 +14,7 @@ import { workerFromPreset, type HelperPreset } from "../team";
 import { ROLE_IDS, localArtistWorker, localImageModel, modelName, onModel, roleEffort, roleOf, roleWorker, suggestModel, usableProviders, withRole, type Catalogs, type RoleId } from "../teamRoles";
 import { localFacts, localKindLabel, localKindNote } from "../localModels";
 import { ProviderLogo } from "./ProviderLogo";
+import { accountName } from "./ProviderAccounts";
 import { IconAgents, IconBolt, IconCode, IconDoc, IconExport, IconEyeCheck, IconPalette, IconPlus, IconSearch, IconX } from "./icons";
 import { CatalogExport } from "./CatalogExport";
 import { IS_REMOTE } from "../remote/mode";
@@ -405,10 +406,37 @@ function ModelButton({ provider, name, onClick }: { provider: Provider; name: st
   );
 }
 
+function MemberAccount({ member, onChange }: { member: OrchestratorChoice | WorkerSlot; onChange: (id: string | undefined) => void }) {
+  const { provider, accountId } = member;
+  const accounts = useStore((state) => state.accounts[provider]);
+  const loadAccounts = useStore((state) => state.loadAccounts);
+  const supported = !IS_REMOTE && ACCOUNT_PROVIDERS.includes(provider);
+  useEffect(() => {
+    if (supported && accounts === undefined) void loadAccounts(provider);
+  }, [accounts, loadAccounts, provider, supported]);
+
+  if (!supported || !accounts) return null;
+  const signedIn = accounts.filter((account) => account.auth?.loggedIn === true && !account.auth.setupRequired);
+  const missing = accountId !== undefined && !signedIn.some((account) => account.id === accountId);
+  if (!accountId && signedIn.length < 2) return null;
+
+  return (
+    <label className="field">
+      {t("Account")}
+      <select className="select" value={accountId ?? ""} onChange={(event) => onChange(event.target.value || undefined)}>
+        <option value="">{t("Automatic account")}</option>
+        {missing && <option value={accountId} disabled>{t("Assigned account unavailable")}</option>}
+        {signedIn.map((account) => <option key={account.id} value={account.id}>{accountName(account)}</option>)}
+      </select>
+    </label>
+  );
+}
+
 export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: OrchestratorChoice; combo: Combo; onChange: (orchestrator: OrchestratorChoice, combo: Combo) => void }) {
   const catalogs = useCatalogs();
   const providers = useStore((s) => s.providers);
   const quotas = useStore((s) => s.quotas);
+  const accounts = useStore((s) => s.accounts);
   const usable = usableProviders(providers);
   const [selected, setSelected] = useState<"lead" | number | null>(null);
   const [picking, setPicking] = useState<Picking | null>(null);
@@ -424,6 +452,12 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
   const leadModel = findModel(catalogs, orchestrator.provider, orchestrator.model);
   const leadName = modelName(catalogs, orchestrator.provider, orchestrator.model) ?? leadModel?.name ?? t("Account default");
   const workers = combo.workers;
+  const assignedAccount = (member: OrchestratorChoice | WorkerSlot) => {
+    if (!member.accountId) return null;
+    const account = accounts[member.provider]?.find((entry) => entry.id === member.accountId);
+    return account ? accountName(account) : null;
+  };
+  const leadAccount = assignedAccount(orchestrator);
   const setWorkers = (next: WorkerSlot[]) => onChange(orchestrator, { ...combo, workers: next });
   const setWorker = (index: number, next: WorkerSlot) => setWorkers(workers.map((worker, at) => (at === index ? next : worker)));
 
@@ -459,7 +493,7 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
     // A local image model needs no Ollama, only its own download.
     if (isLocalImageModel(worker.model)) return catalogs.local && !findModel(catalogs, "local", worker.model) ? t("This image model is not downloaded. Get it in Providers.") : null;
     if (!usable.includes(worker.provider)) return worker.provider === "local" ? t("Ollama is not running") : t("{provider} is not signed in", { provider: PROVIDER_LABELS[worker.provider] });
-    if (quotas[worker.provider]?.status === "rejected") return t("{provider} is out of quota", { provider: PROVIDER_LABELS[worker.provider] });
+    if (!worker.accountId && !orchestrator.accountId && (accounts[worker.provider]?.length ?? 0) <= 1 && quotas[worker.provider]?.status === "rejected") return t("{provider} is out of quota", { provider: PROVIDER_LABELS[worker.provider] });
     if (worker.model && (catalogs[worker.provider]?.length ?? 0) > 0 && !findModel(catalogs, worker.provider, worker.model)) return t("Not in {provider}'s model list now", { provider: PROVIDER_LABELS[worker.provider] });
     if (findModel(catalogs, worker.provider, worker.model)?.needsCredits) return t("Uses credits beyond the plan");
     if (roleOf(worker) === "reviewer") {
@@ -473,7 +507,7 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
     if (!picking) return;
     if (picking.kind === "lead") {
       const effort = orchestrator.effort && model?.efforts.includes(orchestrator.effort) ? orchestrator.effort : roleEffort(null, model);
-      onChange({ provider, ...(provider === "local" && orchestrator.resources ? { resources: orchestrator.resources } : {}), ...(model ? { model: model.id } : {}), ...(effort ? { effort } : {}) }, combo);
+      onChange({ provider, ...(provider === orchestrator.provider && orchestrator.accountId ? { accountId: orchestrator.accountId } : {}), ...(provider === "local" && orchestrator.resources ? { resources: orchestrator.resources } : {}), ...(model ? { model: model.id } : {}), ...(effort ? { effort } : {}) }, combo);
       setSelected("lead");
     } else if (picking.kind === "add") {
       // An image model only makes pictures, whatever role was picked: it joins as a Local Artist.
@@ -545,6 +579,7 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
                 <span className="chart-sub">{PROVIDER_LABELS[orchestrator.provider]}{combo.nativeSubagents ? ` · ${t("own subagents")}` : ""}</span>
               </span>
             </span>
+            {leadAccount && <span className="chart-sub">{leadAccount}</span>}
             <EffortBar effort={orchestrator.effort} model={leadModel} />
             {!usable.includes(orchestrator.provider) && <span className="chart-hint">{t("{provider} is not signed in", { provider: PROVIDER_LABELS[orchestrator.provider] })}</span>}
             {leadModel?.needsCredits && <span className="chart-hint">{t("Uses credits beyond the plan")}</span>}
@@ -555,6 +590,7 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
             const role = roleOf(worker);
             const model = findModel(catalogs, worker.provider, worker.model);
             const hint = hintFor(worker);
+            const account = assignedAccount(worker);
             return (
               <button
                 aria-pressed={selected === index}
@@ -572,6 +608,7 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
                   <span className="chart-text">
                     <span className="chart-name">{worker.name || roleLabel(role)}</span>
                     <span className="chart-sub">{modelName(catalogs, worker.provider, worker.model) ?? t("Account default")}</span>
+                    {account && <span className="chart-sub">{account}</span>}
                   </span>
                 </span>
                 <span className="chart-tags-row">
@@ -625,6 +662,10 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
               {t("Model")}
               <ModelButton name={leadName} onClick={() => setPicking({ kind: "lead" })} provider={orchestrator.provider} />
             </div>
+            <MemberAccount member={orchestrator} onChange={(accountId) => {
+              const { accountId: _accountId, ...lead } = orchestrator;
+              onChange({ ...lead, ...(accountId ? { accountId } : {}) }, combo);
+            }} />
             <div className="field">
               {t("Effort")}
               <EffortSwitch
@@ -667,6 +708,10 @@ export function TeamChart({ orchestrator, combo, onChange }: { orchestrator: Orc
               {t("Model")}
               <ModelButton name={modelName(catalogs, selectedWorker.provider, selectedWorker.model) ?? t("Account default")} onClick={() => setPicking({ kind: "worker", index: selected })} provider={selectedWorker.provider} />
             </div>
+            <MemberAccount member={selectedWorker} onChange={(accountId) => {
+              const { accountId: _accountId, ...worker } = selectedWorker;
+              setWorker(selected, { ...worker, ...(accountId ? { accountId } : {}) });
+            }} />
             {isLocalImageModel(selectedWorker.model) ? (
               // An image model has no effort, and no role but making pictures.
               <div className="field">

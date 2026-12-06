@@ -456,6 +456,7 @@ pub fn run() {
             commands::providers::provider_login_cancel,
             commands::providers::provider_models,
             commands::providers::provider_quota,
+            commands::providers::provider_account_quota,
             commands::providers::provider_logout,
             commands::delegation::delegation_combo_get,
             commands::continuity::continuity_save,

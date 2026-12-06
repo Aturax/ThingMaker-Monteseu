@@ -145,11 +145,11 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
   }, [open]);
 
   if (!session) return null;
-  const team: Combo = sessionTeam ?? EMPTY_COMBO;
+  const team: Combo = pending?.combo ?? sessionTeam ?? EMPTY_COMBO;
   const provider = session.snapshot.provider;
   // The lead the next message goes to: a pending switch is the team's too.
   const leading = pending?.provider ?? provider;
-  const current = presets.find((preset) => presetMatches(preset, leading, team));
+  const current = presets.find((preset) => presetMatches(preset, leading, team, pending ? pending.accountId : session.snapshot.accountId ?? undefined));
   // The same helpers under another lead: still that team, and picking it in
   // the menu gives it its own lead back.
   const relead = current ? undefined : presets.find((preset) => sameHelpers(preset, team));
@@ -172,18 +172,21 @@ export function TeamChip({ sessionId, disabled }: { sessionId: string; disabled:
   const goSolo = async () => {
     setOpen(false);
     if (unset) return;
-    await saveTeam(sessionId, alone.combo);
+    if (pending?.combo) setPendingProvider(sessionId, { ...pending, combo: alone.combo });
+    else await saveTeam(sessionId, alone.combo);
   };
 
   const apply = async (preset: TeamPreset) => {
     setOpen(false);
     const combo = tidyCombo(preset.combo);
-    await saveTeam(sessionId, combo);
     const lead = preset.orchestrator;
     if (switchesSession(session, lead, combo)) {
-      setPendingProvider(sessionId, { provider: lead.provider, ...(lead.resources ? { resources: lead.resources } : {}), ...(lead.model ? { model: lead.model } : {}), ...(lead.effort ? { effort: lead.effort } : {}) });
+      if (!lead.accountId) await saveTeam(sessionId, combo);
+      setPendingProvider(sessionId, { provider: lead.provider, ...(lead.accountId ? { accountId: lead.accountId, combo } : {}), ...(lead.resources ? { resources: lead.resources } : {}), ...(lead.model ? { model: lead.model } : {}), ...(lead.effort ? { effort: lead.effort } : {}) });
       return;
     }
+    if (lead.accountId) await saveTeam(sessionId, combo, lead.accountId);
+    else await saveTeam(sessionId, combo);
     if (pending) setPendingProvider(sessionId, null);
     const options = asConfigOptions(session.snapshot.configOptions);
     const model = options.find((option) => option.configId === "model");

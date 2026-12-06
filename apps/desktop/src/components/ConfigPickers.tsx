@@ -85,7 +85,8 @@ function ProviderSwitch({ sessionId }: { sessionId: string }) {
             onClick={() => {
               // Only marks where the next message goes; choosing this
               // session's own provider again undoes it.
-              setPending(sessionId, other === provider ? null : { provider: other });
+              if (pending?.accountId && other === pending.provider) return;
+              setPending(sessionId, other === provider ? null : { provider: other, ...(pending?.combo ? { combo: pending.combo } : {}) });
             }}
             title={other === provider ? t("This session runs on {provider}", { provider: PROVIDER_LABELS[other] }) : (blocked ?? switchTitle(started, other))}
             type="button"
@@ -112,20 +113,25 @@ function AccountSwitch({ sessionId }: { sessionId: string }) {
     if (provider && ACCOUNT_PROVIDERS.includes(provider)) void loadAccounts(provider);
   }, [provider, loadAccounts]);
   if (!provider || !accounts || accounts.length < 2) return null;
+  const selectedAccount = pending?.accountId ?? (pending ? undefined : sessionAccount);
   return (
     <div className="model-menu-providers model-menu-accounts" role="group" aria-label={t("Account")}>
-      {accounts.map((account) => (
-        <button
-          aria-pressed={!pending && sessionAccount ? account.id === sessionAccount : account.active}
-          className={`model-menu-provider ${(!pending && sessionAccount ? account.id === sessionAccount : account.active) ? "model-menu-provider-on" : ""}`}
-          key={account.id}
-          onClick={() => !(!pending && sessionAccount ? account.id === sessionAccount : account.active) && void setActiveAccount(provider, account.id, pending ? undefined : sessionId)}
-          title={account.auth?.account ?? undefined}
-          type="button"
-        >
-          {accountName(account)}
-        </button>
-      ))}
+      {accounts.map((account) => {
+        const selected = selectedAccount ? account.id === selectedAccount : account.active;
+        return (
+          <button
+            aria-pressed={selected}
+            className={`model-menu-provider ${selected ? "model-menu-provider-on" : ""}`}
+            disabled={Boolean(pending?.accountId && !selected)}
+            key={account.id}
+            onClick={() => !selected && void setActiveAccount(provider, account.id, pending ? undefined : sessionId)}
+            title={account.auth?.account ?? undefined}
+            type="button"
+          >
+            {accountName(account)}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -360,8 +366,10 @@ export function ModelMenu({
   const ultracodeEnabled = ultracode ? fastOn(ultracode) : false;
   const set = (option: SessionConfigOption | undefined, value: string) => {
     if (!option || value === option.currentValue) return;
-    if (pending) setPending(sessionId, option.configId === "model" ? { provider: pending.provider, model: value } : { ...pending, effort: value });
-    else void setConfigOption(sessionId, option.configId, value);
+    if (pending) {
+      const { effort: _effort, ...choice } = pending;
+      setPending(sessionId, option.configId === "model" ? { ...choice, model: value } : { ...pending, effort: value });
+    } else void setConfigOption(sessionId, option.configId, value);
   };
 
   return (

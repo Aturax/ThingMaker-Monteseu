@@ -23,7 +23,7 @@ import { TaskTable } from "./OdysseyTasks";
 import { InboxPanel, useInboxItems } from "./OdysseyInbox";
 import { taskProgress } from "../odysseyTasks";
 import { AmendDialog, AmendmentList } from "./OdysseyAmend";
-import { MemoryPanel, RunOptions, Timeline, WorktreeCard, fill } from "./BigThingTeam";
+import { MemoryPanel, RunOptions, Timeline, WorktreeCard, coordinatorAccounts, fill } from "./BigThingTeam";
 import { WorkLanes } from "./WorkLanes";
 import { isPlanDocument, fileNameOf, summarize, type DocumentSummary } from "../odysseyDocument";
 import { planSummary, allManual } from "../odysseyPlan";
@@ -883,7 +883,7 @@ function Settings({ view, sessionId }: { view: OdysseyView; sessionId: string })
         </label>
         <label className="odyssey-field">
           <span className="small">{t("Which account runs it")}</span>
-          <select aria-label={t("Which account runs it")} className="select" onChange={(event) => void editOdysseyGoal(sessionId, goal.id, { orchestrator: event.target.value as Orchestrator })} value={goal.orchestrator ?? "claude"}>
+          <select aria-label={t("Which account runs it")} className="select" disabled={Boolean(coordinatorAccounts(goal.team).primary)} onChange={(event) => void editOdysseyGoal(sessionId, goal.id, { orchestrator: event.target.value as Orchestrator })} value={goal.orchestrator ?? "claude"}>
             {(Object.keys(ORCHESTRATOR_LABEL) as Orchestrator[]).map((value) => (
               <option key={value} value={value}>
                 {ORCHESTRATOR_LABEL[value]}
