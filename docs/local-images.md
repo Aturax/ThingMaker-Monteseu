@@ -82,6 +82,21 @@ returns their paths and a Markdown line that shows the picture.
   cannot be made (Windows, Intel Macs). A selection that names it still
   starts when image generation is not set up, just without it.
 
+### Cloud first, local on request
+
+Local pictures are free but slower and plainer than a cloud image model, so
+where one is at hand it comes first, and local pictures are made when the
+person asks for them (local, offline, private, free) or nothing else can:
+
+- **Codex** is told its own image generation (GPT's) comes first; it falls
+  back to local-images when that is unavailable or its limit is spent.
+- **A session that leads a team** is told to check `list_workers` and hand a
+  picture to a Codex (GPT) worker with capability `image`.
+- **A helper** with no image tool of its own uses local-images as before.
+- **The team router** sends an `image` task to a Codex worker first, then
+  another agent, and a Local Artist last, whatever their quota pressure. A
+  Local Artist named in `delegate` still takes the task.
+
 The server is ThingMaker's own executable (`--thingmaker-local-images-mcp`),
 started by the agent over stdio for that session's workspace. Generation is
 the same as the Local Artist's: offline, sandboxed, one picture at a time.

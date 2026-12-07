@@ -285,21 +285,31 @@ pub async fn local_images_try(id: String, prompt: String, on_progress: Channel<i
 /// chat or image model, and for a local agent only when ticked: its own model
 /// already fills this computer's memory. Gemini takes it only on native ACP,
 /// the one transport that carries a session's servers.
-pub fn prepare(state: &AppState, config: &mut thingmaker_supervisor::supervisor::SessionActorConfig, selected: bool) {
+///
+/// Local pictures are not the first choice where a cloud image model is at
+/// hand: Codex is told its own image generation comes first, and a session
+/// that leads a team (`leads_team`) to hand pictures to a Codex worker.
+pub fn prepare(state: &AppState, config: &mut thingmaker_supervisor::supervisor::SessionActorConfig, selected: bool, leads_team: bool) {
     // The server is this executable, started with its own argument.
     if let Ok(program) = std::env::current_exe() {
-        prepare_with(state, config, selected, &program);
+        prepare_with(state, config, selected, leads_team, &program);
     }
 }
 
-fn prepare_with(state: &AppState, config: &mut thingmaker_supervisor::supervisor::SessionActorConfig, selected: bool, program: &std::path::Path) {
-    use thingmaker_supervisor::{agents::local::{images_mcp, LocalKind}, supervisor::AgentLaunch};
+fn prepare_with(state: &AppState, config: &mut thingmaker_supervisor::supervisor::SessionActorConfig, selected: bool, leads_team: bool, program: &std::path::Path) {
+    use thingmaker_supervisor::{agents::local::{images_mcp::{self, ImagePreference}, LocalKind}, supervisor::AgentLaunch};
     let home = ImageHome::new(&state.data_dir);
     if images::readiness(&home).is_err() {
         return;
     }
     let entry = images_mcp::server_entry(program, &home, config.launch.root());
     let claude = matches!(config.launch, AgentLaunch::Claude(_));
+    // Codex on its own cloud account draws with GPT's image tool.
+    let preference = match &config.launch {
+        AgentLaunch::Codex(options) if !options.local => ImagePreference::OwnTool,
+        _ if leads_team => ImagePreference::Team,
+        _ => ImagePreference::Local,
+    };
     let instructions = match &mut config.launch {
         AgentLaunch::Claude(options) => match &options.local {
             None if options.resources.is_none() || selected => Some(&mut options.append_system_prompt),
@@ -311,7 +321,7 @@ fn prepare_with(state: &AppState, config: &mut thingmaker_supervisor::supervisor
         _ => return,
     };
     if let Some(instructions) = instructions {
-        instructions.get_or_insert_with(String::new).push_str(images_mcp::GUIDANCE);
+        instructions.get_or_insert_with(String::new).push_str(&images_mcp::guidance(preference));
     }
     config.mcp_servers.push(entry);
     // Several pictures take minutes: Claude Code's own wait for a tool is
@@ -349,8 +359,12 @@ mod tests {
 
     /// Whether `launch` gets the connection, and what its instructions say.
     fn given(state: &AppState, launch: AgentLaunch, selected: bool) -> (bool, String) {
+        given_as(state, launch, selected, false)
+    }
+
+    fn given_as(state: &AppState, launch: AgentLaunch, selected: bool, leads_team: bool) -> (bool, String) {
         let mut config = SessionActorConfig::new(LaunchTarget::executable("test"), launch);
-        prepare(state, &mut config, selected);
+        prepare(state, &mut config, selected, leads_team);
         let attached = config.mcp_servers.iter().any(|entry| entry["name"] == images_mcp::SERVER_NAME);
         let said = match &config.launch {
             AgentLaunch::Claude(options) => options.append_system_prompt.clone(),
@@ -378,8 +392,15 @@ mod tests {
         assert!(!given(&state, AgentLaunch::Claude(custom.clone()), false).0, "a custom selection without it");
         assert!(given(&state, AgentLaunch::Claude(custom), true).0, "a custom selection with it");
 
+        assert!(!said.contains("comes first") && !said.contains("list_workers"), "a helper with nothing else at hand draws locally: {said}");
+        let (_, said) = given_as(&state, AgentLaunch::Claude(claude()), false, true);
+        assert!(said.contains("Codex (GPT) worker") && said.contains("only when the person asks"), "a team's lead hands pictures to Codex first: {said}");
+
         let (attached, said) = given(&state, AgentLaunch::Codex(CodexLaunchOptions::new(dir.path(), "codex")), false);
         assert!(attached && said.contains("local-images"));
+        assert!(said.contains("Your own image generation comes first"), "Codex draws with its own tool first: {said}");
+        let (_, said) = given_as(&state, AgentLaunch::Codex(CodexLaunchOptions::new(dir.path(), "codex")), false, true);
+        assert!(said.contains("Your own image generation comes first") && !said.contains("list_workers"), "{said}");
         let mut codex = CodexLaunchOptions::new(dir.path(), "codex");
         codex.resources = Some(Default::default());
         assert!(!given(&state, AgentLaunch::Codex(codex), false).0);
@@ -424,7 +445,7 @@ mod tests {
         config.environment = super::super::session::launch_environment(&state).with_program_dir(&adapter.program).with_set("MCP_TOOL_TIMEOUT", "1800000");
         let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/thingmaker-local-chat");
         assert!(server.is_file(), "build it: cargo build -p thingmaker-supervisor --bin thingmaker-local-chat");
-        prepare_with(&state, &mut config, false, &server);
+        prepare_with(&state, &mut config, false, false, &server);
         assert!(config.mcp_servers.iter().any(|entry| entry["name"] == images_mcp::SERVER_NAME));
         let actor = SessionActor::open(config).await.unwrap();
         let mut events = actor.subscribe();

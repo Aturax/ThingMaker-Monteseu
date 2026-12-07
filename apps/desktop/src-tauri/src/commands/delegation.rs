@@ -314,7 +314,7 @@ impl WorkerLauncher for HostLauncher {
             #[cfg(windows)]
             super::local_mcp::prepare(&state, &mut config).await?;
             let web = super::web::prepare(&state, &mut config).await;
-            super::local_images::prepare(&state, &mut config, builtin_images);
+            super::local_images::prepare(&state, &mut config, builtin_images, false);
             let actor = SessionActor::open(config).await?;
             let snapshot = actor.snapshot().await?;
             let recorded = snapshot.agent_session_id.clone().unwrap_or_else(|| reserved.as_str().to_string());

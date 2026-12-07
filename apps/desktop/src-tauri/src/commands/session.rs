@@ -580,7 +580,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
         return Err(error);
     }
     let web = super::web::prepare(&state, &mut config).await;
-    super::local_images::prepare(&state, &mut config, builtin_images);
+    super::local_images::prepare(&state, &mut config, builtin_images, true);
 
     let actor = match SessionActor::open(config).await {
         Ok(actor) => actor,

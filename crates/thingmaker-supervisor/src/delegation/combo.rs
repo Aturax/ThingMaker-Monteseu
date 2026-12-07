@@ -260,14 +260,26 @@ pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quot
             && !quotas.is_spent(slot.provider, now_unix_ms)
             && wanted.is_none_or(|capability| quotas.capability_blocked(slot.provider, capability, now_unix_ms).is_none())
     };
+    // A picture goes to Codex's own image model first and to a local image
+    // model last: local pictures are free but slower and plainer, so they
+    // are made when asked for by name or when nobody else can take one.
+    let pictures = wanted.is_some_and(|capability| capability.trim().eq_ignore_ascii_case("image"));
+    let tier = |slot: &WorkerSlot| -> u8 {
+        if !pictures || slot.provider == Provider::Codex {
+            0
+        } else if slot.is_local_image() {
+            2
+        } else {
+            1
+        }
+    };
     let rank = |candidates: Vec<&WorkerSlot>| -> Option<WorkerSlot> {
         let mut ordered: Vec<(usize, &WorkerSlot)> = candidates.into_iter().enumerate().collect();
         // Stable: equal pressure keeps the user's order.
         ordered.sort_by(|(a_index, a), (b_index, b)| {
-            quotas
-                .pressure(a.provider)
-                .partial_cmp(&quotas.pressure(b.provider))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            tier(a)
+                .cmp(&tier(b))
+                .then(quotas.pressure(a.provider).partial_cmp(&quotas.pressure(b.provider)).unwrap_or(std::cmp::Ordering::Equal))
                 .then(a_index.cmp(b_index))
         });
         ordered.first().map(|(_, slot)| (*slot).clone())
@@ -416,6 +428,29 @@ mod tests {
         // A refusal the stream reported excludes the provider for the retry.
         let retry = route(&team(), None, Some("code"), &QuotaBook::default(), &[Provider::Claude], 0).unwrap();
         assert_eq!(retry.slot.name, "luna");
+    }
+
+    #[test]
+    fn a_picture_goes_to_codex_first_and_to_a_local_image_model_last() {
+        let artist = WorkerSlot { model: Some("@image/flux2-klein-4b".into()), ..slot("local-artist", Provider::Local, &["image"]) };
+        let combo = Combo {
+            workers: vec![artist.clone(), slot("claude-artist", Provider::Claude, &["image", "ui"]), slot("luna", Provider::Codex, &["image"])],
+            native_subagents: false,
+            ..Default::default()
+        };
+        // Codex's account is the busier one, yet it still takes the picture.
+        let mut quotas = QuotaBook::default();
+        quotas.note(quota(Provider::Codex, QuotaStatus::Allowed, 90.0, 10_000));
+        assert!(artist.is_local_image());
+        assert_eq!(route(&combo, None, Some("Image"), &quotas, &[], 0).unwrap().slot.name, "luna");
+        // Codex's image limit spent: another agent, then the local model.
+        quotas.block_capability(Provider::Codex, "image", 10_000);
+        assert_eq!(route(&combo, None, Some("image"), &quotas, &[], 5_000).unwrap().slot.name, "claude-artist");
+        assert_eq!(route(&combo, None, Some("image"), &quotas, &[Provider::Claude], 5_000).unwrap().slot.name, "local-artist");
+        // Asked for by name, the local model takes it.
+        assert_eq!(route(&combo, Some("local-artist"), None, &QuotaBook::default(), &[], 0).unwrap().slot.name, "local-artist");
+        // Other work keeps the plain order by headroom.
+        assert_eq!(route(&combo, None, Some("ui"), &QuotaBook::default(), &[], 0).unwrap().slot.name, "claude-artist");
     }
 
     #[test]
