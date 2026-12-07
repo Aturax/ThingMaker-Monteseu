@@ -8,7 +8,21 @@
 .office-web form { display: flex; gap: 4px; }
 .office-web input, .office-web select { min-width: 0; width: 100%; }
 .office-web p { margin: 0; overflow-wrap: anywhere; }
-.office-web .web-frame { display: block; width: 100%; height: auto; aspect-ratio: 4 / 3; }
+.office-web .web-frame { display: block; width: 100%; height: auto; border-radius: 6px; }
+/* The page and its scrollbar, which is drawn here because the page is a picture. */
+.web-page { display: grid; grid-template-columns: minmax(0, 1fr) 10px; gap: 4px; }
+.web-scrollbar { position: relative; border-radius: 5px; background: rgba(255, 255, 255, 0.04); touch-action: none; }
+.web-scrollbar[role="scrollbar"] { cursor: pointer; background: rgba(255, 255, 255, 0.08); }
+.web-scrollbar-thumb { position: absolute; left: 1px; right: 1px; min-height: 24px; border-radius: 4px; background: rgba(255, 255, 255, 0.32); }
+.web-scrollbar[role="scrollbar"]:hover .web-scrollbar-thumb { background: rgba(255, 255, 255, 0.5); }
+/* Everything but the page waits under one small line. */
+.web-options { font-size: 12px; }
+.web-options > summary { cursor: pointer; color: var(--muted); user-select: none; }
+.web-options[open] > summary { margin-bottom: 8px; }
+.web-options-group, .web-sign-ins { display: grid; gap: 6px; justify-items: start; }
+.web-options-group + .web-sign-ins { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.web-sign-ins input, .web-sign-ins select { width: 100%; }
+.web-sign-ins-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .office-view-switch { display: flex; gap: 4px; }
 .office-view-switch button { flex: 1; border-radius: 6px; padding: 6px 8px; }
 .office-view-switch button[aria-pressed="true"] { color: var(--accent, #ff6b22); border-color: currentColor; }
@@ -87,7 +101,7 @@
 
 /* Below this the conversation needs the whole width. */
 @media (max-width: 900px) {
-  .office-pane {
+  .office-pane:not(.office-pane-full) {
     display: none;
   }
 }
@@ -742,6 +756,16 @@
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
+}
+
+/* Full width: the office takes the conversation's place, as an artifact does. */
+.office-full .session-split > .session-panel {
+  display: none;
+}
+
+.office-pane-full {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* Customizing: the two spots a person can fill with their own images. */

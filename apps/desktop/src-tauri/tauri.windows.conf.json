@@ -34,6 +34,7 @@
       "../dist-web/NODE-LICENSE.txt": "web-runtime/NODE-LICENSE.txt",
       "../dist-local-mcp/": "local-mcp-runtime/",
       "../dist-web/lent-document.mjs": "web-runtime/lent-document.mjs",
+      "../dist-web/sign-ins.mjs": "web-runtime/sign-ins.mjs",
       "../dist-web/tools.json": "web-runtime/tools.json",
       "../dist-web/public-network.mjs": "web-runtime/public-network.mjs"
     }

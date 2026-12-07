@@ -48,9 +48,20 @@ describe("OfficePane", () => {
     lead.projection.inspector.agents.set("a1", { id: "a1", name: "atlas-haiku", status: "working", outcome: null, generation: 1, task: "x", parentId: null, parentName: null, harness: "claude-code", model: "haiku", createdAtUnixMs: 1, generationStartedAtUnixMs: 1, generationFinishedAtUnixMs: null, updatedSequence: "1" });
     useStore.setState({ sessions: { lead }, jobs: { lead: [job("Reviewer", "running")] } });
     render(<OfficePane sessionId="lead" />);
-    expect(screen.getByText("Everyone in the office (2)")).toBeTruthy();
     expect(screen.getAllByText("Reviewer").length).toBeGreaterThan(0);
     expect(screen.queryByText("atlas-haiku")).toBeNull();
+  });
+
+  it("goes full width over the conversation, like an artifact, and back", () => {
+    useStore.setState({ sessions: { lead: session("lead") }, jobs: {} });
+    const { container } = render(<OfficePane sessionId="lead" />);
+    fireEvent.click(screen.getByRole("button", { name: "Full width" }));
+    expect(document.documentElement.classList.contains("office-full")).toBe(true);
+    expect(container.querySelector(".office-pane-full")).toBeTruthy();
+    expect(screen.queryByRole("separator", { name: "Resize the office" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Side by side" }));
+    expect(document.documentElement.classList.contains("office-full")).toBe(false);
+    expect(screen.getByRole("separator", { name: "Resize the office" })).toBeTruthy();
   });
 
   it("opens a panel to choose the wall screen and picture frame images", () => {

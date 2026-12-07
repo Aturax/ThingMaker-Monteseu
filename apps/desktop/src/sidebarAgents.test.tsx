@@ -73,8 +73,7 @@ describe("the session list comes from the desktop's own records", () => {
       record({ agentSessionId: "019a0b0c-1111-7222-8333-944455556666", provider: "codex" }),
     ]);
     render(<Sidebar />);
-    expect(screen.getByText(/Session 9e08bad3/i)).toBeTruthy();
-    expect(screen.getByText(/Session 019a0b0c/i)).toBeTruthy();
+    expect(screen.getAllByText("New Session…")).toHaveLength(2);
     expect(screen.getByTitle("Runs on Claude Code")).toBeTruthy();
     expect(screen.getByTitle("Runs on Codex")).toBeTruthy();
   });
@@ -83,14 +82,14 @@ describe("the session list comes from the desktop's own records", () => {
     seed([
       record({ agentSessionId: "a863adcb-c16c-4a8d-9c87-d1bfbf6ee562", provider: "claude", autoTitle: "Game loading screen with chibi animation" }),
       record({ agentSessionId: "ff5cd57a-4ebf-4396-a4ba-c7af7a453b49", provider: "claude", autoTitle: "First chapter plot review", titleOverlay: "Chapter 1" }),
-      // Looked for, and the provider had none: the short id is all there is.
+      // Looked for, and the provider had none: it reads as a new session, never an id.
       record({ agentSessionId: "2ce87303-2136-4193-8017-aa127291767f", provider: "claude", autoTitle: "" }),
     ]);
     render(<Sidebar />);
     expect(screen.getByText("Game loading screen with chibi animation")).toBeTruthy();
     expect(screen.getByText("Chapter 1")).toBeTruthy();
     expect(screen.queryByText("First chapter plot review")).toBeNull();
-    expect(screen.getByText(/Session 2ce87303/i)).toBeTruthy();
+    expect(screen.getByText("New Session…")).toBeTruthy();
   });
 
   it("keeps a kept title when a session's title event arrives", () => {
@@ -104,7 +103,7 @@ describe("the session list comes from the desktop's own records", () => {
     seed([record({ agentSessionId: "b220f825-b257-41f9-b650-def339b83253", titleOverlay: "Season 2 planning" })]);
     render(<Sidebar />);
     expect(screen.getByText("Season 2 planning")).toBeTruthy();
-    expect(screen.queryByText(/Session b220f825/)).toBeNull();
+    expect(screen.queryByText("New Session…")).toBeNull();
   });
 
   it("toggles archived sessions independently for each project", () => {
@@ -163,7 +162,8 @@ describe("manual session order", () => {
     const added = record({ agentSessionId: "new", autoTitle: "New topic" });
     seed([added, first, fork, second]);
     const mounted = render(<Sidebar />);
-    expect(titles(mounted.container)).toEqual(["Second topic", "First topic", "Nested topic", "New topic"]);
+    // A session the saved order has not seen yet goes to the top.
+    expect(titles(mounted.container)).toEqual(["New topic", "Second topic", "First topic", "Nested topic"]);
   });
 
   it("remembers which end receives new sessions in a project", () => {
@@ -171,12 +171,13 @@ describe("manual session order", () => {
     const newer = record({ agentSessionId: "newer", autoTitle: "Newer", createdAt: 2 });
     seed([newer, older]);
     const view = render(<Sidebar />);
-    expect(titles(view.container)).toEqual(["Older", "Newer"]);
+    // Newest on top unless a project says otherwise.
+    expect(titles(view.container)).toEqual(["Newer", "Older"]);
     fireEvent.contextMenu(screen.getByText("P3"));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "New sessions at the top" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /New sessions at the top/ }));
     view.unmount();
     seed([older, newer, record({ agentSessionId: "latest", autoTitle: "Latest", createdAt: 3 })]);
-    expect(titles(render(<Sidebar />).container)).toEqual(["Latest", "Newer", "Older"]);
+    expect(titles(render(<Sidebar />).container)).toEqual(["Older", "Newer", "Latest"]);
   });
 
   it("follows the general setting until a project chooses otherwise", () => {
@@ -238,14 +239,28 @@ describe("the sidebar's layout outlives a restart", () => {
     localStorage.clear();
     seed([record({ agentSessionId: "5f1e2d3c-0000-4000-8000-000000000001", provider: "claude" })]);
     const first = render(<Sidebar />);
-    expect(screen.getByText(/Session 5f1e2d3c/i)).toBeTruthy();
+    expect(screen.getByText("New Session…")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Collapse" }));
-    expect(screen.queryByText(/Session 5f1e2d3c/i)).toBeNull();
+    expect(screen.queryByText("New Session…")).toBeNull();
     first.unmount();
     render(<Sidebar />);
-    expect(screen.queryByText(/Session 5f1e2d3c/i)).toBeNull();
+    expect(screen.queryByText("New Session…")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Expand" }));
-    expect(screen.getByText(/Session 5f1e2d3c/i)).toBeTruthy();
+    expect(screen.getByText("New Session…")).toBeTruthy();
+    localStorage.clear();
+  });
+
+  it("folds and unfolds a project from its title too", () => {
+    localStorage.clear();
+    seed([record({ agentSessionId: "5f1e2d3c-0000-4000-8000-000000000002", provider: "claude" })]);
+    render(<Sidebar />);
+    const title = screen.getByText("P3").closest("button")!;
+    expect(title.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(title);
+    expect(screen.queryByText("New Session…")).toBeNull();
+    expect(title.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(title);
+    expect(screen.getByText("New Session…")).toBeTruthy();
     localStorage.clear();
   });
 });

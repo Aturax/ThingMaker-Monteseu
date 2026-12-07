@@ -16,6 +16,7 @@ import {
   IconChevron,
   IconDots,
   IconFolder,
+  IconFolderOpen,
   IconGear,
   IconAgents,
   IconKey,
@@ -37,12 +38,10 @@ function AttentionDot({ kind, running, exited }: { kind: string; running: boolea
   return <span aria-label={title} className={cls} title={title} />;
 }
 
-/** Untitled sessions show a short, stable name instead of the raw id. */
-/** Two letters for the row, so the provider is visible without a second line. */
-
+/** Untitled sessions read "New Session…" until they get a name, never a raw id. */
 function storedLabel(id: string, title: string | undefined): string {
   if (title && title !== id) return title;
-  return t("Session {id}", { id: id.replace(/^(cx|tm)-/, "").slice(0, 8) });
+  return t("New Session…");
 }
 
 export function relative(iso: string | undefined): string {
@@ -691,7 +690,7 @@ export function Sidebar() {
   const closeSessionMenu = useCallback(() => setMenu(null), []);
   // A project's own choice of where new sessions go; one with none follows the
   // general setting.
-  const newestFirstByDefault = useStore((s) => s.uiPrefs.newSessionsAtTop === true);
+  const newestFirstByDefault = useStore((s) => s.uiPrefs.newSessionsAtTop !== false);
   const [newestFirstByProject, setNewestFirstByProject] = useState(() =>
     remembered<Record<string, boolean>>("thingmaker.sidebar.newestFirst", {}),
   );
@@ -992,6 +991,11 @@ export function Sidebar() {
           const selected = view.kind === "workspace" && view.workspaceId === workspace.id;
           const archiveExpanded = expandedArchives[workspace.id] ?? false;
           const isCollapsed = collapsed[workspace.id] ?? false;
+          const toggleCollapsed = () => {
+            const next = { ...collapsed, [workspace.id]: !isCollapsed };
+            setCollapsed(next);
+            remember("thingmaker.sidebar.collapsed", next);
+          };
           return (
             <section className="ws-group" key={workspace.id}>
               <div
@@ -1003,17 +1007,18 @@ export function Sidebar() {
                   setProjectMenu({ id: workspace.id, name: project, live: liveCount, at: { x: event.clientX, y: event.clientY }, trigger });
                 }}
               >
-                <button aria-label={isCollapsed ? t("Expand") : t("Collapse")} className="icon-button icon-button-xs" onClick={() => {
-                    const next = { ...collapsed, [workspace.id]: !isCollapsed };
-                    setCollapsed(next);
-                    remember("thingmaker.sidebar.collapsed", next);
-                  }} type="button">
-                  <IconChevron open={!isCollapsed} size={14} />
+                <button aria-label={isCollapsed ? t("Expand") : t("Collapse")} className="icon-button icon-button-xs" onClick={toggleCollapsed} type="button">
+                  <span className="ws-glyph">{isCollapsed ? <IconFolder size={14} /> : <IconFolderOpen size={14} />}</span>
                 </button>
                 <button
                   aria-current={selected ? "page" : undefined}
+                  aria-expanded={!isCollapsed}
                   className="ws-name"
-                  onClick={() => void selectWorkspace(workspace.id)}
+                  onClick={() => {
+                    // The title opens the project and folds or unfolds its sessions, like the folder.
+                    toggleCollapsed();
+                    void selectWorkspace(workspace.id);
+                  }}
                   onKeyDown={(event) => {
                     if (IS_REMOTE || (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10"))) return;
                     event.preventDefault();
@@ -1024,9 +1029,6 @@ export function Sidebar() {
                   title={workspace.displayPath}
                   type="button"
                 >
-                  <span className="ws-glyph">
-                    <IconFolder size={14} />
-                  </span>
                   <span className="sidebar-title">{project}</span>
                   {/* Only a project that needs a look gets a mark; a trusted one needs none. */}
                   {inspection && !trusted && <span className="trust-dot trust-warn" title={inspection?.trustStale ? t("configuration changed: re-review") : t("not trusted yet")} />}
