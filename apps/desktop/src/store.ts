@@ -1009,6 +1009,26 @@ export function usageFromQuota(quota: QuotaSnapshot): UsageSnapshot | null {
 }
 
 /**
+ * Claude reports one window per event, so a reading with only the 7d window
+ * must not erase the 5h one seen a moment ago. Windows the new reading does
+ * not mention are carried over from the previous one until their reset time
+ * passes. Not applied to refusals or to labelled (Gemini) window lists.
+ */
+export function keepUnreportedWindows(previous: UsageSnapshot | null | undefined, measured: UsageSnapshot): UsageSnapshot {
+  if (!previous || previous.limitReached || measured.limitReached || previous.windows || measured.windows) return measured;
+  const fresh = [measured.primary, measured.secondary].filter((window): window is NonNullable<typeof window> => Boolean(window));
+  const carried = [previous.primary, previous.secondary].filter((window): window is NonNullable<typeof window> =>
+    window !== undefined
+    && window.windowSeconds > 0
+    && !fresh.some((entry) => entry.windowSeconds === window.windowSeconds)
+    && (window.resetAtUnix === undefined || window.resetAtUnix * 1000 > measured.fetchedAtUnixMs));
+  if (carried.length === 0) return measured;
+  const all = [...fresh, ...carried].sort((a, b) => (a.windowSeconds || Number.MAX_SAFE_INTEGER) - (b.windowSeconds || Number.MAX_SAFE_INTEGER));
+  const { primary: _p, secondary: _s, ...rest } = measured;
+  return { ...rest, ...(all[0] ? { primary: all[0] } : {}), ...(all[1] ? { secondary: all[1] } : {}) };
+}
+
+/**
  * The remembered model and effort for a session on `provider`. Claude with
  * nothing remembered starts on its current Opus rather than whatever the
  * account defaults to.
@@ -1777,7 +1797,7 @@ export const useStore = create<State>((set, get) => ({
     const merge = (previous: UsageSnapshot | null | undefined) => {
       if (previous && previous.fetchedAtUnixMs > quota.observedAtUnixMs) return previous;
       // An allowed report without percentages clears a refusal but keeps a measured sample.
-      return measured ?? (previous?.limitReached ? null : previous ?? null);
+      return measured ? keepUnreportedWindows(previous, measured) : (previous?.limitReached ? null : previous ?? null);
     };
 
     const knownAccount = accounts[provider]?.some((account) => account.id === id) ?? true;
