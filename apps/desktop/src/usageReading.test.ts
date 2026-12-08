@@ -18,8 +18,28 @@ describe("account usage readings", () => {
     expect(useStore.getState().usage.claude?.primary?.usedPercent).toBe(38);
   });
 
+  it("keeps the 5h window when a later reading reports only the 7d one", () => {
+    const future = Math.floor(Date.now() / 1000) + 3600;
+    useStore.setState({ usage: {}, quotas: {} });
+    useStore.getState().noteQuota({ ...measured, observedAtUnixMs: Date.now() - 1000, windows: [{ kind: "five_hour", usedPercent: 38, windowMinutes: 300, resetsAt: future }] });
+    useStore.getState().noteQuota({ ...measured, observedAtUnixMs: Date.now(), windows: [{ kind: "seven_day", usedPercent: 60, windowMinutes: 10080 }] });
+    const usage = useStore.getState().usage.claude;
+    expect(usage?.primary).toMatchObject({ usedPercent: 38, windowSeconds: 18000 });
+    expect(usage?.secondary).toMatchObject({ usedPercent: 60, windowSeconds: 604800 });
+  });
+
+  it("drops a carried 5h window once its reset time has passed", () => {
+    const past = Math.floor(Date.now() / 1000) - 60;
+    useStore.setState({ usage: {}, quotas: {} });
+    useStore.getState().noteQuota({ ...measured, observedAtUnixMs: Date.now() - 1000, windows: [{ kind: "five_hour", usedPercent: 38, windowMinutes: 300, resetsAt: past }] });
+    useStore.getState().noteQuota({ ...measured, observedAtUnixMs: Date.now(), windows: [{ kind: "seven_day", usedPercent: 60, windowMinutes: 10080 }] });
+    const usage = useStore.getState().usage.claude;
+    expect(usage?.primary).toMatchObject({ windowSeconds: 604800 });
+    expect(usage?.secondary).toBeUndefined();
+  });
+
   it("clears a refusal once a turn is allowed again", () => {
-    useStore.setState({ usage: {} });
+    useStore.setState({ usage: {}, quotas: {} });
     useStore.getState().noteQuota({ ...bare, status: "rejected", windows: [{ kind: "five_hour", resetsAt: 9 }] });
     expect(useStore.getState().usage.claude?.limitReached).toBe(true);
     useStore.getState().noteQuota(bare);
