@@ -555,17 +555,17 @@ mod tests {
         };
         // Codex's account is the busier one, yet it still takes the picture.
         let mut quotas = QuotaBook::default();
-        quotas.note(quota(Provider::Codex, QuotaStatus::Allowed, 90.0, 10_000));
+        quotas.note(AccountKey::new(Provider::Codex, "default"), quota(Provider::Codex, QuotaStatus::Allowed, 90.0, 10_000));
         assert!(artist.is_local_image());
-        assert_eq!(route(&combo, None, Some("Image"), &quotas, &[], 0).unwrap().slot.name, "luna");
+        assert_eq!(route(&combo, None, Some("Image"), &quotas, &[], 0, AccountKey::for_slot).unwrap().slot.name, "luna");
         // Codex's image limit spent: another agent, then the local model.
-        quotas.block_capability(Provider::Codex, "image", 10_000);
-        assert_eq!(route(&combo, None, Some("image"), &quotas, &[], 5_000).unwrap().slot.name, "claude-artist");
-        assert_eq!(route(&combo, None, Some("image"), &quotas, &[Provider::Claude], 5_000).unwrap().slot.name, "local-artist");
+        quotas.block_capability(&AccountKey::new(Provider::Codex, "default"), "image", 10_000);
+        assert_eq!(route(&combo, None, Some("image"), &quotas, &[], 5_000, AccountKey::for_slot).unwrap().slot.name, "claude-artist");
+        assert_eq!(route(&combo, None, Some("image"), &quotas, &[AccountKey::new(Provider::Claude, "default")], 5_000, AccountKey::for_slot).unwrap().slot.name, "local-artist");
         // Asked for by name, the local model takes it.
-        assert_eq!(route(&combo, Some("local-artist"), None, &QuotaBook::default(), &[], 0).unwrap().slot.name, "local-artist");
+        assert_eq!(route(&combo, Some("local-artist"), None, &QuotaBook::default(), &[], 0, AccountKey::for_slot).unwrap().slot.name, "local-artist");
         // Other work keeps the plain order by headroom.
-        assert_eq!(route(&combo, None, Some("ui"), &QuotaBook::default(), &[], 0).unwrap().slot.name, "claude-artist");
+        assert_eq!(route(&combo, None, Some("ui"), &QuotaBook::default(), &[], 0, AccountKey::for_slot).unwrap().slot.name, "claude-artist");
     }
 
     #[test]
