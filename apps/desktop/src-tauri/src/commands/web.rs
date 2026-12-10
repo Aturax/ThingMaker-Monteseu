@@ -26,6 +26,8 @@ mod process_job;
 pub type Connection = Arc<Mutex<WebSession>>;
 pub struct WebSession {
     command: Command,
+    /// Whether this runtime keeps the shared sign-ins, which needs their key.
+    sign_ins: bool,
     runtime: Option<Runtime>,
     listener: Option<tokio::task::JoinHandle<()>>,
     closed: bool,
@@ -89,6 +91,8 @@ impl WebSession {
         command.arg(root.join("session.mjs")).current_dir(&root).env_clear().envs(env)
             .env("THINGMAKER_BROWSE_BIN_DIR", state.data_dir.join("tools/browse"))
             .env("THINGMAKER_WEB_MCP_DIR", &root)
+            // Sign-ins kept for the shared Web tab, in every session.
+            .env("THINGMAKER_WEB_PROFILE_DIR", state.data_dir.join("web-profile"))
             .env("PLAYWRIGHT_BROWSERS_PATH", root.join("browsers"));
         #[cfg(windows)]
         command.creation_flags(0x08000000);
@@ -104,7 +108,7 @@ impl WebSession {
         command.env("THINGMAKER_WEB_ENABLED", if enabled { "1" } else { "0" })
             .env("WEB_SCOUT_ENV_FILE", "none").env("WEB_SCOUT_LLM_PROVIDER", "none").env("WEB_SCOUT_BROWSER_PREWARM", "false")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
-        let session = Arc::new(Mutex::new(Self { command, runtime: None, listener: None, closed: false }));
+        let session = Arc::new(Mutex::new(Self { command, sign_ins: !cfg!(test), runtime: None, listener: None, closed: false }));
         let entry = lazy::listen(&session, &root).await?;
         Ok((session, entry))
     }
@@ -112,7 +116,9 @@ impl WebSession {
     async fn runtime(&mut self) -> Result<&mut Runtime, String> {
         if self.closed { return Err("The web session closed. Reopen the session to reconnect.".into()); }
         if self.runtime.is_none() {
-            self.runtime = Some(Runtime::start(&mut self.command).await?);
+            // Read only when the Web tab is first used: the keychain may ask the person.
+            let key = if self.sign_ins { tokio::task::spawn_blocking(sign_in_key).await.ok().flatten() } else { None };
+            self.runtime = Some(Runtime::start(&mut self.command, key).await?);
         }
         Ok(self.runtime.as_mut().expect("runtime just initialized"))
     }
@@ -134,27 +140,51 @@ impl WebSession {
     }
 }
 
+/// Keychain name of the key that encrypts the saved Web sign-ins.
+const SIGN_IN_KEY: &str = "web-sign-ins-key";
+
+/// The key that encrypts the Web tab's saved sign-ins, kept in the system
+/// keychain (Credential Manager on Windows) and made on first use. Without it
+/// (the keychain refused) sign-ins are simply not saved: a key is only made
+/// when none exists, so a refusal never strands sign-ins saved under the old one.
+fn sign_in_key() -> Option<String> {
+    use super::runtime_env::store;
+    match store::get(SIGN_IN_KEY) {
+        Ok(Some(bytes)) => String::from_utf8(bytes).ok().filter(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())),
+        Ok(None) => {
+            // 256 bits from two version-4 UUIDs: 244 of them random, from the OS generator.
+            let key = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+            store::set(SIGN_IN_KEY, key.as_bytes()).ok().map(|()| key)
+        }
+        Err(_) => None,
+    }
+}
+
 impl Runtime {
     #[cfg(not(any(windows, target_os = "macos")))]
-    async fn start(_: &mut Command) -> Result<Self, String> {
+    async fn start(_: &mut Command, _: Option<String>) -> Result<Self, String> {
         Err("ThingMaker Web is available on Windows and macOS.".into())
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    async fn start(command: &mut Command) -> Result<Self, String> {
+    async fn start(command: &mut Command, sign_in_key: Option<String>) -> Result<Self, String> {
         let mut child = command.spawn().map_err(|e| e.to_string())?;
         // Windows needs a job to stop the runtime's descendants when the desktop
         // exits. Elsewhere the runtime closes Chromium and exits once its input
         // pipe closes, which a desktop exit or crash does.
         #[cfg(windows)]
         process_job::track(&child)?;
-        let input = child.stdin.take().ok_or("Missing web control pipe")?;
+        let mut input = child.stdin.take().ok_or("Missing web control pipe")?;
         let mut output = BufReader::new(child.stdout.take().ok_or("Missing web reply pipe")?).lines();
         let line = tokio::time::timeout(Duration::from_secs(10), output.next_line()).await.map_err(|_| "web-mcp startup timed out")?
             .map_err(|e| e.to_string())?.ok_or("The web runtime exited during startup.")?;
         let ready: Value = serde_json::from_str(&line).map_err(|_| "Invalid web-mcp startup reply")?;
         let port = ready["port"].as_u64().ok_or("Missing web-mcp port")?;
         let token = ready["token"].as_str().ok_or("Missing web-mcp credential")?;
+        // The sign-ins key goes over the private pipe, never the environment.
+        if let Some(key) = sign_in_key {
+            input.write_all(format!("{}\n", json!({ "profileKey": key })).as_bytes()).await.map_err(|e| e.to_string())?;
+        }
         Ok(Self { endpoint: (format!("http://127.0.0.1:{port}/mcp"), format!("Bearer {token}")),
             child, input, output, seq: 0, browse_lease: None })
     }

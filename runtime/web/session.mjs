@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { operateLentDocument } from "./lent-document.mjs";
 import { browserProxy, fetchDocument, httpUrl, publicAddress } from "./public-network.mjs";
+import { addCookies, importCookies, parseSites, signInSources, signInStore } from "./sign-ins.mjs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,16 +70,32 @@ function serialQueue() {
 const ordered = serialQueue();
 const research = serialQueue();
 let proxy;
-async function newContext() {
+// The shared tab's page size follows the panel showing it; research pages keep the default.
+const DEFAULT_VIEWPORT = { width: 960, height: 720 };
+let viewport = DEFAULT_VIEWPORT;
+const clamp = (value, low, high) => Math.round(Math.min(Math.max(Number(value) || low, low), high));
+// The desktop sends the key over this pipe before anything else; it never sits in the environment.
+let profileKey;
+const signIns = signInStore(process.env.THINGMAKER_WEB_PROFILE_DIR, () => profileKey);
+async function newContext({ size = DEFAULT_VIEWPORT, storageState } = {}) {
   if (!browser?.isConnected()) {
     launching ??= (async () => {
       proxy ??= await browserProxy();
       return chromium.launch({ headless:true, proxy,
-        args:["--force-webrtc-ip-handling-policy=disable_non_proxied_udp","--disable-quic"] });
+        // Scrolls land at once, so the frame after a scroll shows where it went.
+        args:["--force-webrtc-ip-handling-policy=disable_non_proxied_udp","--disable-quic","--disable-smooth-scrolling"] });
     })().finally(() => { launching = undefined; });
     browser = await launching;
   }
-  const next = await browser.newContext({ viewport: { width: 960, height: 720 }, acceptDownloads: false, serviceWorkers:"block" });
+  const options = { viewport: size, acceptDownloads: false, serviceWorkers:"block" };
+  let next;
+  try { next = await browser.newContext({ ...options, storageState }); }
+  catch (error) {
+    if (!storageState) throw error;
+    // A saved cookie the browser refuses must not lose the others.
+    next = await browser.newContext(options);
+    await addCookies(next, storageState.cookies);
+  }
   next.setDefaultTimeout(5000);
   await next.route("**/*", async route => {
     try { await publicAddress(new URL(httpUrl(route.request().url())).hostname); }
@@ -95,17 +112,30 @@ async function withResearchPage(work) {
 async function open(target) {
   const url = httpUrl(target);
   if (!context || !context.browser()?.isConnected()) {
-    context = await newContext();
+    context = await newContext({ size: viewport, storageState: await signIns.load().catch(() => undefined) });
     await context.addInitScript(trackDocument);
     context.on("page", next => {
       page = next;
       revision++; navigation++;
       next.on("framenavigated", (navigated) => { if (page === next && navigated === next.mainFrame()) { revision++; navigation++; } });
-      next.on("close", () => { if (page === next) page = context.pages().at(-1); revision++; navigation++; });
+      next.on("close", () => { if (page === next) page = next.context().pages().at(-1); revision++; navigation++; });
     });
   }
   if (!page || page.isClosed()) page = await context.newPage();
   if (page.url() !== url) await page.goto(url, { waitUntil: "domcontentloaded", timeout: 18000 });
+}
+// Sign-ins made in the shared tab are saved soon after each action, and now
+// and then for those that finish on their own (a redirect after a login).
+let saving = false, saveTimer;
+async function saveSignIns() {
+  if (saving || !context) return;
+  saving = true;
+  try { await signIns.save(context); } catch {} finally { saving = false; }
+}
+function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(() => void saveSignIns(), 1500); }
+setInterval(() => void saveSignIns(), 15000).unref();
+async function signInState() {
+  return { available: signIns.enabled, sources: await signInSources().catch(() => []), sites: await signIns.sites() };
 }
 async function describe() {
   if (!page) return "There is no open page. Use web_open.";
@@ -266,6 +296,23 @@ async function browsePair() {
   if (!code) throw Error("OpenCode Browse could not generate a pairing code.");
   return { ...await frame(), pairingCode:code, relayAddress:output.match(/localhost:\d+/)?.[0] || "localhost:19988" };
 }
+// What scrolls in the middle of the view: a box such as a consent dialog, or
+// else the page. Reports where it is, and with a fraction scrolls it there.
+function scrollBox(fraction) {
+  const root = document.scrollingElement || document.documentElement;
+  const scrolls = el => {
+    const style = getComputedStyle(el);
+    return /(auto|scroll|overlay)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 1;
+  };
+  let box = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+  while (box && box !== document.body && box !== document.documentElement && !scrolls(box)) box = box.parentElement;
+  if (!box || box === document.body || box === document.documentElement) box = root;
+  // A page that turned its own scrolling off (behind a dialog) has nothing to scroll.
+  const locked = box === root && [document.documentElement, document.body].some(el => el && getComputedStyle(el).overflowY === "hidden");
+  const view = box === root ? innerHeight : box.clientHeight;
+  if (typeof fraction === "number" && !locked) box.scrollTop = Math.max(0, Math.min(1, fraction)) * (box.scrollHeight - view);
+  return locked ? { top: 0, height: view, view } : { top: Math.round(box.scrollTop), height: box.scrollHeight, view };
+}
 async function frame() {
   if (chromeTab || chromeDetached) return { storeUrl, enabled, revision, navigation, activity:"", choices:[], image:null,
     url:chromeTab?.url || "", chrome:chromeTab ? "connected" : "disconnected" };
@@ -277,7 +324,9 @@ async function frame() {
     const el = document.activeElement;
     return el instanceof HTMLSelectElement ? Array.from(el.options, opt => ({ label: opt.label, value: opt.value, selected: opt.selected })) : [];
   }) : [];
-  return { storeUrl, enabled, activity: "", revision: capturedRevision, navigation, url: visible ? page.url() : "", image, choices };
+  const scroll = visible ? await page.evaluate(scrollBox, null).catch(() => undefined) : undefined;
+  return { storeUrl, enabled, activity: "", revision: capturedRevision, navigation, url: visible ? page.url() : "", image, choices,
+    width: viewport.width, height: viewport.height, scroll };
 }
 function makeServer() {
   const server = new McpServer({ name: "thingmaker-web", version: "1.0.0" });
@@ -335,7 +384,7 @@ function makeServer() {
   }, research);
   tool("web_open", "Navigate the shared Web tab. Supply a URL or search result_id.", target, async args => {
     if (chromeTab) return chromeCommand({kind:"open", url:urlFor(args)});
-    await open(urlFor(args)); return describe();
+    await open(urlFor(args)); saveSoon(); return describe();
   });
   tool("web_page", "Inspect the current shared page, including the user's latest changes.", {}, async () => {
     return chromeTab ? chromeCommand({kind:"page"}) : describe();
@@ -356,6 +405,7 @@ function makeServer() {
     else if (action === "fill") await element.fill(value);
     else if (action === "select") await element.selectOption({ label: value });
     else await element.press(value);
+    saveSoon();
     return describe();
   });
   return server;
@@ -394,6 +444,33 @@ const http = createServer(async (req, res) => {
 function reply(value) { process.stdout.write(JSON.stringify(value)+"\n"); }
 http.listen(0, "127.0.0.1", () => reply({ port: http.address().port, token }));
 async function desktop(cmd) {
+  if (cmd.kind === "viewport") {
+    viewport = { width: clamp(cmd.width, 480, 1920), height: clamp(cmd.height, 360, 1400) };
+    if (page && !page.isClosed()) await page.setViewportSize(viewport);
+    return frame();
+  }
+  if (cmd.kind === "signIns") return { ...await frame(), signIns: await signInState() };
+  if (cmd.kind === "importSignIns") {
+    if (!enabled) throw Error("Web access is disabled");
+    const sites = parseSites(cmd.sites);
+    const cookies = await importCookies(cmd.source, sites);
+    if (!cookies.length) throw Error(sites.length ? "No sign-ins found for those sites." : "No sign-ins found in that browser.");
+    await signIns.add(cookies);
+    if (context) await addCookies(context, cookies);
+    return { ...await frame(), signIns: { ...await signInState(), imported: cookies.length } };
+  }
+  if (cmd.kind === "forgetSignIns") {
+    clearTimeout(saveTimer);
+    await signIns.forget();
+    // The page and its storage go too, so nothing signed in stays open.
+    if (context) {
+      const old = context;
+      context = undefined; page = undefined;
+      await old.close().catch(() => {});
+      revision++; navigation++;
+    }
+    return { ...await frame(), signIns: await signInState() };
+  }
   if (cmd.kind === "pair" && enabled && !chromeTab) return browsePair();
   if (cmd.kind === "listBrowse" && enabled) return {...await frame(), lentTabs:await lentTabs()};
   if (cmd.kind === "attachBrowse" && enabled && !chromeTab) {
@@ -428,23 +505,30 @@ async function desktop(cmd) {
       // typed text would otherwise land on another page or site.
       if (cmd.navigation !== navigation) throw Error("Page changed. Try again on the current frame.");
       // A click lands where the frame showed something, so it must be the
-      // frame the person saw. Keys, text and a menu choice go to what has
-      // focus, and typing changes the page itself, so small changes to the
-      // page don't refuse them.
-      if ((cmd.kind === "click" || cmd.kind === "scroll") && cmd.revision !== await currentRevision()) throw Error("Page changed. Try again on the current frame.");
+      // frame the person saw. Keys, text, a menu choice and scrolling don't
+      // pick anything on the page, and scrolling changes the frame itself, so
+      // they only need the same page: a refused scroll would stop the next one.
+      if (cmd.kind === "click" && cmd.revision !== await currentRevision()) throw Error("Page changed. Try again on the current frame.");
       if (cmd.kind === "click") await page.mouse.click(cmd.x, cmd.y);
-      else if (cmd.kind === "scroll") { await page.mouse.move(cmd.x, cmd.y); await page.mouse.wheel(0,cmd.dy); }
+      else if (cmd.kind === "scroll") { await page.mouse.move(cmd.x, cmd.y); await page.mouse.wheel(0,cmd.dy); await page.waitForTimeout(30); }
+      else if (cmd.kind === "scrollTo") await page.evaluate(scrollBox, Number(cmd.fraction));
       else if (cmd.kind === "key") await page.keyboard.press(cmd.key);
       else if (cmd.kind === "text") await page.keyboard.insertText(cmd.text);
       else if (cmd.kind === "select") await page.locator("select:focus").selectOption(cmd.value);
       else throw Error("Unknown browser action");
     }
+    saveSoon();
   }
   return frame();
 }
 const lines = createInterface({ input: process.stdin });
 lines.on("line", line => {
-  const { id, action } = JSON.parse(line);
+  const message = JSON.parse(line);
+  if (typeof message.profileKey === "string") {
+    profileKey = /^[0-9a-f]{64}$/i.test(message.profileKey) ? Buffer.from(message.profileKey, "hex") : undefined;
+    return;
+  }
+  const { id, action } = message;
   ordered(() => desktop(action)).then(value => reply({ id, value }), error => reply({ id, error: error.message }));
 });
-lines.on("close", async () => { http.close(); await browseClient?.close().catch(() => {}); await browser?.close().catch(() => {}); process.exit(0); });
+lines.on("close", async () => { http.close(); clearTimeout(saveTimer); await saveSignIns(); await browseClient?.close().catch(() => {}); await browser?.close().catch(() => {}); process.exit(0); });

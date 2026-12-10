@@ -1287,7 +1287,6 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
                 </div>
               </details>
             )}
-            {projection.cards.length === 0 && !session.pendingPrompt && <p className="muted">{t("Attached. Send a prompt to begin.")}</p>}
             {query && filteredCards.length === 0 && <p className="muted">{t("No entries match.")}</p>}
           </div>
         </>

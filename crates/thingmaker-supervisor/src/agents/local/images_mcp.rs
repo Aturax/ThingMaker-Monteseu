@@ -47,8 +47,31 @@ pub fn server_entry(program: &Path, home: &ImageHome, root: &Path) -> Value {
     })
 }
 
-/// What the agent is told about the connection, beside its tool.
-pub const GUIDANCE: &str = "\nlocal-images generate_image makes pictures on this computer with the person's local image models: free, offline and private. Use it when a task needs a picture and the person has not asked for another image tool. Describe the whole picture in the prompt each time; it saves PNGs in the workspace and returns their paths.";
+/// What the agent is told about the connection, beside its tool: the
+/// server's own instructions, which hold for any session.
+pub const GUIDANCE: &str = "\nlocal-images generate_image makes pictures on this computer with the person's local image models: free, offline and private, but slower and plainer than a cloud image model. Use it when the person asks for a local picture, or when no other image generation is at hand. Describe the whole picture in the prompt each time; it saves PNGs in the workspace and returns their paths.";
+
+/// Which image generation a session reaches for first, so a cloud one the
+/// person already has wins and local pictures are made on request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePreference {
+    /// Nothing else at hand: local-images is the way to make pictures.
+    Local,
+    /// The agent has its own image generation (Codex's): that comes first.
+    OwnTool,
+    /// The session leads a team: a Codex (GPT) worker comes first.
+    Team,
+}
+
+/// The session's instructions about the connection, for its preference.
+pub fn guidance(preference: ImagePreference) -> String {
+    let rule = match preference {
+        ImagePreference::Local => "",
+        ImagePreference::OwnTool => " Your own image generation comes first: use local-images only when the person asks for a local (offline, private or free) picture, or when your own image generation is unavailable or its limit is spent.",
+        ImagePreference::Team => " When a task needs a picture, check list_workers first: if a Codex (GPT) worker is on the team, delegate the picture to it (capability `image`). Use local-images or a Local Artist only when the person asks for a local (offline, private or free) picture, or when no such worker is on the team or able to take it.",
+    };
+    format!("{GUIDANCE}{rule}")
+}
 
 type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 

@@ -1897,7 +1897,7 @@ export type UiPrefs = {
   /** Save a private, readable context archive on a leader change. Absent means on. */
   autoContinuity?: boolean;
   /** Which end of a project's list receives new sessions, unless that project
-   *  chose its own from its menu. Absent means the end. */
+   *  chose its own from its menu. Absent means the top. */
   newSessionsAtTop?: boolean;
 };
 
@@ -2054,9 +2054,18 @@ export type WebFrame = {
   lentTabs?: {key:string; title:string; url:string}[];
   enabled: boolean; activity: string; revision: number; navigation: number; url: string; image: string | null;
   choices: { label: string; value: string; selected: boolean }[];
+  /** The page's size in CSS pixels; clicks map onto it. */
+  width?: number; height?: number;
+  /** Where what scrolls in the middle of the page (a dialog, or the page) is: offset, full height and visible height. */
+  scroll?: { top: number; height: number; view: number };
+  /** Saved sign-ins: where they can be imported from, and how many sites have one. */
+  signIns?: { available: boolean; sources: { id: string; label: string }[]; sites: number; imported?: number };
 };
 export type WebAction =
-  | { kind: "enable" | "frame" | "close" | "pair" | "unshare" | "listBrowse" }
+  | { kind: "enable" | "frame" | "close" | "pair" | "unshare" | "listBrowse" | "signIns" | "forgetSignIns" }
+  | { kind: "viewport"; width: number; height: number }
+  | { kind: "scrollTo"; navigation: number; fraction: number }
+  | { kind: "importSignIns"; source: string; sites: string }
   | { kind: "attachBrowse"; key:string; url:string }
   | { kind: "search"; query: string }
   | { kind: "open"; url: string }

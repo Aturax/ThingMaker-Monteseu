@@ -14,6 +14,7 @@
 pub mod appcontainer;
 pub mod chat_agent;
 pub mod images;
+mod image_patches;
 pub mod images_mcp;
 pub mod ollama;
 pub mod recommended;

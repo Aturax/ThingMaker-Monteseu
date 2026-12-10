@@ -31,10 +31,10 @@ describe("office images", () => {
 });
 
 describe("the office's width", () => {
-  it("stays between what its room needs and 45% of the window", () => {
+  it("stays between what its room needs and the window less room for the rest, like an artifact", () => {
     expect(clampOfficeWidth(100, 1600)).toBe(OFFICE_WIDTH.min);
-    expect(clampOfficeWidth(900, 2400)).toBe(OFFICE_WIDTH.max);
-    expect(clampOfficeWidth(600, 1000)).toBe(450);
+    expect(clampOfficeWidth(5000, 2400)).toBe(2400 - OFFICE_WIDTH.rest);
+    expect(clampOfficeWidth(900, 1000)).toBe(620);
     expect(clampOfficeWidth(400, 1000)).toBe(400);
     expect(clampOfficeWidth(400, 400)).toBe(OFFICE_WIDTH.min);
   });

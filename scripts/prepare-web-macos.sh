@@ -58,7 +58,7 @@ fi
 # tool catalog comes from the runtime that ships.
 case " $ARCHS " in *" $HOST "*) NODE="$STAGE/node" ;; *) NODE="$(command -v node)" ;; esac
 
-cp "$SOURCE/package.json" "$SOURCE/package-lock.json" "$SOURCE/session.mjs" "$SOURCE/public-network.mjs" "$SOURCE/lent-document.mjs" "$STAGE/"
+cp "$SOURCE/package.json" "$SOURCE/package-lock.json" "$SOURCE/session.mjs" "$SOURCE/public-network.mjs" "$SOURCE/lent-document.mjs" "$SOURCE/sign-ins.mjs" "$STAGE/"
 
 DEPENDENCIES="$(sha "$SOURCE/package-lock.json") $ARCHS"
 STAMP="$STAGE/.dependencies"

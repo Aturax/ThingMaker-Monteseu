@@ -111,8 +111,9 @@ export async function fitImage(file: File, slot: OfficeSlot): Promise<string> {
 
 /* ---------- Its width ---------- */
 
-/** How wide the office may be, in pixels: never narrower than its room can be drawn, never wider than 45% of the window. */
-export const OFFICE_WIDTH = { min: 240, max: 560, initial: 320, share: 0.45 };
+/** How wide the office may be, in pixels: never narrower than its room can be drawn, and as wide as an
+ *  artifact may be, leaving `rest` of the window for the rest. Wider still is Full width. */
+export const OFFICE_WIDTH = { min: 240, initial: 320, rest: 380 };
 
 const WIDTH_KEY = "thingmaker.office.width";
 
@@ -129,7 +130,7 @@ let width = readWidth();
 
 /** A width the office can take in a window this wide. */
 export function clampOfficeWidth(wanted: number, viewport: number): number {
-  const ceiling = Math.max(OFFICE_WIDTH.min, Math.min(OFFICE_WIDTH.max, viewport * OFFICE_WIDTH.share));
+  const ceiling = Math.max(OFFICE_WIDTH.min, viewport - OFFICE_WIDTH.rest);
   return Math.round(Math.min(Math.max(wanted, OFFICE_WIDTH.min), ceiling));
 }
 

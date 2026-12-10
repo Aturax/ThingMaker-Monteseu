@@ -194,7 +194,7 @@ function GeneralTab({ settings, update }: TabProps) {
             ]}
             label={t("Where new sessions appear")}
             onChange={(value) => void setUiPrefs({ newSessionsAtTop: value === "top" })}
-            value={uiPrefs.newSessionsAtTop ? "top" : "end"}
+            value={uiPrefs.newSessionsAtTop === false ? "end" : "top"}
           />
         </SettingRow>
       </SettingGroup>

@@ -1,7 +1,7 @@
 /** Spanish for the logic strings, keyed by their English text. */
 export const logic: Record<string, string> = {
   // store.ts
-  "Session {id}": "Sesión {id}",
+  "New Session…": "Nueva sesión…",
   "{title}: turn succeeded": "{title}: turno completado",
   "{title}: turn failed": "{title}: turno fallido",
   "{title}: turn cancelled": "{title}: turno cancelado",

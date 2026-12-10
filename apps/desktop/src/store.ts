@@ -952,7 +952,7 @@ export function sessionTitle(session: LiveSession, records?: SessionRecord[]): s
       if (text && text.type === "text" && withoutHandoff(text.text).trim()) return withoutHandoff(text.text).trim().slice(0, 60);
     }
   }
-  return t("Session {id}", { id: session.handle.id.replace(/^kw-/, "").slice(0, 8) });
+  return t("New Session…");
 }
 
 /** What a screen reader hears when a foreground turn settles. */

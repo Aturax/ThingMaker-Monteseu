@@ -30,7 +30,7 @@ try {
 $dependencyHash = (Get-FileHash "$source/package-lock.json").Hash
 $stamp = Join-Path $stage '.dependencies'
 $ready = (Test-Path -LiteralPath $stamp) -and ((Get-Content -LiteralPath $stamp -Raw).Trim() -eq $dependencyHash) -and (Test-Path "$stage/node_modules/@modelcontextprotocol/sdk/package.json")
-Copy-Item "$source/package.json","$source/package-lock.json","$source/session.mjs","$source/public-network.mjs","$source/lent-document.mjs" $stage -Force
+Copy-Item "$source/package.json","$source/package-lock.json","$source/session.mjs","$source/public-network.mjs","$source/lent-document.mjs","$source/sign-ins.mjs" $stage -Force
 if (!($ready -and (Test-Path "$stage/node_modules/playwright-core/cli.js") -and (Get-ChildItem "$stage/browsers/chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe" -ErrorAction SilentlyContinue))) {
     & npm.cmd ci --prefix $stage --omit=dev --ignore-scripts --no-fund --no-audit
     if ($LASTEXITCODE -ne 0) { throw 'Could not stage locked web dependencies' }
