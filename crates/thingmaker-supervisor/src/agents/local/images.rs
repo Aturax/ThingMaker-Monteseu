@@ -74,18 +74,37 @@ pub struct ImageModel {
     pub commercial: bool,
     /// Whether it can start from reference pictures (an edit).
     pub references: bool,
-    /// The MFLUX command that makes a picture from text.
+    /// The folder of the repository that holds the model, when the
+    /// repository has more than the model: only it is downloaded.
     #[serde(skip)]
-    command: &'static str,
+    folder: Option<&'static str>,
+    /// What makes a picture from text.
+    #[serde(skip)]
+    command: Program,
     /// The one that starts from reference pictures, for models that can.
     #[serde(skip)]
     edit_command: Option<&'static str>,
     /// MFLUX's name for the architecture, needed with a local model folder.
     #[serde(skip)]
     base_model: &'static str,
+    /// Options this model always takes, after the ones every model takes.
+    #[serde(skip)]
+    options: &'static [&'static str],
     /// About what generating at 1024×1024 needs in memory, weights included.
     #[serde(skip)]
     pub memory_bytes: u64,
+}
+
+/// What makes a model's pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Program {
+    /// One of the installed MFLUX's own commands.
+    Mflux(&'static str),
+    /// A script of the patches ThingMaker carries for a model the installed
+    /// MFLUX cannot run yet, run with the engine's Python
+    /// ([`super::image_patches`]). It takes the same options as MFLUX's
+    /// commands.
+    Patch(&'static str),
 }
 
 const GB: u64 = 1_000_000_000;
@@ -101,9 +120,11 @@ pub const MODELS: &[ImageModel] = &[
         license: "Apache 2.0",
         commercial: true,
         references: true,
-        command: "mflux-generate-flux2",
+        folder: None,
+        command: Program::Mflux("mflux-generate-flux2"),
         edit_command: Some("mflux-generate-flux2-edit"),
         base_model: "flux2-klein-4b",
+        options: &[],
         memory_bytes: 9 * GB,
     },
     ImageModel {
@@ -116,9 +137,11 @@ pub const MODELS: &[ImageModel] = &[
         license: "Apache 2.0",
         commercial: true,
         references: false,
-        command: "mflux-generate-z-image-turbo",
+        folder: None,
+        command: Program::Mflux("mflux-generate-z-image-turbo"),
         edit_command: None,
         base_model: "z-image-turbo",
+        options: &[],
         memory_bytes: 10 * GB,
     },
     ImageModel {
@@ -131,10 +154,49 @@ pub const MODELS: &[ImageModel] = &[
         license: "FLUX Non-Commercial",
         commercial: false,
         references: true,
-        command: "mflux-generate-flux2",
+        folder: None,
+        command: Program::Mflux("mflux-generate-flux2"),
         edit_command: Some("mflux-generate-flux2-edit"),
         base_model: "flux2-klein-9b",
+        options: &[],
         memory_bytes: 16 * GB,
+    },
+    ImageModel {
+        id: "qwen-image-2.1",
+        name: "Qwen-Image 2.1",
+        purpose: "Detailed, photorealistic pictures. Slow: several minutes a picture.",
+        repo: "mlx-community/Qwen-Image-2.1-mflux-q4",
+        revision: "746a58556820933a2df5c75887a2570f1ad200c0",
+        size_bytes: 9_600_382_952,
+        license: "Apache 2.0",
+        commercial: true,
+        references: false,
+        folder: None,
+        command: Program::Mflux("mflux-generate-qwen-2.1"),
+        edit_command: None,
+        base_model: "qwen-image-2.1",
+        // Reuses part of a step's work on steps that change little: about a
+        // quarter faster, barely softer.
+        options: &["--step-cache-ratio", "0.3"],
+        memory_bytes: 9 * GB,
+    },
+    ImageModel {
+        id: "ideogram-4.6",
+        name: "Ideogram 4.6",
+        purpose: "Posters, logos and signs: the best at text inside pictures. Slow: several minutes a picture.",
+        repo: "Ouinche/Ideogram-4.6-dev-MLX-4bit",
+        revision: "57f2a5273b91425b2096719640d93bfa81051c38",
+        size_bytes: 9_657_401_235,
+        license: "Ideogram 4.6 Non-Commercial",
+        commercial: false,
+        references: false,
+        // The repository also has a 5.8 GB prompt writer, which is not used.
+        folder: Some("image-model"),
+        command: Program::Patch("ideogram46_generate.py"),
+        edit_command: None,
+        base_model: "ideogram-4.6",
+        options: &[],
+        memory_bytes: 12 * GB,
     },
 ];
 
@@ -226,6 +288,20 @@ impl ImageHome {
         self.model_dir(model).join("snapshots").join(model.revision)
     }
 
+    /// The model's own folder: the snapshot, or the folder in it that holds the model.
+    fn model_path(&self, model: &ImageModel) -> PathBuf {
+        let snapshot = self.snapshot(model);
+        match model.folder {
+            Some(folder) => snapshot.join(folder),
+            None => snapshot,
+        }
+    }
+
+    /// Where the patches ThingMaker carries are written ([`super::image_patches`]).
+    fn patches_dir(&self) -> PathBuf {
+        self.engine_dir().join("thingmaker-patches")
+    }
+
     fn model_marker(&self, model: &ImageModel) -> PathBuf {
         self.0.join("models").join(format!("{}.json", model.id))
     }
@@ -242,7 +318,7 @@ impl ImageHome {
     }
 
     pub fn is_installed(&self, model: &ImageModel) -> bool {
-        self.model_marker(model).is_file() && self.snapshot(model).is_dir()
+        self.model_marker(model).is_file() && self.model_path(model).is_dir()
     }
 
     /// The installed models, in the list's order.
@@ -553,11 +629,19 @@ pub fn install_engine(home: &ImageHome, user_home: Option<&Path>, cancel: &Atomi
             version = line.trim().to_string();
         }
     })?;
-    for program in MODELS.iter().flat_map(|model| std::iter::once(model.command).chain(model.edit_command)) {
+    let commands = MODELS.iter().flat_map(|model| {
+        let command = match model.command {
+            Program::Mflux(command) => Some(command),
+            Program::Patch(_) => None,
+        };
+        command.into_iter().chain(model.edit_command)
+    });
+    for program in commands {
         if !home.engine_bin(program).is_file() {
             return Err(RunError::Failed(format!("MFLUX installed without {program}")));
         }
     }
+    super::image_patches::install(&home.patches_dir()).map_err(|error| RunError::Failed(format!("could not add ThingMaker's engine patches: {error}")))?;
     let marker = serde_json::to_string(&EngineMarker { mflux: version.clone() }).unwrap_or_default();
     fs::write(home.engine_marker(), marker).map_err(|error| RunError::Failed(error.to_string()))?;
     on_event(InstallEvent::Log { line: format!("MFLUX {version} is ready") });
@@ -582,6 +666,7 @@ pub fn download(home: &ImageHome, model: &ImageModel, cancel: &AtomicBool, on_pr
     let mut command = Command::new(&hf);
     command
         .args(["download", model.repo, "--revision", model.revision])
+        .args(model.folder.map(|folder| ["--include".to_string(), format!("{folder}/*")]).into_iter().flatten())
         .current_dir(home.path())
         .env("HF_HOME", home.hf_home())
         // Plain downloads write growing files, so progress can be measured.
@@ -625,7 +710,7 @@ pub fn download(home: &ImageHome, model: &ImageModel, cancel: &AtomicBool, on_pr
     };
     let _ = worker.join();
     outcome?;
-    if !home.snapshot(model).is_dir() {
+    if !home.model_path(model).is_dir() {
         return Err(RunError::Failed(format!("{} downloaded, but its files are not where they should be", model.name)));
     }
     on_progress(total, total);
@@ -991,6 +1076,9 @@ pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &Ima
         }
     }
 
+    if matches!(model.command, Program::Patch(_)) {
+        super::image_patches::install(&home.patches_dir()).map_err(|error| RunError::Failed(format!("could not add ThingMaker's engine patches: {error}")))?;
+    }
     let low_ram = super::memory_bytes().is_some_and(|memory| memory <= 17 * GB);
     let mut made = Vec::new();
     for (index, target) in targets.iter().enumerate() {
@@ -1001,10 +1089,13 @@ pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &Ima
         make_inside(root, parent)?;
         let extension = target.extension().map(|ext| ext.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
         let temporary = parent.join(format!(".thingmaker-{}.{extension}", uuid::Uuid::new_v4().simple()));
-        let program = home.engine_bin(edit.unwrap_or(model.command));
-        let mut args: Vec<String> = vec![
+        let (program, mut args): (PathBuf, Vec<String>) = match (edit, model.command) {
+            (Some(command), _) | (None, Program::Mflux(command)) => (home.engine_bin(command), Vec::new()),
+            (None, Program::Patch(script)) => (home.engine_bin("python"), vec!["-I".into(), home.patches_dir().join(script).to_string_lossy().into_owned()]),
+        };
+        args.extend([
             "--model".into(),
-            home.snapshot(model).to_string_lossy().into_owned(),
+            home.model_path(model).to_string_lossy().into_owned(),
             "--base-model".into(),
             model.base_model.into(),
             format!("--prompt={}", request.prompt),
@@ -1017,7 +1108,8 @@ pub fn generate(home: &ImageHome, model: &ImageModel, root: &Path, request: &Ima
             "--no-exif".into(),
             "--output".into(),
             temporary.to_string_lossy().into_owned(),
-        ];
+        ]);
+        args.extend(model.options.iter().map(|option| option.to_string()));
         if low_ram {
             args.push("--low-ram".into());
         }
@@ -1574,8 +1666,9 @@ print(im.getpixel((128, 128)), im.getpixel((10, 10)))
     }
 
     /// Against a real image folder, when `THINGMAKER_REAL_IMAGES` names one:
-    /// installs the engine and downloads FLUX.2 [klein] 4B if missing (both
-    /// reach the internet), then makes a picture offline.
+    /// installs the engine and downloads the model if missing (both reach
+    /// the internet), then makes a picture offline. The model is FLUX.2
+    /// [klein] 4B, or the one `THINGMAKER_REAL_IMAGE_MODEL` names.
     #[test]
     fn a_real_picture() {
         let Some(dir) = std::env::var_os("THINGMAKER_REAL_IMAGES") else { return };
@@ -1586,14 +1679,14 @@ print(im.getpixel((128, 128)), im.getpixel((10, 10)))
             let version = install_engine(&home, user.as_deref(), &AtomicBool::new(false), &mut |event| eprintln!("{event:?}")).unwrap();
             eprintln!("engine {version} in {:?}", started.elapsed());
         }
-        let flux = model("flux2-klein-4b").unwrap();
-        if !home.is_installed(flux) {
+        let wanted = std::env::var("THINGMAKER_REAL_IMAGE_MODEL").unwrap_or_else(|_| "flux2-klein-4b".into());
+        let model = self::model(&wanted).expect("a model of the list");
+        if !home.is_installed(model) {
             let started = Instant::now();
-            download(&home, flux, &AtomicBool::new(false), &mut |done, total| eprintln!("{done}/{total}")).unwrap();
+            download(&home, model, &AtomicBool::new(false), &mut |done, total| eprintln!("{done}/{total}")).unwrap();
             eprintln!("downloaded in {:?}", started.elapsed());
         }
         let root = tempfile::tempdir().unwrap();
-        let model = home.installed().first().copied().expect("an installed image model");
         let request = parse_request("A small red cube on a white table, studio light\nSize: 512\nSave as: cube.png\nSeed: 1").unwrap();
         let made = generate(&home, model, root.path(), &request, &AtomicBool::new(false), &mut |progress| eprintln!("{progress:?}")).unwrap();
         eprintln!("{}", reply(model, root.path(), &request, &made, None, true));
