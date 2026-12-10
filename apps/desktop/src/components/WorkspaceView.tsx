@@ -39,7 +39,7 @@ export function homePath(path: string): string {
 function sessionLabel(record: SessionRecord): string {
   const title = record.titleOverlay || record.autoTitle;
   if (title && title !== record.agentSessionId) return title;
-  return t("Session {id}", { id: record.agentSessionId.replace(/^(cx|tm)-/, "").slice(0, 8) });
+  return t("New Session…");
 }
 
 /** A small menu that closes on Escape or a click outside it. */

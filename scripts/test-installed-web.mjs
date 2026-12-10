@@ -92,13 +92,15 @@ try {
     await address.fill("Playwright BrowserContext documentation");
     await address.press("Enter");
     const panel=tab.locator(".office-web");
-    await panel.getByText(/https:\/\/www\.bing\.com\/search/).waitFor();
+    // The address bar shows the page's URL once the search has opened.
+    const shows=prefix=>tab.waitForFunction(p=>document.querySelector('.office-web input[name="address"]')?.value.startsWith(p),prefix);
+    await shows("https://www.bing.com/search");
     const picture=panel.locator("img.web-frame");
     await picture.waitFor();
     assert.ok((await picture.getAttribute("src")).length>1000);
     await address.fill("https://example.com");
     await address.press("Enter");
-    await panel.getByText("https://example.com/",{exact:true}).waitFor();
+    await shows("https://example.com/");
     await picture.waitFor();
     evidence.desktop="Search, public navigation and live frame in the installed ThingMaker window";
     console.log(evidence.desktop);

@@ -43,7 +43,7 @@ fn save_names(state: &AppState, list: &[String]) -> CommandResult<()> {
 }
 
 #[cfg(target_os = "macos")]
-mod store {
+pub(super) mod store {
     use super::{LEGACY_SERVICE, SERVICE};
     use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
     use thingmaker_supervisor::DesktopError;
@@ -79,7 +79,7 @@ mod store {
 }
 
 #[cfg(windows)]
-mod store {
+pub(super) mod store {
     use super::SERVICE;
     use thingmaker_supervisor::DesktopError;
     use windows_sys::Win32::{Foundation::ERROR_NOT_FOUND, Security::Credentials::*};
@@ -144,7 +144,7 @@ mod store {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-mod store {
+pub(super) mod store {
     use thingmaker_supervisor::DesktopError;
 
     pub fn set(_name: &str, _value: &[u8]) -> Result<(), DesktopError> {

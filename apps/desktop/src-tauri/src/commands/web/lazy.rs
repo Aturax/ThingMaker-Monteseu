@@ -99,7 +99,7 @@ mod tests {
         std::fs::write(dir.path().join("tools.json"), r#"{"tools":[{"name":"web_page"}]}"#).unwrap();
         let session = Arc::new(Mutex::new(WebSession {
             command: tokio::process::Command::new("missing-web-runtime.exe"),
-            runtime: None, listener: None, closed: false,
+            sign_ins: false, runtime: None, listener: None, closed: false,
         }));
         let entry = listen(&session, dir.path()).await.unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();

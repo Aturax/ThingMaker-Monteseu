@@ -128,3 +128,112 @@ test("user and agent interact with the same live page without switching control"
     assert.match((await call("web_page")).content[0].text,/fresh/);
   } finally { releaseMutation(); child.stdin.end(); site.close(); }
 });
+
+test("a sign-in made in one session's Web tab is there in the next, at the panel's size", { timeout: 60000 }, async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const profile = await mkdtemp(join(tmpdir(), "web-profile-test-"));
+  const key = (await import("node:crypto")).randomBytes(32).toString("hex");
+  const site = createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    if (req.url === "/login") { res.setHeader("Set-Cookie", "sid=42; Path=/; HttpOnly; Max-Age=3600"); res.end("<p>Welcome</p>"); return; }
+    const who = /(?:^|; )sid=(\w+)/.exec(req.headers.cookie || "")?.[1] || "nobody";
+    res.end(`<p>Signed in as ${who}</p><script>document.body.insertAdjacentHTML("beforeend", "<p>Width " + innerWidth + "</p>")</script>`);
+  });
+  site.listen(0, "127.0.0.1");
+  await once(site, "listening");
+  const url = "http://127.0.0.1:" + site.address().port;
+  async function session(work) {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./session.mjs", import.meta.url))], {
+      env: { ...process.env, THINGMAKER_WEB_ENABLED: "1", THINGMAKER_WEB_TEST_LOOPBACK: "1", THINGMAKER_WEB_PROFILE_DIR: profile,
+        WEB_SCOUT_ENV_FILE: "none", WEB_SCOUT_LLM_PROVIDER: "none" }, windowsHide: true,
+    });
+    child.stderr.pipe(process.stderr);
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const { port, token } = JSON.parse((await lines.next()).value);
+    // As the desktop does: the key first, over the pipe.
+    child.stdin.write(JSON.stringify({ profileKey: key }) + "\n");
+    let seq = 0;
+    const text = async () => {
+      const resp = await fetch("http://127.0.0.1:" + port + "/mcp", { method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++seq, method: "tools/call", params: { name: "web_page", arguments: {} } }) });
+      return (await resp.json()).result.content[0].text;
+    };
+    const ui = async action => {
+      child.stdin.write(JSON.stringify({ id: ++seq, action }) + "\n");
+      const reply = JSON.parse((await lines.next()).value);
+      assert.ok(!reply.error, reply.error);
+      return reply.value;
+    };
+    try { await work(ui, text); } finally {
+      child.stdin.end();
+      await once(child, "exit");
+    }
+  }
+  try {
+    await session(async ui => {
+      const before = await ui({ kind: "signIns" });
+      assert.equal(before.signIns.available, true);
+      assert.equal(before.signIns.sites, 0);
+      await ui({ kind: "open", url: url + "/login" });
+    });
+    await session(async (ui, text) => {
+      const sized = await ui({ kind: "viewport", width: 1200, height: 500 });
+      assert.deepEqual([sized.width, sized.height], [1200, 500]);
+      await ui({ kind: "open", url: url + "/whoami" });
+      assert.match(await text(), /Signed in as 42/);
+      assert.match(await text(), /Width 1200/);
+      assert.equal((await ui({ kind: "signIns" })).signIns.sites, 1);
+      // The page inside shows what the panel holds, and the next sign-out starts clean.
+      const { width, height } = await ui({ kind: "viewport", width: 100, height: 99999 });
+      assert.deepEqual([width, height], [480, 1400]);
+      const forgotten = await ui({ kind: "forgetSignIns" });
+      assert.equal(forgotten.signIns.sites, 0);
+      assert.equal(forgotten.image, null);
+    });
+    await session(async (ui, text) => {
+      await ui({ kind: "open", url: url + "/whoami" });
+      assert.ok((await ui({ kind: "frame" })).image);
+      assert.match(await text(), /Signed in as nobody/);
+    });
+  } finally { site.close(); await rm(profile, { recursive: true, force: true }); }
+});
+
+test("a dialog that scrolls on its own scrolls again and again from the same frame, and to its end", { timeout: 60000 }, async () => {
+  const site = createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    // Like a cookie notice: the page is locked and only the dialog scrolls.
+    res.end(`<body style="margin:0;overflow:hidden"><div style="height:3000px">Behind</div>
+      <div id="dialog" style="position:fixed;inset:20px;overflow-y:auto;background:#fff">
+        <div style="height:1500px">Terms</div><button onclick="document.title='accepted'">Accept all</button></div></body>`);
+  });
+  site.listen(0, "127.0.0.1");
+  await once(site, "listening");
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./session.mjs", import.meta.url))], {
+    env: { ...process.env, THINGMAKER_WEB_ENABLED: "1", THINGMAKER_WEB_TEST_LOOPBACK: "1", WEB_SCOUT_ENV_FILE: "none", WEB_SCOUT_LLM_PROVIDER: "none" }, windowsHide: true,
+  });
+  child.stderr.pipe(process.stderr);
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  await lines.next();
+  let seq = 0;
+  const ui = async action => {
+    child.stdin.write(JSON.stringify({ id: ++seq, action }) + "\n");
+    const reply = JSON.parse((await lines.next()).value);
+    assert.ok(!reply.error, reply.error);
+    return reply.value;
+  };
+  try {
+    await ui({ kind: "viewport", width: 500, height: 600 });
+    const first = await ui({ kind: "open", url: "http://127.0.0.1:" + site.address().port });
+    // The dialog, not the locked page behind it.
+    assert.deepEqual(first.scroll, { top: 0, height: 1500 + 21, view: 560 });
+    const once1 = await ui({ kind: "scroll", x: 250, y: 300, dy: 300, revision: first.revision, navigation: first.navigation });
+    // The same frame again: scrolling changed the page, and must not refuse the next tick.
+    const once2 = await ui({ kind: "scroll", x: 250, y: 300, dy: 300, revision: first.revision, navigation: first.navigation });
+    assert.deepEqual([once1.scroll.top, once2.scroll.top], [300, 600]);
+    const end = await ui({ kind: "scrollTo", fraction: 1, navigation: first.navigation });
+    assert.equal(end.scroll.top, end.scroll.height - end.scroll.view);
+  } finally { child.stdin.end(); site.close(); }
+});

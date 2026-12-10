@@ -90,6 +90,22 @@ export const IconFolder = (p: IconProps) => (
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
   </Svg>
 );
+export const IconFolderOpen = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M3 18V7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v1" />
+    <path d="M3 18 5.6 11.4A2 2 0 0 1 7.46 10H20a1 1 0 0 1 .95 1.32l-2.24 6.72A2 2 0 0 1 16.81 19H4a1 1 0 0 1-1-1Z" />
+  </Svg>
+);
+export const IconExpand = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+  </Svg>
+);
+export const IconShrink = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />
+  </Svg>
+);
 export const IconChevron = ({ open, ...p }: IconProps & { open?: boolean }) => (
   <Svg {...p} style={{ transform: open ? "rotate(90deg)" : undefined, transition: "transform 120ms" }}>
     <path d="m9 6 6 6-6 6" />
