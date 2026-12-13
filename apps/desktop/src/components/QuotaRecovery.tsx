@@ -54,7 +54,11 @@ export function QuotaRecovery({ sessionId }: { sessionId: string }) {
       targets.push({ key: provider, provider, label: PROVIDER_LABELS[provider], disabled: !installed || info?.auth?.loggedIn !== true || Boolean(info?.auth?.setupRequired) });
     }
   }
-  const target = targets.find((candidate) => candidate.key === selected && !candidate.disabled);
+  const handoff = session.projection.quotaHandoff;
+  const handoffKey = handoff && JSON.stringify([handoff.provider, handoff.accountId]);
+  const selection = selected || handoffKey || "";
+  const target = targets.find((candidate) => candidate.key === selection && !candidate.disabled);
+  const reset = session.projection.quotaResetAt;
   const choose = async () => {
     if (!target || locked.current || active) return;
     locked.current = true;
@@ -74,6 +78,7 @@ export function QuotaRecovery({ sessionId }: { sessionId: string }) {
     <section aria-label={t("Continue after a usage limit")} className="banner quota-recovery">
       <strong>{t("{provider} reported that this session's usage limit was reached.", { provider: PROVIDER_LABELS[source] })}</strong>
       <p className="small">{t("You can wait for the limit to reset, or prepare a continuation with another signed-in account or provider.")}</p>
+      {reset !== undefined && <p className="small">{t("Usage resets at {time}", { time: new Date(reset).toLocaleString() })}</p>}
       <button aria-expanded={open} className="button button-small" disabled={working} onClick={() => setOpen(!open)} type="button">
         {t("Continue with another account or provider")}
       </button>
@@ -81,7 +86,7 @@ export function QuotaRecovery({ sessionId }: { sessionId: string }) {
         <div className="quota-recovery-options">
           <label className="field">
             {t("Continue with")}
-            <select aria-label={t("Continue with")} className="select" disabled={working} onChange={(event) => setSelected(event.target.value)} value={selected}>
+            <select aria-label={t("Continue with")} className="select" disabled={working} onChange={(event) => setSelected(event.target.value)} value={selection}>
               <option value="">{t("Choose an account or provider")}</option>
               {targets.map((entry) => <option disabled={entry.disabled} key={entry.key} value={entry.key}>{entry.label}{entry.disabled ? ` · ${t("not available")}` : ""}</option>)}
             </select>

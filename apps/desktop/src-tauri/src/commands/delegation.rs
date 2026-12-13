@@ -218,12 +218,16 @@ pub fn watch_orchestrator(state: &AppState, actor: &SessionActor, account: Accou
     let Some(delegation) = state.delegation.get().cloned() else { return };
     delegation.attach_chat_lead(actor);
     let mut subscription = actor.subscribe();
+    let storage = state.inner_arc();
     tauri::async_runtime::spawn(async move {
+        let mut account = account;
         while let Some(event) = subscription.recv().await {
             match &event.payload {
+                SessionEvent::QuotaHop { to_provider, to_account, .. } => account = AccountKey::new(*to_provider, to_account),
                 SessionEvent::Quota(snapshot) => delegation.note_account_quota(account.clone(), snapshot.clone()),
-                SessionEvent::Turn(TurnEffect::Settled { phase: TurnPhase::Failed, error, stop_reason, .. })
-                    if error.as_deref().or(stop_reason.as_deref()).is_some_and(looks_rate_limited) => delegation.note_account_refusal_for_model(&account, model.as_deref()),
+                SessionEvent::Turn(TurnEffect::Settled { phase: TurnPhase::Failed, error, stop_reason, rate_limit, .. })
+                    if error.as_deref().or(stop_reason.as_deref()).is_some_and(looks_rate_limited)
+                    && (rate_limit.is_none() || !storage.with_storage(thingmaker_supervisor::quota_fallback::quota_fallback_enabled).unwrap_or(false)) => delegation.note_account_refusal_for_model(&account, model.as_deref()),
                 SessionEvent::Exited(_) => break,
                 _ => {}
             }
@@ -265,6 +269,56 @@ struct HostLauncher {
 }
 
 impl WorkerLauncher for HostLauncher {
+    fn quota_fallback_enabled(&self) -> bool {
+        self.app.state::<AppState>().with_storage(|storage| {
+            thingmaker_supervisor::quota_fallback::quota_fallback_enabled(storage).unwrap_or(false)
+        })
+    }
+
+    fn quota_candidates(&self, wanted: &thingmaker_supervisor::quota_fallback::Wanted) -> BoxFuture<Vec<thingmaker_supervisor::quota_fallback::Candidate>> {
+        use thingmaker_supervisor::{agents::accounts::{Account, DEFAULT_ACCOUNT, supports_accounts}, quota_fallback::Candidate};
+
+        let app = self.app.clone();
+        let wanted = wanted.clone();
+        Box::pin(async move {
+            let provider = wanted.provider;
+            if !supports_accounts(provider) { return Vec::new() }
+            let state = app.state::<AppState>();
+            let Ok(resolved) = state.resolve_provider(provider) else { return Vec::new() };
+            let scratch = state.data_dir.join("provider-probe");
+            let accounts = std::iter::once(Account { provider, id: DEFAULT_ACCOUNT.into(), label: String::new() })
+                .chain(state.accounts().into_iter().filter(|account| account.provider == provider))
+                .filter_map(|account| {
+                    let folder = state.try_account_folder(provider, Some(&account.id)).ok()?;
+                    Some((account, folder))
+                }).collect::<Vec<_>>();
+            tauri::async_runtime::spawn_blocking(move || std::thread::scope(|scope| {
+                let resolved = &resolved;
+                let scratch = &scratch;
+                let wanted = &wanted;
+                let probes: Vec<_> = accounts.into_iter().map(|(account, folder)| scope.spawn(move || {
+                    let auth = super::providers::auth_status(resolved, folder.as_deref(), true);
+                    let candidate = Candidate::from_auth(&account, &auth);
+                    if !candidate.subscription_confirmed { return None }
+                    if let Some(model) = wanted.model.as_deref() {
+                        let offered = super::providers::account_models(resolved, scratch, folder.as_deref()).ok()?;
+                        let ids: Vec<_> = offered.into_iter().filter(|entry| {
+                            !entry.needs_credits && wanted.effort.as_ref().is_none_or(|effort| entry.efforts.is_empty() || entry.efforts.contains(effort))
+                        }).map(|entry| entry.id).collect();
+                        let offered = if provider == Provider::Claude {
+                            thingmaker_supervisor::agents::claude::launch::offered_model(model, &ids).is_some()
+                        } else {
+                            ids.iter().any(|id| id == model)
+                        };
+                        if !offered { return None }
+                    }
+                    Some(candidate)
+                })).collect();
+                probes.into_iter().filter_map(|probe| probe.join().ok().flatten()).collect()
+            })).await.unwrap_or_default()
+        })
+    }
+
     fn account(&self, orchestrator: &str, slot: &thingmaker_supervisor::delegation::WorkerSlot) -> AccountKey {
         let state = self.app.state::<AppState>();
         let id = slot.account_id.clone().unwrap_or_else(|| worker_account(&state, orchestrator, slot.provider));

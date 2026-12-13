@@ -135,6 +135,10 @@ pub struct SessionRecord {
     pub workspace_id: String,
     /// The agent's own id for the session.
     pub agent_session_id: String,
+    #[serde(skip)]
+    pub native_account_id: Option<String>,
+    #[serde(skip)]
+    pub native_workspace_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_overlay: Option<String>,
     /// The title the session had, kept after it closes: the provider's own
@@ -157,6 +161,18 @@ pub struct SessionRecord {
     pub created_at: i64,
 }
 
+impl SessionRecord {
+    pub fn native_resume_id(&self, workspace_id: &str, root: &str, provider: Provider, account_id: &str) -> Option<&str> {
+        self.can_resume_native(workspace_id, root, provider, account_id).then_some(&self.agent_session_id)
+    }
+
+    pub fn can_resume_native(&self, workspace_id: &str, root: &str, provider: Provider, account_id: &str) -> bool {
+        self.workspace_id == workspace_id && self.provider == provider
+            && self.native_account_id.as_deref() == Some(account_id)
+            && self.native_workspace_root.as_deref() == Some(root)
+    }
+}
+
 const WORKSPACE_COLUMNS: &str =
     "id, environment_id, canonical_root, display_path, workspace_hash, trust_state, trust_digest, trusted_at, created_at";
 
@@ -176,7 +192,7 @@ fn row_to_workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord
 }
 
 const SESSION_COLUMNS: &str =
-    "id, workspace_id, agent_session_id, title_overlay, origin, archive_state, pinned, last_seen, created_at, provider, parent_session_id, auto_title";
+    "id, workspace_id, agent_session_id, title_overlay, origin, archive_state, pinned, last_seen, created_at, provider, parent_session_id, auto_title, native_account_id, native_workspace_root";
 
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     let origin: String = row.get(4)?;
@@ -196,6 +212,8 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
         provider: Provider::parse(&row.get::<_, String>(9)?).unwrap_or_default(),
         parent_session_id: row.get(10)?,
         auto_title: row.get(11)?,
+        native_account_id: row.get(12)?,
+        native_workspace_root: row.get(13)?,
     })
 }
 
@@ -411,6 +429,8 @@ impl Storage {
             id,
             workspace_id: workspace_id.into(),
             agent_session_id: agent_session_id.into(),
+            native_account_id: None,
+            native_workspace_root: None,
             title_overlay: None,
             auto_title: None,
             origin,
@@ -432,9 +452,48 @@ impl Storage {
         let transaction = self.conn().unchecked_transaction()?;
         let record = self.session_upsert(workspace_id, agent_id, origin, provider)?;
         // A stored null is an inherited launch policy. A missing key is an older row.
-        self.setting_set(RESOURCE_SELECTION, &record.id, &resources)?;
+        self.session_set_resources(&record.id, resources)?;
         transaction.commit()?;
         Ok(record)
+    }
+
+    /// Record the native creation and its resource policy in one transaction.
+    pub fn session_create_native(
+        &self, workspace_id: &str, agent_id: &str, origin: SessionOrigin, provider: Provider,
+        account_id: &str, resources: Option<&ResourceSelection>,
+    ) -> Result<SessionRecord, StorageError> {
+        let tx = self.conn().unchecked_transaction()?;
+        let row = self.session_create_native_in_transaction(workspace_id, agent_id, origin, provider, account_id, resources)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub(crate) fn session_create_native_in_transaction(
+        &self, workspace_id: &str, agent_id: &str, origin: SessionOrigin, provider: Provider,
+        account_id: &str, resources: Option<&ResourceSelection>,
+    ) -> Result<SessionRecord, StorageError> {
+        let root = self.workspace_get(workspace_id)?.ok_or_else(|| StorageError::NotFound("session workspace missing".into()))?.canonical_root;
+        if self.session_by_agent_id(workspace_id, agent_id)?.is_some() {
+            return Err(StorageError::Conflict("A fresh attachment returned a previously recorded native session ID".into()));
+        }
+        let mut row = self.session_upsert(workspace_id, agent_id, origin, provider)?;
+        let changed = self.conn().execute(
+            "UPDATE sessions SET native_account_id = ?3, native_workspace_root = ?4
+             WHERE id = ?1 AND provider = ?2 AND (native_account_id IS NULL OR native_account_id = ?3)
+             AND (native_workspace_root IS NULL OR native_workspace_root = ?4)",
+            params![row.id, provider.as_str(), account_id, root],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::Conflict("Native session belongs to another account, provider or workspace".into()));
+        }
+        self.session_set_resources(&row.id, resources)?;
+        row.native_account_id = Some(account_id.into());
+        row.native_workspace_root = Some(root);
+        Ok(row)
+    }
+
+    fn session_set_resources(&self, id: &str, resources: Option<&ResourceSelection>) -> Result<(), StorageError> {
+        self.setting_set(RESOURCE_SELECTION, id, &resources)
     }
 
     pub fn session_resources(&self, id: &str) -> Result<Option<Option<ResourceSelection>>, StorageError> {

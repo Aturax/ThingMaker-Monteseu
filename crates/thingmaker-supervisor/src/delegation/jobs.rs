@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::combo::{AccountKey, Combo, QuotaBook, Route, WorkerSlot, route};
+use crate::quota_fallback::{Candidate, Resolution, Wanted, resolve};
 use crate::{
     DesktopError,
     acp::updates::{ContentBlock, SessionUpdate},
@@ -190,6 +191,12 @@ pub trait TeamExtension: Send + Sync {
 
 /// The host's side: opening a worker session, and forgetting one.
 pub trait WorkerLauncher: Send + Sync {
+    fn quota_fallback_enabled(&self) -> bool { false }
+
+    fn quota_candidates(&self, _wanted: &Wanted) -> BoxFuture<Vec<Candidate>> {
+        Box::pin(async { Vec::new() })
+    }
+
     fn account(&self, _orchestrator: &str, slot: &WorkerSlot) -> AccountKey {
         AccountKey::for_slot(slot)
     }
@@ -287,6 +294,8 @@ pub struct JobView {
     /// The worker asked for, when another one took the task, and why.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerouted_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<JobFallback>,
     /// The job this one follows up, in the same worker session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,
@@ -318,6 +327,14 @@ pub struct JobView {
     /// among the jobs it awaits by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobFallback {
+    pub from_account: String,
+    pub to_account: String,
+    pub reason: String,
 }
 
 /// What `delegate` takes.
@@ -370,6 +387,7 @@ struct JobRecord {
     view: JobView,
     slot: WorkerSlot,
     revision: Option<String>,
+    substitute: bool,
     actor: Option<SessionActor>,
     /// The worker's own MCP token, while its session is open.
     token: Option<String>,
@@ -477,6 +495,14 @@ impl Delegation {
     /// settings inputs before calling this method.
     pub fn with_quotas<T>(&self, f: impl FnOnce(&mut QuotaBook) -> T) -> T {
         f(&mut self.quotas())
+    }
+
+    pub(crate) fn quota_fallback_enabled(&self) -> bool {
+        self.inner.launcher.quota_fallback_enabled()
+    }
+
+    pub(crate) async fn quota_candidates(&self, wanted: &Wanted) -> Vec<Candidate> {
+        self.inner.launcher.quota_candidates(wanted).await
     }
 
     /// Makes `session` an orchestrator with `combo`, and returns the token
@@ -588,8 +614,12 @@ impl Delegation {
     }
 
     pub fn note_account_refusal_for_model(&self, account: &AccountKey, model: Option<&str>) {
+        self.note_account_refusal_with_reset(account, model, None);
+    }
+
+    fn note_account_refusal_with_reset(&self, account: &AccountKey, model: Option<&str>, reset: Option<u64>) {
         let observed_at = now_unix_ms();
-        self.quotas().note_refusal_for_model(account, model, observed_at);
+        self.quotas().note_refusal_with_reset(account, model, reset, observed_at);
     }
 
     pub fn quota(&self, account: &AccountKey) -> Option<QuotaSnapshot> {
@@ -642,13 +672,15 @@ impl Delegation {
     fn candidate_revisions(&self, session: &str, args: &DelegateArgs) -> Revisions {
         let (team, follow_up) = {
             let state = self.state();
-            let follow_up = args.continue_job.as_deref().and_then(|id| state.jobs.get(id)).map(|record| record.slot.name.clone());
+            let follow_up = args.continue_job.as_deref().and_then(|id| state.jobs.get(id)).map(|record| {
+                (record.slot.name.clone(), record.substitute.then(|| record.account.clone()))
+            });
             (state.orchestrators.get(session).map(|orchestrator| (orchestrator.root.clone(), team_for(&orchestrator.combo, args, orchestrator.provider))), follow_up)
         };
         let Some((root, team)) = team else { return Revisions::default() };
         // A follow-up stays with its own worker; a new job may go to anyone.
-        let members = team.workers.iter().filter(|slot| follow_up.as_ref().is_none_or(|name| *name == slot.name)).cloned().map(|slot| {
-            let account = self.inner.launcher.account(session, &slot);
+        let members = team.workers.iter().filter(|slot| follow_up.as_ref().is_none_or(|(name, _)| *name == slot.name)).cloned().map(|slot| {
+            let account = follow_up.as_ref().and_then(|(_, account)| account.clone()).unwrap_or_else(|| self.inner.launcher.account(session, &slot));
             let mut resolved = slot.clone();
             resolved.account_id = Some(account.id.clone());
             let revision = self.inner.launcher.revision(session, &root, &resolved).map_err(|error| error.message);
@@ -672,6 +704,7 @@ impl Delegation {
         let shown = chat_message.and_then(|id| self.state().orchestrators.get(session).and_then(|team| team.chat.summary(id)));
         let shown = shown.as_deref().unwrap_or(task);
         let now = now_unix_ms();
+        let fallback_enabled = self.quota_fallback_enabled();
         let mut queued: Option<(Wait, u64)>;
         let mut attempt = 0;
         let (view, slot, account, reuse, root, orchestrator_provider, resume, resume_revision) = loop {
@@ -712,6 +745,7 @@ impl Delegation {
             }
             let mut resume = None;
             let mut resume_revision = None;
+            let mut substitute = false;
             let (route, reuse) = match args.continue_job.as_deref().filter(|id| !id.trim().is_empty()) {
                 Some(previous) => {
                     let Some(record) = state.jobs.get(previous).filter(|record| record.view.orchestrator == session) else {
@@ -729,6 +763,7 @@ impl Delegation {
                         return Err("This worker's configuration changed. Delegate a new job to start a fresh session with its current resources.".into());
                     }
                     let route = Route { account: account_for(current), slot: current.clone(), rerouted_from: None };
+                    substitute = record.substitute;
                     if state.jobs.values().any(|other| other.view.orchestrator == session && other.address == record.address && !other.view.status.is_finished()) {
                         return Err(format!("Job {previous}'s worker is busy with another follow-up."));
                     }
@@ -745,7 +780,7 @@ impl Delegation {
                         return Err(format!("Job {previous}'s worker is no longer open; delegate a new job instead."));
                     }
                 }
-                None => match route(&combo, args.worker.as_deref(), args.capability.as_deref(), &quotas, &[], now, account_for) {
+                None => match initial_route(&combo, &args, &quotas, now, fallback_enabled, account_for) {
                     Ok(route) => (route, None),
                     Err(error) => {
                         // Only limits in the way: the job is queued to wait
@@ -787,6 +822,7 @@ impl Delegation {
                 result: None,
                 error: None,
                 rerouted_from: route.rerouted_from.clone(),
+                fallback: None,
                 // Only a job that really follows another: an agent that fills
                 // in `continue_job: ""` is starting a fresh worker, which
                 // needs the brief and its standing instructions.
@@ -814,7 +850,7 @@ impl Delegation {
                 let handle = view.worker_session.as_ref()?;
                 state.jobs.values().find(|r| r.view.orchestrator == session && r.view.worker_session.as_ref() == Some(handle))
             }).map(|record| record.address.clone()).unwrap_or_else(|| id.clone());
-            state.jobs.insert(id.clone(), JobRecord { account: route.account.clone(), address, chat_message, view: view.clone(), slot: route.slot.clone(), revision, actor: reuse.as_ref().map(|(_, actor)| actor.clone()), token });
+            state.jobs.insert(id.clone(), JobRecord { account: route.account.clone(), address, chat_message, view: view.clone(), slot: route.slot.clone(), revision, substitute, actor: reuse.as_ref().map(|(_, actor)| actor.clone()), token });
             state.order.entry(session.to_string()).or_default().push(id);
             break (view, route.slot, route.account, reuse.map(|(_, actor)| actor), root, orchestrator_provider, resume, resume_revision);
         };
@@ -849,7 +885,7 @@ impl Delegation {
         let mcp_token = self.state().jobs.get(&job_id).and_then(|record| record.token.clone());
         let spec = WorkerSpec { orchestrator: session.to_string(), root, slot, account, job_id: job_id.clone(), title, mcp_token, resume, resume_revision };
         let queued = queued.map(|(wait, _)| wait);
-        tokio::spawn(async move { service.run(job_id, spec, prompt, reuse, args, queued).await });
+        tokio::spawn(async move { service.run(spec, prompt, reuse, args, queued, fallback_enabled).await });
         Ok(view)
     }
 
@@ -866,13 +902,99 @@ impl Delegation {
         }))
     }
 
-    async fn run(&self, job_id: String, spec: WorkerSpec, prompt: String, reuse: Option<SessionActor>, args: DelegateArgs, queued: Option<Wait>) {
+    async fn quota_recovery(&self, spec: &WorkerSpec, args: &DelegateArgs, visited: &[AccountKey], refused: bool) -> Result<(Route, Option<JobFallback>), Limit> {
+        let wanted = Wanted {
+            provider: spec.account.provider, preferred_account: spec.account.id.clone(),
+            model: spec.slot.model.clone(), effort: spec.slot.effort.clone(),
+        };
+        let mut candidates = self.quota_candidates(&wanted).await;
+        let (resolution, reset) = self.with_quotas(|book| {
+            let now = now_unix_ms();
+            if let Some(capability) = args.capability.as_deref() {
+                candidates.retain(|candidate| book.capability_blocked(&candidate.account, capability.trim(), now).is_none());
+            }
+            let reset = book.cooldown_for(&spec.account, wanted.model.as_deref(), now).map(|cooldown| cooldown.until_unix_ms);
+            (resolve(&wanted, &candidates, book, now, visited), reset)
+        });
+        if !refused && reset.is_none() {
+            return Ok((Route { slot: spec.slot.clone(), account: spec.account.clone(), rerouted_from: None }, None));
+        }
+        let earliest = match resolution {
+            Resolution::Resolved { target, hop: Some(hop) } => {
+                let fallback = JobFallback { from_account: hop.from, to_account: hop.to, reason: hop.reason };
+                let route = Route {
+                    slot: spec.slot.clone(), account: AccountKey::new(target.provider, target.account_id),
+                    rerouted_from: Some(format!("{} ({}: {})", spec.slot.name, fallback.from_account, fallback.reason)),
+                };
+                return Ok((route, Some(fallback)));
+            }
+            Resolution::Exhausted { earliest_reset_unix_ms } => earliest_reset_unix_ms,
+            Resolution::Resolved { .. } => None,
+        };
+        let named = args.capability.is_none().then_some(spec.slot.name.as_str());
+        if let Some(Ok(route)) = self.route_current(&spec.orchestrator, args, named, visited) {
+            return Ok((route, None));
+        }
+        let resets_at_unix_ms = earliest.into_iter().chain(reset).min();
+        let mut reason = format!("{}'s eligible accounts are exhausted", spec.slot.provider.label());
+        if let Some(reset) = resets_at_unix_ms {
+            reason.push_str(&format!("; earliest quota reset is {}", super::combo::format_reset(reset / 1000)));
+        }
+        Err(Limit { reason, resets_at_unix_ms, capability: None })
+    }
+
+    fn replace_worker(&self, spec: &mut WorkerSpec, route: Route, fallback: Option<JobFallback>) -> bool {
+        let view = {
+            let mut state = self.state();
+            let Some(record) = state.jobs.get_mut(&spec.job_id) else { return false };
+            if record.view.status.is_finished() { return false }
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            let old_token = record.token.replace(token.clone());
+            record.slot = route.slot.clone();
+            record.account = route.account.clone();
+            record.revision = None;
+            record.substitute = fallback.is_some();
+            record.actor = None;
+            record.view.worker = route.slot.name.clone();
+            record.view.provider = route.slot.provider;
+            record.view.model = route.slot.model.clone();
+            record.view.effort = route.slot.effort.clone();
+            record.view.rerouted_from = route.rerouted_from;
+            if fallback.is_some() { record.view.fallback = fallback; }
+            record.view.status = JobStatus::Starting;
+            record.view.worker_session = None;
+            record.view.agent_session_id = None;
+            record.view.worker_closed = false;
+            record.view.warm = false;
+            let view = record.view.clone();
+            if let Some(old) = old_token { state.worker_tokens.remove(&old); }
+            state.worker_tokens.insert(token.clone(), WorkerIdentity {
+                orchestrator: spec.orchestrator.clone(), provider: route.slot.provider,
+                root: spec.root.clone(), name: route.slot.name.clone(), job_id: spec.job_id.clone(),
+            });
+            spec.mcp_token = Some(token);
+            view
+        };
+        spec.account = route.account;
+        spec.slot = route.slot;
+        spec.resume = None;
+        spec.resume_revision = None;
+        (self.inner.on_change)(&view);
+        self.bump();
+        true
+    }
+
+    async fn run(&self, spec: WorkerSpec, prompt: String, reuse: Option<SessionActor>, args: DelegateArgs, queued: Option<Wait>, fallback_enabled: bool) {
         let mut spec = spec;
+        let job_id = spec.job_id.clone();
+        let mut rotates = fallback_enabled && args.continue_job.as_deref().is_none_or(|id| id.trim().is_empty());
         let mut excluded: Vec<AccountKey> = Vec::new();
         let mut actor = reuse;
         let mut wait = queued;
         let mut attempt = 0u32;
         let mut next_prompt = prompt.clone();
+        let mut refused = false;
+        let mut work_possible = false;
         // Held until the job ends, for a job on a local model.
         let mut local_turn: Option<tokio::sync::OwnedSemaphorePermit> = None;
         loop {
@@ -888,7 +1010,7 @@ impl Delegation {
                 }
                 // Nothing open yet (the job was queued): the team and the
                 // limits may have changed while it waited, so route again.
-                if actor.is_none() {
+                if actor.is_none() && !rotates {
                     let routed = self.route_current(&spec.orchestrator, &args, args.worker.as_deref(), &excluded);
                     match routed {
                         Some(Ok(next)) => {
@@ -921,6 +1043,40 @@ impl Delegation {
                     }
                 }
             }
+            if rotates && (refused || self.quotas().cooldown_for(&spec.account, spec.slot.model.as_deref(), now_unix_ms()).is_some()) {
+                let mut visited = excluded.clone();
+                if !visited.contains(&spec.account) { visited.push(spec.account.clone()); }
+                let recovery = self.quota_recovery(&spec, &args, &visited, refused).await;
+                refused = false;
+                match recovery {
+                    Ok((next, _)) if next.account == spec.account => {}
+                    Ok((next, fallback)) => {
+                        excluded = visited;
+                        if let Ok(view) = self.job(&spec.orchestrator, &job_id)
+                            && !view.chat && (view.warm || next.slot != spec.slot)
+                        {
+                            let provider = self.orchestrator_of(&spec.orchestrator).map_or(spec.slot.provider, |(provider, _)| provider);
+                            let brief = read_brief(&spec.root);
+                            next_prompt = worker_prompt(args.task.trim(), &args.files, provider, false, brief.as_deref(), next.slot.prompt.as_deref());
+                        }
+                        if let Some(worker) = actor.take() {
+                            self.release_worker(&job_id, &worker).await;
+                        }
+                        if !self.replace_worker(&mut spec, next, fallback) { return }
+                        // Revalidate after releasing the old session and publishing the hop.
+                        continue;
+                    }
+                    Err(limit) if self.state().retry.enabled => {
+                        wait = Some(Wait { limit, partial: None });
+                        continue;
+                    }
+                    Err(limit) => {
+                        self.finish(&job_id, JobStatus::Failed, None, Some(limit.reason));
+                        return;
+                    }
+                }
+            }
+            if fallback_enabled && self.cancelled(&job_id) { return }
             if spec.slot.provider == Provider::Local && local_turn.is_none() {
                 match self.wait_for_local_model(&job_id).await {
                     Some(permit) => local_turn = Some(permit),
@@ -943,6 +1099,13 @@ impl Delegation {
                             worker
                         }
                         Err(error) => {
+                            if rotates && error.code != crate::ErrorCode::OutcomeUnknown
+                                && (error.code == crate::ErrorCode::RateLimit || looks_rate_limited(&error.message))
+                            {
+                                self.note_account_refusal_with_reset(&spec.account, spec.slot.model.as_deref(), error.rate_limit.and_then(|limit| limit.reset_at_unix_ms));
+                                refused = true;
+                                continue;
+                            }
                             self.finish(&job_id, JobStatus::Failed, None, Some(format!("{} could not start: {}", spec.slot.describe(), error.message)));
                             return;
                         }
@@ -977,7 +1140,7 @@ impl Delegation {
             // An image model reads its whole prompt as the picture to make,
             // so it gets the task alone, whichever worker the job began on.
             let sent = if spec.slot.is_local_image() { image_prompt(&args.task, &args.files, spec.slot.prompt.as_deref()) } else { next_prompt.clone() };
-            let outcome = self.turn(&job_id, &worker, &spec.account, &sent).await;
+            let outcome = self.turn(&job_id, &worker, &spec.account, &sent, fallback_enabled).await;
             match outcome {
                 TurnOutcome::Done { text, limited: None } => {
                     if !spec.slot.provider.worker_team_server() {
@@ -987,6 +1150,8 @@ impl Delegation {
                     return;
                 }
                 TurnOutcome::Done { text, limited: Some(limit) } => {
+                    rotates = false;
+                    work_possible = true;
                     // The turn ended, but what it was for did not happen: the
                     // image tool's own limit. New jobs that need it wait too.
                     let policy = self.state().retry;
@@ -1006,14 +1171,25 @@ impl Delegation {
                     self.finish(&job_id, JobStatus::Cancelled, None, Some("cancelled".into()));
                     return;
                 }
-                TurnOutcome::Failed { error, rate_limited, produced, transient } => {
+                TurnOutcome::Failed { error, rate_limited, reset, produced, transient } => {
+                    work_possible |= produced;
+                    rotates &= !work_possible;
                     if rate_limited {
-                        self.note_account_refusal_for_model(&spec.account, spec.slot.model.as_deref());
+                        self.note_account_refusal_with_reset(&spec.account, spec.slot.model.as_deref(), reset);
+                        if rotates && !produced {
+                            actor = Some(worker);
+                            refused = true;
+                            continue;
+                        }
+                        if fallback_enabled && work_possible {
+                            self.finish(&job_id, JobStatus::Failed, None, Some(error));
+                            return;
+                        }
                     }
                     // A refusal before any work moves the job to another
                     // worker that fits, once per account. A follow-up stays:
                     // its context is in this worker.
-                    if rate_limited && !produced && args.continue_job.is_none() {
+                    if !fallback_enabled && rate_limited && !produced && args.continue_job.is_none() {
                         excluded.push(spec.account.clone());
                         let named = args.capability.is_none().then_some(spec.slot.name.as_str());
                         let next = self.route_current(&spec.orchestrator, &args, named, &excluded);
@@ -1041,7 +1217,12 @@ impl Delegation {
                         excluded.retain(|account| *account != spec.account);
                     }
                     if (rate_limited || transient) && self.state().retry.enabled {
-                        let resets = if rate_limited { self.quotas().available_again_ms(&spec.account, now_unix_ms()) } else { None };
+                        let resets = if rate_limited {
+                            let book = self.quotas();
+                            let now = now_unix_ms();
+                            let pooled = fallback_enabled.then(|| book.cooldown_for(&spec.account, spec.slot.model.as_deref(), now)).flatten();
+                            pooled.map(|cooldown| cooldown.until_unix_ms).or_else(|| book.available_again_ms(&spec.account, now))
+                        } else { None };
                         let reason = if rate_limited {
                             format!("{} is out of quota", spec.slot.provider.label())
                         } else {
@@ -1290,7 +1471,7 @@ impl Delegation {
     }
 
     /// One worker turn: submit, then read the stream until it settles.
-    async fn turn(&self, job_id: &str, worker: &SessionActor, account: &AccountKey, prompt: &str) -> TurnOutcome {
+    async fn turn(&self, job_id: &str, worker: &SessionActor, account: &AccountKey, prompt: &str, fallback_enabled: bool) -> TurnOutcome {
         let mut subscription = worker.subscribe();
         // A job a chat message started: the transcript is told whose prompt
         // this is before it is written.
@@ -1299,17 +1480,24 @@ impl Delegation {
         }
         match worker.submit_text(format!("{job_id}-{}", now_unix_ms()), prompt).await {
             Ok(SubmissionOutcome::Accepted) => self.chat_accepted(job_id),
-            Ok(SubmissionOutcome::Rejected { error }) | Ok(SubmissionOutcome::OutcomeUnknown { error }) | Err(error) => {
-                return TurnOutcome::Failed { rate_limited: looks_rate_limited(&error.message), error: format!("the worker did not take the task: {}", error.message), produced: false, transient: false };
+            Ok(SubmissionOutcome::Rejected { error, .. }) => {
+                let rate_limited = (fallback_enabled && error.code == crate::ErrorCode::RateLimit) || looks_rate_limited(&error.message);
+                let reset = error.rate_limit.filter(|_| fallback_enabled).and_then(|limit| limit.reset_at_unix_ms);
+                return TurnOutcome::Failed { rate_limited, reset, error: format!("the worker did not take the task: {}", error.message), produced: false, transient: false };
+            }
+            Ok(SubmissionOutcome::OutcomeUnknown { error }) | Err(error) => {
+                return TurnOutcome::Failed { rate_limited: !fallback_enabled && looks_rate_limited(&error.message), reset: None, error: format!("the worker did not take the task: {}", error.message), produced: false, transient: false };
             }
         }
         let mut messages: Vec<(String, String)> = Vec::new();
         let mut tool_calls = std::collections::HashSet::new();
         let mut image_limit: Option<Limit> = None;
         let mut image_made = false;
+        let mut execution_possible = false;
         while let Some(event) = subscription.recv().await {
             match &event.payload {
                 SessionEvent::Update(SessionUpdate::AgentMessage(message)) => {
+                    execution_possible |= !message.content.is_empty();
                     let text: String = message.content.iter().filter_map(|block| if let ContentBlock::Text { text } = block { Some(text.as_str()) } else { None }).collect();
                     match messages.iter_mut().find(|(id, _)| *id == message.message_id) {
                         Some((_, existing)) if message.replace => *existing = text,
@@ -1318,6 +1506,7 @@ impl Delegation {
                     }
                 }
                 SessionEvent::Update(SessionUpdate::ToolCall(patch)) | SessionEvent::Update(SessionUpdate::ToolCallUpdate(patch)) => {
+                    execution_possible = true;
                     match image_outcome(patch.raw_output.as_ref()) {
                         Some(ImageOutcome::Made) => image_made = true,
                         Some(ImageOutcome::Limited(limit)) => image_limit = Some(limit),
@@ -1331,9 +1520,9 @@ impl Delegation {
                     }
                 }
                 SessionEvent::Quota(snapshot) => self.note_account_quota(account.clone(), snapshot.clone()),
-                SessionEvent::Turn(TurnEffect::Settled { phase, error, stop_reason, .. }) => {
+                SessionEvent::Turn(TurnEffect::Settled { phase, error, stop_reason, rate_limit, .. }) => {
                     let text = messages.iter().rev().map(|(_, text)| text.trim()).find(|text| !text.is_empty()).unwrap_or("").to_string();
-                    let produced = !text.is_empty() || !tool_calls.is_empty();
+                    let produced = !text.is_empty() || !tool_calls.is_empty() || (fallback_enabled && execution_possible);
                     // An image the tool refused for its limit, and none made
                     // since: what the task was for did not happen.
                     let limited = if image_made { None } else { image_limit.clone() };
@@ -1342,13 +1531,16 @@ impl Delegation {
                         TurnPhase::Cancelled => TurnOutcome::Cancelled,
                         _ => {
                             let error = error.clone().or_else(|| stop_reason.clone()).unwrap_or_else(|| format!("the turn ended as {phase:?}"));
-                            let rate_limited = looks_rate_limited(&error);
+                            let rate_limited = (!fallback_enabled || *phase == TurnPhase::Failed)
+                                && ((fallback_enabled && rate_limit.is_some()) || looks_rate_limited(&error));
+                            let reset = rate_limit.filter(|_| fallback_enabled).and_then(|limit| limit.reset_at_unix_ms);
                             let transient = !rate_limited && looks_transient(&error);
-                            TurnOutcome::Failed { error, rate_limited, produced, transient }
+                            TurnOutcome::Failed { error, rate_limited, reset, produced, transient }
                         }
                     };
                 }
                 SessionEvent::SnapshotNeeded { .. } => {
+                    execution_possible = true;
                     // Lagged past the settle, perhaps: the actor knows.
                     if let Ok(snapshot) = worker.snapshot().await
                         && !snapshot.foreground.is_active()
@@ -1358,17 +1550,17 @@ impl Delegation {
                         return match snapshot.foreground {
                             TurnPhase::Succeeded => TurnOutcome::Done { text, limited: if image_made { None } else { image_limit.clone() } },
                             TurnPhase::Cancelled => TurnOutcome::Cancelled,
-                            phase => TurnOutcome::Failed { error: format!("the turn ended as {phase:?}"), rate_limited: false, produced: !text.is_empty(), transient: false },
+                            phase => TurnOutcome::Failed { error: format!("the turn ended as {phase:?}"), rate_limited: false, reset: None, produced: !text.is_empty(), transient: false },
                         };
                     }
                 }
                 SessionEvent::Exited(_) => {
-                    return TurnOutcome::Failed { error: "the worker's process exited".into(), rate_limited: false, produced: !messages.is_empty(), transient: false };
+                    return TurnOutcome::Failed { error: "the worker's process exited".into(), rate_limited: false, reset: None, produced: !messages.is_empty(), transient: false };
                 }
                 _ => {}
             }
         }
-        TurnOutcome::Failed { error: "the worker's event stream closed".into(), rate_limited: false, produced: !messages.is_empty(), transient: false }
+        TurnOutcome::Failed { error: "the worker's event stream closed".into(), rate_limited: false, reset: None, produced: !messages.is_empty(), transient: false }
     }
 
     /// Cancels a job; its worker's turn is interrupted.
@@ -1509,7 +1701,7 @@ enum TurnOutcome {
     Cancelled,
     /// `transient`: a server-side hiccup worth waiting out (overloaded,
     /// dropped stream), as opposed to the account's limit (`rate_limited`).
-    Failed { error: String, rate_limited: bool, produced: bool, transient: bool },
+    Failed { error: String, rate_limited: bool, reset: Option<u64>, produced: bool, transient: bool },
 }
 
 enum ImageOutcome {
@@ -1612,6 +1804,23 @@ const TEAM_CHANGED: &str = "The team kept changing while this job was being dele
 /// standing instructions go with each new task, so editing those keeps it.
 fn same_abilities(open: &WorkerSlot, slot: &WorkerSlot) -> bool {
     open.name == slot.name && open.provider == slot.provider && open.account_id == slot.account_id && open.model == slot.model && open.effort == slot.effort && open.resources == slot.resources
+}
+
+fn initial_route(combo: &Combo, args: &DelegateArgs, quotas: &QuotaBook, now: u64, fallback_enabled: bool, account_for: impl Fn(&WorkerSlot) -> AccountKey) -> Result<Route, String> {
+    let standard = || route(combo, args.worker.as_deref(), args.capability.as_deref(), quotas, &[], now, &account_for);
+    if !fallback_enabled { return standard() }
+    let without_account_limits = || route(combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], now, &account_for);
+    if args.worker.as_deref().is_some_and(|name| !name.trim().is_empty())
+        && let Ok(named) = without_account_limits()
+        && args.capability.as_deref().is_none_or(|capability| quotas.capability_blocked(&named.account, capability.trim(), now).is_none())
+    {
+        return Ok(named);
+    }
+    standard().or_else(|error| {
+        without_account_limits().ok().filter(|next| {
+            args.capability.as_deref().is_none_or(|capability| quotas.capability_blocked(&next.account, capability.trim(), now).is_none())
+        }).ok_or(error)
+    })
 }
 
 /// What a worker is told. It has none of the orchestrator's conversation, so

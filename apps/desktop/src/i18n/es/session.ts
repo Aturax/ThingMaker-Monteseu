@@ -1,5 +1,9 @@
 /** Spanish for the session strings, keyed by their English text. */
 export const session: Record<string, string> = {
+  "{from} → {to} ({reason})": "{from} → {to} ({reason})",
+  "usage limit": "límite de uso",
+  "primary account available": "cuenta principal disponible",
+  "Usage resets at {time}": "El límite de uso se restablece el {time}",
   "Continue after a usage limit": "Continuar tras agotar la cuota",
   "{provider} reported that this session's usage limit was reached.": "{provider} ha indicado que esta sesión ha agotado su límite de uso.",
   "You can wait for the limit to reset, or prepare a continuation with another signed-in account or provider.": "Puedes esperar a que se restablezca el límite o preparar la continuación con otra cuenta o proveedor conectado.",

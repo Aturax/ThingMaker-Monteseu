@@ -49,6 +49,7 @@ pub struct AppState {
     pub web_sessions: Mutex<HashMap<String, Result<crate::commands::web::Connection, String>>>,
     pub storage: Arc<Mutex<Storage>>,
     pub actors: Mutex<HashMap<String, SessionActor>>,
+    pub opening_native_sessions: Mutex<std::collections::HashSet<String>>,
     /// Canonical root per live session id, for worktree cleanup safety.
     pub actor_roots: Mutex<HashMap<String, PathBuf>>,
     /// The id the *agent* knows a live attachment by, per attachment handle.
@@ -102,6 +103,7 @@ impl AppState {
             pending_update: Mutex::new(None),
             storage,
             actors: Mutex::new(HashMap::new()),
+            opening_native_sessions: Mutex::new(std::collections::HashSet::new()),
             agent_session_ids: Mutex::new(HashMap::new()),
             actor_roots: Mutex::new(HashMap::new()),
             auth_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -158,6 +160,9 @@ impl AppState {
     /// handle, which is right for a resumed attachment (its handle is the
     /// agent's id).
     pub fn agent_session_id(&self, id: &str) -> String {
+        if let Some(native) = self.actor(id).and_then(|actor| actor.current_native_id()) {
+            return native;
+        }
         self.agent_session_ids
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -246,11 +251,18 @@ impl AppState {
     /// handle or by the id its agent keeps it under. A second process on it
     /// would write the same transcript.
     pub fn conversation_attached(&self, agent_session_id: &str) -> bool {
-        self.agent_session_ids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .any(|(handle, agent)| handle == agent_session_id || agent == agent_session_id)
+        let actors = self.actors.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if actors.iter().any(|(handle, actor)| handle == agent_session_id
+            || actor.current_native_id().as_deref() == Some(agent_session_id))
+        {
+            return true;
+        }
+        let ids = self.agent_session_ids.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // An entry whose actor has since moved to another native id is stale;
+        // one with no actor yet (a reserved handle) still counts.
+        ids.iter().any(|(handle, native)| handle == agent_session_id
+            || (native == agent_session_id
+                && actors.get(handle).is_none_or(|actor| actor.current_native_id().is_none())))
     }
 
     pub fn actor_ids(&self) -> Vec<String> {

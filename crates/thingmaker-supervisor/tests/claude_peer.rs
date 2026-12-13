@@ -892,3 +892,241 @@ async fn refused_native_stop_keeps_the_task_running() {
     assert_eq!(actor.background_tasks().await.unwrap()[0].state, BackgroundTaskState::Running);
     actor.stop().await.unwrap();
 }
+
+mod chat_quota {
+    use super::*;
+    use std::{path::Path, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+    use thingmaker_supervisor::{
+        DesktopError,
+        delegation::{AccountKey, Delegation, jobs::{BoxFuture, WorkerLauncher, WorkerSpec}},
+        quota_fallback::{Candidate, Wanted},
+        storage::{Storage, settings::GLOBAL_SCOPE, workspaces::SessionOrigin},
+        supervisor::{SubmissionOutcome, TurnEffect, TurnPhase, chat_quota::ChatQuota},
+    };
+
+    struct NoWorkers;
+
+    impl WorkerLauncher for NoWorkers {
+        fn quota_candidates(&self, wanted: &Wanted) -> BoxFuture<Vec<Candidate>> {
+            let provider = wanted.provider;
+            Box::pin(async move {
+                ["primary", "secondary"].into_iter().map(|id| Candidate {
+                    account: AccountKey::new(provider, id),
+                    subscription_confirmed: true,
+                }).collect()
+            })
+        }
+
+        fn launch(&self, _: WorkerSpec) -> BoxFuture<Result<SessionActor, DesktopError>> {
+            panic!("normal chat must not open a worker")
+        }
+        fn released(&self, _: &str) {}
+    }
+
+    fn now() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
+    async fn open(root: &Path, behavior: &str, enabled: bool) -> (SessionActor, ChatQuota) {
+        let mut config = config(&[], None, PermissionStance::AcceptEdits, root).expect("Python");
+        let primary = root.join("primary");
+        let driver = root.join("fixture.py");
+        std::fs::write(&driver, r#"
+import os, pathlib, runpy, sys, uuid
+fixture, behavior, ledger = sys.argv[1:]
+profile = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]).name
+with open(ledger, "a", encoding="utf-8") as file:
+    print(profile, file=file)
+sys.argv = [fixture, "--session=" + str(uuid.uuid4())]
+if profile == "secondary" and behavior == "replacement-exits":
+    sys.exit(7)
+if profile == "primary" and behavior.startswith("--"):
+    sys.argv.append(behavior)
+runpy.run_path(fixture, run_name="__main__")
+"#).unwrap();
+        let AgentLaunch::Claude(options) = &mut config.launch else { unreachable!() };
+        options.config_dir = Some(primary.clone());
+        options.args = vec![
+            driver.to_string_lossy().into_owned(), mock().to_string_lossy().into_owned(),
+            behavior.into(), root.join("launches").to_string_lossy().into_owned(),
+        ];
+
+        let storage = Storage::open(&root.join("chat.db")).unwrap();
+        let workspace = storage.workspace_upsert(&root.to_string_lossy(), &root.to_string_lossy(), "test").unwrap();
+        storage.setting_set("notifications", GLOBAL_SCOPE, &serde_json::json!({ "quotaFallbackEnabled": enabled })).unwrap();
+
+        let quotas = ChatQuota {
+            delegation: Delegation::new(Arc::new(NoWorkers), |_| {}),
+            storage: Arc::new(Mutex::new(storage)), workspace_id: workspace.id,
+            primary_account: "primary".into(), data_dir: root.into(),
+        };
+        config.account_id = Some("primary".into());
+        config.chat_quota = Some(quotas.clone());
+        let actor = SessionActor::open(config).await.unwrap();
+        quotas.storage.lock().unwrap().session_create_native(
+            &quotas.workspace_id, &actor.current_native_id().unwrap(), SessionOrigin::Desktop,
+            Provider::Claude, "primary", None,
+        ).unwrap();
+        (actor, quotas)
+    }
+
+    fn cool(quota: &ChatQuota, account: &str, reset: u64) {
+        quota.delegation.with_quotas(|book| book.record_refusal(
+            &AccountKey::new(Provider::Claude, account), None, "5h limit".into(),
+            Some(reset), now(),
+        )).unwrap();
+    }
+
+    async fn turn(actor: &SessionActor, id: &str) -> (SubmissionOutcome, Vec<SessionEvent>) {
+        turn_until(actor, id, |event| matches!(event, SessionEvent::Turn(TurnEffect::Settled { .. }))).await
+    }
+
+    async fn turn_until(actor: &SessionActor, id: &str, done: impl FnMut(&SessionEvent) -> bool) -> (SubmissionOutcome, Vec<SessionEvent>) {
+        let mut events = actor.subscribe();
+        let outcome = actor.submit_text(id, "my request").await.unwrap();
+        let seen = collect(&mut events, Duration::from_secs(10), done).await;
+        (outcome, seen)
+    }
+
+    #[tokio::test]
+    async fn chat_quota_rotates_before_writing_and_returns_after_reset() {
+        let root = tempfile::tempdir().unwrap();
+        let (actor, quota) = open(root.path(), "", true).await;
+        let original = actor.current_native_id().unwrap();
+        let handle = actor.handle().clone();
+        cool(&quota, "primary", now() + 60_000);
+        let before = actor.snapshot().await.unwrap().config_options;
+        let (_, events) = turn(&actor, "first").await;
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::QuotaHop { from_account, to_account, degraded: false, .. }
+            if from_account == "primary" && to_account == "secondary")));
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::Turn(TurnEffect::Settled { phase: TurnPhase::Succeeded, .. }))));
+        let snapshot = actor.snapshot().await.unwrap();
+        assert_eq!(snapshot.handle, handle);
+        assert_eq!(snapshot.config_options, before);
+        assert_ne!(snapshot.agent_session_id.as_deref(), Some(original.as_str()));
+
+        quota.delegation.with_quotas(|book| book.reset_cooldowns(Default::default(), now())).unwrap();
+        let (_, events) = turn(&actor, "next").await;
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::QuotaHop { from_account, to_account, archive: Some(_), .. }
+            if from_account == "secondary" && to_account == "primary")));
+        let current = actor.current_native_id().unwrap();
+        assert_ne!(current, original, "the current context is on the newer branch");
+        actor.stop().await.unwrap();
+        let storage = Storage::open(&root.path().join("chat.db")).unwrap();
+        let active = storage.session_by_agent_id(&quota.workspace_id, &current).unwrap().unwrap();
+        let link = thingmaker_supervisor::supervisor::chat_quota::stored_continuation(&storage, &active.id).unwrap();
+        assert_eq!(link.primary_account, "primary");
+        assert_eq!(link.continuation.from_agent_session_id, snapshot.agent_session_id.unwrap());
+        assert!(link.continuation.archive.is_some());
+        let original = storage.session_by_agent_id(&quota.workspace_id, &original).unwrap().unwrap();
+        assert!(original.can_resume_native(&quota.workspace_id, &root.path().to_string_lossy(), Provider::Claude, "primary"));
+        assert!(!original.can_resume_native(&quota.workspace_id, &root.path().to_string_lossy(), Provider::Claude, "secondary"));
+    }
+
+    #[tokio::test]
+    async fn chat_quota_resends_once_only_for_a_typed_refusal_before_work() {
+        for (flag, switch) in [("--limit", true), ("--tool-then-limit", false), ("--chat-incomplete-limit", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let (actor, _) = open(root.path(), flag, true).await;
+            let (_, events) = if switch {
+                turn(&actor, "request").await
+            } else {
+                turn_until(&actor, "request", |event| matches!(event, SessionEvent::QuotaHandoff { .. })).await
+            };
+            assert_eq!(events.iter().filter(|e| matches!(e, SessionEvent::QuotaHop { .. })).count(), usize::from(switch));
+            assert_eq!(events.iter().filter(|e| matches!(e, SessionEvent::Submission {
+                state: thingmaker_supervisor::supervisor::SubmissionState::Writing, request_id, ..
+            } if request_id == "request")).count(), if switch { 2 } else { 1 });
+            let phases = events.iter().filter_map(|e| match e {
+                SessionEvent::Turn(TurnEffect::Settled { phase, rate_limit, .. }) => Some((*phase, rate_limit.is_some())),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(phases, if switch { vec![(TurnPhase::Succeeded, false)] } else { vec![(TurnPhase::Failed, true)] });
+            let expected = if switch { "primary\nsecondary\n" } else { "primary\n" };
+            assert_eq!(std::fs::read_to_string(root.path().join("launches")).unwrap().replace("\r\n", "\n"), expected);
+            assert_eq!(events.iter().any(|e| matches!(e, SessionEvent::QuotaHandoff { account_id, .. } if account_id == "secondary")), !switch);
+            actor.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_quota_keeps_an_unknown_outcome_for_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let (actor, _) = open(root.path(), "--chat-unknown-limit", true).await;
+        let (_, events) = turn_until(&actor, "unknown", |event| matches!(event, SessionEvent::QuotaHandoff { .. })).await;
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::Turn(TurnEffect::Settled {
+            phase: TurnPhase::Unknown, rate_limit: Some(_), ..
+        }))));
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::Submission {
+            state: thingmaker_supervisor::supervisor::SubmissionState::OutcomeUnknown, rate_limit: Some(_), ..
+        })));
+        assert!(!events.iter().any(|e| matches!(e, SessionEvent::QuotaHop { .. })));
+        actor.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_quota_replacement_failure_keeps_the_original_attachment_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let (actor, quota) = open(root.path(), "replacement-exits", true).await;
+        let old = actor.current_native_id().unwrap();
+        cool(&quota, "primary", now() + 60_000);
+
+        let (outcome, events) = turn(&actor, "switch").await;
+        assert!(matches!(outcome, SubmissionOutcome::Rejected { .. }));
+        assert!(!events.iter().any(|e| matches!(e, SessionEvent::QuotaHop { .. } | SessionEvent::Exited(_))));
+        assert_eq!(actor.current_native_id().as_deref(), Some(old.as_str()));
+
+        quota.delegation.with_quotas(|book| book.reset_cooldowns(Default::default(), now())).unwrap();
+        let (outcome, events) = turn(&actor, "original").await;
+        assert!(matches!(outcome, SubmissionOutcome::Accepted));
+        assert!(events.iter().any(|e| matches!(e, SessionEvent::Turn(TurnEffect::Settled { phase: TurnPhase::Succeeded, .. }))));
+        actor.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_quota_exhaustion_preserves_the_earliest_reset_and_opt_out_sends_normally() {
+        for enabled in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (actor, quota) = open(root.path(), "", enabled).await;
+            let earliest = now() + 30_000;
+            cool(&quota, "primary", earliest + 60_000);
+            cool(&quota, "secondary", earliest);
+            let (outcome, events) = turn(&actor, "same").await;
+            if enabled {
+                let SubmissionOutcome::Rejected { error } = outcome else { panic!("{outcome:?}") };
+                assert_eq!(error.rate_limit.unwrap().reset_at_unix_ms, Some(earliest));
+                assert!(!events.iter().any(|event| matches!(event, SessionEvent::Submission { state: thingmaker_supervisor::supervisor::SubmissionState::Writing, .. })));
+            } else {
+                assert!(matches!(outcome, SubmissionOutcome::Accepted));
+                assert!(events.iter().any(|e| matches!(e, SessionEvent::Turn(TurnEffect::Settled { phase: TurnPhase::Succeeded, .. }))));
+            }
+            assert!(!events.iter().any(|e| matches!(e, SessionEvent::QuotaHop { .. } | SessionEvent::QuotaHandoff { .. })));
+            actor.stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_native_resume_is_scoped_to_the_creating_account_and_workspace() {
+    use thingmaker_supervisor::{
+        storage::{Storage, workspaces::SessionOrigin},
+        supervisor::AttachmentState,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let path = root.path().to_string_lossy();
+    let workspace = storage.workspace_upsert(&path, &path, "test").unwrap();
+    let row = storage.session_create_native(&workspace.id, AGENT_SESSION, SessionOrigin::Desktop, Provider::Claude, "work", None).unwrap();
+    assert!(row.native_resume_id(&workspace.id, "moved", Provider::Claude, "work").is_none());
+
+    for account in ["personal", "work"] {
+        let resume = row.native_resume_id(&workspace.id, &path, Provider::Claude, account);
+        let config = config(&[], resume, PermissionStance::AcceptEdits, root.path()).expect("Python");
+        let actor = SessionActor::open(config).await.unwrap();
+        let history = actor.history(0, 10_000).await.unwrap();
+        let loaded = history.iter().any(|event| matches!(&event.payload,
+            SessionEvent::Attachment { state: AttachmentState::Replaying, .. }));
+        assert_eq!(loaded, account == "work");
+        actor.stop().await.unwrap();
+    }
+}

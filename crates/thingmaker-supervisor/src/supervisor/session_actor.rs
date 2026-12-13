@@ -18,7 +18,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -45,7 +45,9 @@ use crate::{
         updates::{AvailableCommand, ContentBlock, MessageUpdate, SessionUpdate, ToolPatch, cap_chars, decode_update},
     },
     agents::{AgentLaunch, Provider, claude, codex},
-    error::{DesktopError, ErrorCode},
+    delegation::AccountKey,
+    error::{DesktopError, ErrorCode, RateLimit},
+    quota_fallback::Wanted,
     ids::{DecimalId, SessionHandle},
     security::EnvironmentProfile,
     transport::{ExitInfo, Incoming, RequestId, TransportError, jsonrpc, limits},
@@ -53,6 +55,7 @@ use crate::{
 
 use super::{
     background::{self, BackgroundTask, BackgroundTaskState},
+    chat_quota::{self, ChatBranch, ChatQuota, QuotaContinuation, Switch},
     connection::Connection,
 };
 
@@ -124,6 +127,9 @@ pub struct SessionActorConfig {
     /// message id); `None` copies the whole conversation.
     pub fork_at: Option<String>,
     pub before_prompt: Option<BeforePrompt>,
+    /// Present only on ordinary chat attachments.
+    pub chat_quota: Option<ChatQuota>,
+    pub quota_continuation: Option<QuotaContinuation>,
     /// Keeps generated skill-only plugins alive for this actor's lifetime.
     pub builtin_web: bool,
     pub resource_files: Option<Arc<tempfile::TempDir>>,
@@ -153,6 +159,8 @@ impl SessionActorConfig {
             fork_from: None,
             fork_at: None,
             before_prompt: None,
+            chat_quota: None,
+            quota_continuation: None,
             builtin_web: false,
             resource_files: None,
             #[cfg(windows)]
@@ -291,6 +299,8 @@ pub struct Snapshot {
     pub web_available: bool,
     /// The agent's own id for the session, once `session/new` has answered.
     pub agent_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_continuation: Option<QuotaContinuation>,
     pub process: ProcessState,
     pub attachment: AttachmentState,
     pub capabilities: Option<CapabilitySnapshot>,
@@ -360,8 +370,9 @@ enum Command {
 }
 
 enum Internal {
-    InitializeResult(Result<Value, TransportError>),
-    AttachResult(Result<Value, TransportError>),
+    QuotaSelected { request_id: String, result: Result<Option<Switch>, DesktopError> },
+    InitializeResult(u64, Result<Value, TransportError>),
+    AttachResult(u64, Result<Value, TransportError>),
     PromptWritten {
         request_id: String,
     },
@@ -402,6 +413,7 @@ enum Internal {
 pub struct SessionActor {
     handle: SessionHandle,
     account_id: Option<String>,
+    native_id: Arc<RwLock<Option<String>>>,
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<Arc<EventEnvelope>>,
     /// Ollama endpoint and exact served name, retained until explicit stop.
@@ -465,6 +477,7 @@ impl SessionActor {
         let (internal_tx, internal_rx) = mpsc::channel(256);
         let (ready_tx, ready_rx) = oneshot::channel();
 
+        let native_id = Arc::new(RwLock::new(None));
         let state = ActorState {
             handle: handle.clone(),
             config: config.clone(),
@@ -479,6 +492,14 @@ impl SessionActor {
             reducer: SessionReducer::new(generation),
             expected_session_id: session_id,
             agent_session_id: None,
+            native_id: Arc::clone(&native_id),
+            quota_attempt: None,
+            quota_pending: None,
+            quota_rotation: None,
+            replacement_incoming: None,
+            branch_start: DecimalId(0),
+            bootstrap_epoch: 0,
+            quota_echo_prefix: None,
             tool_calls: BTreeMap::new(),
             detached: BTreeMap::new(),
             background: BTreeMap::new(),
@@ -515,6 +536,7 @@ impl SessionActor {
             Ok(Ok(())) => Ok(SessionActor {
                 handle,
                 account_id,
+                native_id,
                 commands: commands_tx,
                 events: events_tx,
                 local_model,
@@ -526,6 +548,10 @@ impl SessionActor {
 
     pub fn account_id(&self) -> Option<&str> {
         self.account_id.as_deref()
+    }
+
+    pub fn current_native_id(&self) -> Option<String> {
+        self.native_id.read().ok()?.clone()
     }
 
     pub fn handle(&self) -> &SessionHandle {
@@ -676,6 +702,55 @@ impl SessionActor {
     }
 }
 
+struct QuotaAttempt {
+    id: String,
+    wanted: Wanted,
+    account: AccountKey,
+    blocks: Vec<Value>,
+    retried: bool,
+    activity: bool,
+    stream_intact: bool,
+    signal: Option<RateLimit>,
+}
+
+impl QuotaAttempt {
+    fn can_retry(&self, typed_refusal: bool, cancelling: bool) -> bool {
+        typed_refusal && !self.retried && !self.activity && self.stream_intact && !cancelling
+    }
+}
+
+enum QuotaResult {
+    Unchanged,
+    Retrying,
+    Failed { error: DesktopError, handoff: Option<AccountKey> },
+}
+
+struct PendingQuotaPrompt {
+    session_id: String,
+    id: String,
+    blocks: Vec<Value>,
+    reply: Option<Reply<SubmissionOutcome>>,
+    retried: bool,
+}
+
+struct Rotation {
+    prompt: PendingQuotaPrompt,
+    from_account: String,
+    switch: Switch,
+    transcript: String,
+    previous: PreviousAttachment,
+}
+
+struct PreviousAttachment {
+    transport: Connection,
+    incoming: Option<mpsc::Receiver<Incoming>>,
+    launch: AgentLaunch,
+    process: ProcessState,
+    capabilities: Option<CapabilitySnapshot>,
+    config_options: Value,
+    commands: Vec<AvailableCommand>,
+}
+
 struct ActorState {
     handle: SessionHandle,
     config: SessionActorConfig,
@@ -690,6 +765,14 @@ struct ActorState {
     reducer: SessionReducer,
     expected_session_id: String,
     agent_session_id: Option<String>,
+    native_id: Arc<RwLock<Option<String>>>,
+    quota_attempt: Option<QuotaAttempt>,
+    quota_pending: Option<PendingQuotaPrompt>,
+    quota_rotation: Option<Rotation>,
+    replacement_incoming: Option<mpsc::Receiver<Incoming>>,
+    branch_start: DecimalId,
+    bootstrap_epoch: u64,
+    quota_echo_prefix: Option<String>,
     tool_calls: BTreeMap<String, ToolPatch>,
     detached: BTreeMap<String, DetachedCallState>,
     /// Background commands by task id.
@@ -857,6 +940,8 @@ impl ActorState {
     fn can_prompt_now(&self) -> bool {
         !self.reducer.foreground().is_active()
             && self.pending_submits.is_empty()
+            && self.quota_pending.is_none()
+            && self.quota_rotation.is_none()
             && self.queue_sending.is_none()
             && self.attachment == AttachmentState::Attached
             && self.process != ProcessState::Exited
@@ -1145,6 +1230,23 @@ impl ActorState {
     }
 
     fn handle_update(&mut self, update: SessionUpdate) {
+        if let Some(attempt) = &mut self.quota_attempt {
+            match &update {
+                SessionUpdate::AgentMessage(message) | SessionUpdate::AgentThought(message) => {
+                    attempt.activity |= !message.content.is_empty();
+                    if let Some(text) = message.content.iter().find_map(|block| match block {
+                        ContentBlock::Text { text } if claude::quota::looks_like_rate_limit(text) => Some(text),
+                        _ => None,
+                    }) {
+                        attempt.signal = Some(text_rate_limit(text));
+                    }
+                }
+                SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_) | SessionUpdate::Unknown(_) => {
+                    attempt.activity = true;
+                }
+                _ => {}
+            }
+        }
         self.last_progress = Instant::now();
         let update = match update {
             SessionUpdate::ConfigOptions { config_options } => SessionUpdate::ConfigOptions { config_options: self.shape_options(config_options) },
@@ -1222,10 +1324,14 @@ impl ActorState {
                 self.flush_chunk();
                 let stop_reason = state.stop_reason.clone();
                 let state_name = state.state.clone();
-                self.apply_turn(TurnInput::StateUpdate {
-                    state: &state_name,
-                    stop_reason: stop_reason.as_deref(),
-                });
+                // Keep the turn owned until the prompt response establishes
+                // whether the provider accepted it or refused it.
+                if state_name != "idle" || self.quota_attempt.is_none() {
+                    self.apply_turn(TurnInput::StateUpdate {
+                        state: &state_name,
+                        stop_reason: stop_reason.as_deref(),
+                    });
+                }
             }
             SessionUpdate::ConfigOptions { config_options } => {
                 self.config_options = config_options.clone();
@@ -1240,6 +1346,13 @@ impl ActorState {
                         .or_else(|| claude::quota_from_usage_meta(meta, now_unix_ms()))
                 });
                 if let Some(quota) = quota {
+                    if quota.status == crate::agents::events::QuotaStatus::Rejected
+                        && let Some(attempt) = &mut self.quota_attempt
+                    {
+                        attempt.signal = Some(RateLimit {
+                            reset_at_unix_ms: quota.available_again_at().and_then(|seconds| seconds.checked_mul(1000)),
+                        });
+                    }
                     self.emit(SessionEvent::Quota(quota));
                 }
             }
@@ -1259,10 +1372,20 @@ impl ActorState {
     }
 
     async fn handle_incoming(&mut self, incoming: Incoming) {
+        if let Some(attempt) = &mut self.quota_attempt {
+            match &incoming {
+                Incoming::Protocol(_) | Incoming::StdoutOverflow { .. } | Incoming::Exited(_) => attempt.stream_intact = false,
+                Incoming::Request { .. } => attempt.activity = true,
+                _ => {}
+            }
+        }
         match incoming {
             Incoming::Notification { method, params } => match method.as_str() {
                 "session/update" => {
                     let Some(params) = params else {
+                        if let Some(attempt) = &mut self.quota_attempt {
+                            attempt.stream_intact = false;
+                        }
                         self.emit(SessionEvent::AgentOutput {
                             text: "Ignored session/update without params".into(),
                         });
@@ -1286,12 +1409,16 @@ impl ActorState {
                             let update = self.name_message(update);
                             self.handle_update(update)
                         }
-                        Some(Err(error)) => self.emit(SessionEvent::AgentOutput {
-                            text: format!("Ignored malformed desktop update: {error}"),
-                        }),
-                        None => self.emit(SessionEvent::AgentOutput {
-                            text: "Ignored session/update without update".into(),
-                        }),
+                        malformed => {
+                            if let Some(attempt) = &mut self.quota_attempt {
+                                attempt.stream_intact = false;
+                            }
+                            let text = match malformed {
+                                Some(Err(error)) => format!("Ignored malformed desktop update: {error}"),
+                                _ => "Ignored session/update without update".into(),
+                            };
+                            self.emit(SessionEvent::AgentOutput { text });
+                        }
                     }
                 }
                 "$/cancel_request" | "$/cancelRequest" => {}
@@ -1377,10 +1504,16 @@ impl ActorState {
     }
 
     fn handle_exit(&mut self, info: ExitInfo) {
+        if let Some(rotation) = self.quota_rotation.take() {
+            self.abandon_rotation(rotation, DesktopError::not_ready("Replacement agent exited during startup"));
+            return;
+        }
         self.flush_chunk();
         self.exit = Some(info.clone());
         self.set_process(ProcessState::Exited);
-        self.apply_turn(TurnInput::TransportLost);
+        let loss = self.quota_attempt.as_ref().and_then(|attempt| attempt.signal)
+            .map_or(TurnInput::TransportLost, TurnInput::TransportLostWithRateLimit);
+        self.apply_turn(loss);
         let active: Vec<String> = self
             .detached
             .iter()
@@ -1621,13 +1754,327 @@ impl ActorState {
 
     /// Writes `session/prompt`. `reply` is the caller waiting on acceptance;
     /// the queue sends with none.
-    fn start_prompt(&mut self, session_id: String, request_id: String, mut blocks: Vec<Value>, reply: Option<Reply<SubmissionOutcome>>) {
+    fn initialize_transport(&mut self) {
+        self.process = ProcessState::Starting;
+        self.emit(SessionEvent::Process { state: ProcessState::Starting, pid: self.transport.pid() });
+        self.set_process(ProcessState::Negotiating);
+        let claude_adapter = matches!(&self.launch, AgentLaunch::Claude(options)
+            if options.local.as_ref().is_none_or(|local| local.kind == crate::agents::local::LocalKind::Agent));
+        let handshake = capabilities::initialize_params(&self.config.client, claude_adapter);
+        self.bootstrap_epoch += 1;
+        let epoch = self.bootstrap_epoch;
+        self.spawn_request("initialize", handshake, self.config.timeouts.control, None, move |result| Internal::InitializeResult(epoch, result));
+    }
+
+    fn emit_rejection(&mut self, id: &str, error: &DesktopError) {
+        self.emit(SessionEvent::Submission {
+            request_id: id.into(), state: SubmissionState::Rejected,
+            message: Some(error.message.clone()), rate_limit: error.rate_limit,
+        });
+    }
+
+    fn reject_quota_prompt(&mut self, prompt: PendingQuotaPrompt, error: DesktopError) {
+        self.emit_rejection(&prompt.id, &error);
+        self.return_to_queue(&prompt.id, &error.message);
+        if !self.reducer.foreground().is_active() {
+            self.apply_turn(TurnInput::PromptAccepted);
+        }
+        if error.code == ErrorCode::Cancelled {
+            self.apply_turn(TurnInput::StateUpdate { state: "idle", stop_reason: Some("cancelled") });
+        } else {
+            self.apply_turn(TurnInput::PromptFailed { error: &error.message, rate_limit: error.rate_limit });
+        }
+        if let Some(reply) = prompt.reply {
+            let _ = reply.send(Ok(SubmissionOutcome::Rejected { error }));
+        }
+    }
+
+    fn finish_quota_failure(&mut self, id: String, error: DesktopError) {
+        self.submitted_prompts.remove(&id);
+        let reply = self.pending_submits.remove(&id).flatten();
+        if error.code == ErrorCode::OutcomeUnknown {
+            self.emit(SessionEvent::Submission {
+                request_id: id.clone(), state: SubmissionState::OutcomeUnknown,
+                message: Some(error.message.clone()), rate_limit: error.rate_limit,
+            });
+            self.return_to_queue(&id, &error.message);
+            self.apply_turn(TurnInput::PromptOutcomeUnknown { error: &error.message, rate_limit: error.rate_limit });
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(SubmissionOutcome::OutcomeUnknown { error }));
+            }
+            return;
+        }
+        let prompt = PendingQuotaPrompt {
+            session_id: self.expected_session_id.clone(), id, blocks: Vec::new(), reply, retried: false,
+        };
+        if self.process == ProcessState::Exited {
+            self.emit_rejection(&prompt.id, &error);
+        } else {
+            self.reject_quota_prompt(prompt, error);
+        }
+    }
+
+    async fn handle_quota_result(
+        &mut self, attempt: QuotaAttempt, result: &Result<Value, TransportError>,
+    ) -> QuotaResult {
+        let Some((quota, _, _)) = self.quota_context() else { return QuotaResult::Unchanged };
+        let error = match result {
+            Err(TransportError::Remote(rpc)) => Some(errors::map_rpc(rpc)),
+            Err(other) if attempt.signal.is_some() => Some(errors::map_transport_error(other.clone())),
+            Ok(value) if value["stopReason"] == "refusal" && attempt.signal.is_some() =>
+                Some(DesktopError::protocol("The provider refused the turn after reporting its usage limit")),
+            _ => None,
+        };
+        let Some(mut error) = error else { return QuotaResult::Unchanged };
+        let typed_refusal = matches!(result, Err(TransportError::Remote(_))) && error.code == ErrorCode::RateLimit;
+        let signal = error.rate_limit.filter(|limit| limit.reset_at_unix_ms.is_some()).or(attempt.signal).or(error.rate_limit).or_else(||
+            claude::quota::looks_like_rate_limit(&error.message).then(|| text_rate_limit(&error.message))
+        );
+        let Some(signal) = signal else { return QuotaResult::Unchanged };
+        if matches!(result, Err(error) if !matches!(error, TransportError::Remote(_))) {
+            error = DesktopError::outcome_unknown(error.message);
+        }
+        error.rate_limit = Some(signal);
+        let now = now_unix_ms();
+        quota.record_refusal(&attempt.account, &attempt.wanted, &error, now);
+        let auto = attempt.can_retry(typed_refusal, self.reducer.foreground() == TurnPhase::Cancelling)
+            && self.process == ProcessState::Ready && self.rotation_idle() && !self.stopping;
+        let wanted = attempt.wanted.clone();
+        let current = attempt.account.clone();
+        let tried = current.clone();
+        let plan = quota.select(wanted, current, &[tried], now).await;
+        match plan {
+            Ok(Some(switch)) if auto => {
+                self.submitted_prompts.remove(&attempt.id);
+                let reply = self.pending_submits.remove(&attempt.id).flatten();
+                let prompt = PendingQuotaPrompt {
+                    session_id: self.expected_session_id.clone(), id: attempt.id,
+                    blocks: attempt.blocks, reply, retried: true,
+                };
+                self.rotate(prompt, switch).await;
+                QuotaResult::Retrying
+            }
+            Ok(Some(switch)) => QuotaResult::Failed {
+                error, handoff: Some(AccountKey::new(switch.target.provider, &switch.target.account_id)),
+            },
+            Err(exhausted) if error.code != ErrorCode::OutcomeUnknown =>
+                QuotaResult::Failed { error: exhausted, handoff: None },
+            _ => QuotaResult::Failed { error, handoff: None },
+        }
+    }
+
+    async fn rotate(&mut self, prompt: PendingQuotaPrompt, switch: Switch) {
+        let launch = chat_quota::fresh_launch(self.launch.clone(), &switch);
+        let mut environment = self.config.environment.clone();
+        for (name, value) in launch.environment() {
+            environment = environment.with_set(name, value);
+        }
+        if let Some((name, value)) = task_list_switch(&launch) {
+            environment = environment.with_set(name, value);
+        }
+        let spec = launch::launch_spec(&self.config.target, launch.arguments(), launch.root(), &environment, std::env::vars());
+        let (transport, incoming) = match Connection::spawn(&launch, spec, self.generation()).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.reject_quota_prompt(prompt, errors::map_transport_error(error));
+                return;
+            }
+        };
+        let skip = if prompt.retried { format!("prompt-{}", prompt.id) } else { String::new() };
+        let transcript = chat_quota::visible_transcript(self.history.iter().map(Arc::as_ref)
+            .filter(|event| event.sequence.0 > self.branch_start.0), &skip);
+        let previous = PreviousAttachment {
+            transport: std::mem::replace(&mut self.transport, transport),
+            incoming: None,
+            launch: std::mem::replace(&mut self.launch, launch),
+            process: self.process,
+            capabilities: self.capabilities.take(),
+            config_options: std::mem::replace(&mut self.config_options, Value::Array(Vec::new())),
+            commands: std::mem::take(&mut self.available_commands),
+        };
+        self.replacement_incoming = Some(incoming);
+        self.quota_rotation = Some(Rotation {
+            from_account: self.config.account_id.clone().unwrap_or_default(), prompt, switch, transcript, previous,
+        });
+        self.config.fork_from = None;
+        self.config.fork_at = None;
+        self.expected_session_id = self.launch.session_id();
+        self.echo = None;
+        self.message_run = None;
+        self.exit = None;
+        self.exited_emitted = false;
+        self.set_attachment(AttachmentState::New);
+        self.initialize_transport();
+    }
+
+    fn stop_replaced_transport(&self, transport: Connection) {
+        let budget = self.config.timeouts.shutdown;
+        tokio::spawn(async move { transport.shutdown(budget).await; });
+    }
+
+    fn abandon_rotation(&mut self, rotation: Rotation, error: DesktopError) {
+        let Rotation { prompt, previous, .. } = rotation;
+        self.bootstrap_epoch += 1;
+        let candidate = std::mem::replace(&mut self.transport, previous.transport);
+        self.stop_replaced_transport(candidate);
+        self.replacement_incoming = previous.incoming;
+        self.launch = previous.launch;
+        self.expected_session_id.clone_from(&prompt.session_id);
+        self.agent_session_id = Some(prompt.session_id.clone());
+        self.capabilities = previous.capabilities;
+        if let Some(capabilities) = &self.capabilities {
+            self.emit(SessionEvent::Capabilities(Box::new(capabilities.clone())));
+        }
+        self.config_options = previous.config_options;
+        self.emit(SessionEvent::Update(SessionUpdate::ConfigOptions { config_options: self.config_options.clone() }));
+        self.available_commands = previous.commands;
+        self.emit(SessionEvent::Update(SessionUpdate::AvailableCommands { commands: self.available_commands.clone() }));
+        self.set_process(previous.process);
+        self.set_attachment(AttachmentState::Attached);
+        self.reject_quota_prompt(prompt, error);
+    }
+
+    async fn finish_rotation(&mut self, mut rotation: Rotation, native: &str) {
+        let switch = &rotation.switch;
+        let provider = switch.target.provider;
+        let model_preserved = switch.target.model.as_deref().is_some_and(|model| {
+            self.current_config_value("model").is_some_and(|actual| actual == self.offered_model(model))
+        });
+        let effort_preserved = switch.target.effort.as_deref().is_none_or(|effort| {
+            ["effort", "reasoning_effort", "thought_level"].into_iter()
+                .find_map(|option| self.current_config_value(option)).is_none_or(|actual| actual == effort)
+        });
+        if !model_preserved || !effort_preserved {
+            let error = DesktopError::unsupported("The replacement account did not accept the turn's model and effort");
+            self.abandon_rotation(rotation, error);
+            return;
+        }
+        let quota = self.config.chat_quota.clone().expect("rotation requires chat quota context");
+        if let Some(error) = quota.recheck(&switch.target, now_unix_ms()) {
+            self.abandon_rotation(rotation, error);
+            return;
+        }
+        let root = self.launch.root().to_path_buf();
+        let source_native = rotation.prompt.session_id.clone();
+        let source_account = rotation.from_account.clone();
+        let transcript = std::mem::take(&mut rotation.transcript);
+        let target = switch.target.clone();
+        let to_native = native.to_owned();
+        let handle = self.handle.id.clone();
+        let (continuation, brief) = match tokio::task::spawn_blocking(move || {
+            let source = ChatBranch { root: &root, provider, account: &source_account, native: &source_native, handle: &handle };
+            quota.continuity(&source, &target.account_id, &to_native, &transcript)
+                .map(|link| (link, chat_quota::brief(&transcript)))
+        }).await {
+            Ok(Ok(archive)) => archive,
+            error => {
+                tracing::warn!(?error, "could not publish chat quota continuation");
+                let error = DesktopError::io("Could not save chat quota continuation");
+                self.abandon_rotation(rotation, error);
+                return;
+            }
+        };
+        let Rotation { mut prompt, from_account, switch, previous, .. } = rotation;
+        self.stop_replaced_transport(previous.transport);
+        self.config.account_id = Some(switch.target.account_id.clone());
+        self.config.quota_continuation = Some(continuation.clone());
+        if let Ok(mut id) = self.native_id.write() {
+            *id = Some(native.into());
+        }
+        self.branch_start = self.sequence;
+        tracing::info!(provider = provider.as_str(), from_account, to_account = switch.target.account_id, reason = switch.reason, "chat quota account switched");
+        self.emit(SessionEvent::QuotaHop {
+            request_id: prompt.id.clone(), from_provider: provider, from_account,
+            from_agent_session_id: prompt.session_id.clone(), to_provider: provider, to_account: switch.target.account_id,
+            to_agent_session_id: native.into(), reason: switch.reason, degraded: false, archive: continuation.archive,
+        });
+        self.set_attachment(AttachmentState::Attached);
+        prompt.session_id = native.into();
+        let brief = brief.map(|text| {
+            if self.config.leads_team && self.config.quota_continuation.as_ref().is_some_and(|link| link.archive.is_some()) {
+                format!("{text}\n\nUse read_continuity to consult the rest of the prior conversation.")
+            } else {
+                text
+            }
+        });
+        self.write_prompt(prompt, brief);
+    }
+
+    fn quota_context(&self) -> Option<(ChatQuota, Wanted, AccountKey)> {
+        let quota = self.config.chat_quota.as_ref()
+            .filter(|quota| quota.enabled() && quota.ordinary_chat(&self.expected_session_id))?;
+        let provider = self.launch.provider();
+        let effort = ["effort", "reasoning_effort", "thought_level"].into_iter()
+            .find_map(|option| self.current_config_value(option))
+            .or_else(|| self.launch.deferred_effort().map(str::to_string));
+        let model = self.selected_model().map(|model| {
+            if matches!(&self.launch, AgentLaunch::Gemini(options) if options.native_acp)
+                && let Some(level) = &effort
+            {
+                let cli_model = format!("{model}-{level}");
+                if self.offered_model(&cli_model) == model {
+                    return cli_model;
+                }
+            }
+            model
+        });
+        let wanted = Wanted { provider, model, effort, preferred_account: quota.primary_account.clone() };
+        let current = AccountKey::new(provider, self.config.account_id.as_deref()?);
+        Some((quota.clone(), wanted, current))
+    }
+
+    fn rotation_idle(&self) -> bool {
+        self.reducer.active_autonomous().is_empty()
+            && self.pending_steers.is_empty()
+            && self.background.values().all(|task| task.state != BackgroundTaskState::Running)
+            && self.detached.values().all(|state| !matches!(state, DetachedCallState::Active | DetachedCallState::CancellationRequested))
+            && self.config.chat_quota.as_ref().is_some_and(|quota| quota.can_move(&self.handle.id, &self.expected_session_id))
+    }
+
+    fn start_prompt(&mut self, session_id: String, id: String, blocks: Vec<Value>, reply: Option<Reply<SubmissionOutcome>>) {
+        let prompt = PendingQuotaPrompt { session_id, id, blocks, reply, retried: false };
+        if let Some((quota, wanted, current)) = self.quota_context() {
+            if self.quota_pending.is_some() || self.quota_rotation.is_some() || self.quota_attempt.is_some() {
+                if let Some(reply) = prompt.reply {
+                    let _ = reply.send(Err(DesktopError::conflict("a chat turn is already in progress")));
+                }
+                return;
+            }
+            let now = now_unix_ms();
+            if quota.needs_selection(&wanted, &current, now) && self.rotation_idle() {
+                let request_id = prompt.id.clone();
+                self.quota_pending = Some(prompt);
+                let internal = self.internal.clone();
+                tokio::spawn(async move {
+                    let result = quota.select(wanted, current, &[], now).await;
+                    let _ = internal.send(Internal::QuotaSelected { request_id, result }).await;
+                });
+                return;
+            }
+        }
+        self.write_prompt(prompt, None);
+    }
+
+    fn write_prompt(&mut self, prompt: PendingQuotaPrompt, brief: Option<String>) {
+        let PendingQuotaPrompt { session_id, id: request_id, mut blocks, reply, retried } = prompt;
+        if let Some((_, wanted, account)) = self.quota_context() {
+            self.quota_attempt = Some(QuotaAttempt {
+                id: request_id.clone(), wanted, account, blocks: blocks.clone(), retried, activity: false,
+                stream_intact: self.process == ProcessState::Ready, signal: None,
+            });
+        }
+
         self.flush_chunk();
         // The provider can emit tool updates before PromptWritten is handled.
         // Reset before dispatch so accepting the prompt cannot erase live tools.
         self.open_tools.clear();
         self.last_progress = Instant::now();
         self.submitted_prompts.insert(request_id.clone(), blocks.clone());
+        self.quota_echo_prefix = brief.map(|brief| {
+            let brief = format!("{brief}{}", chat_quota::HANDOFF_SPLIT);
+            blocks.insert(0, text_block(&brief));
+            brief
+        });
         if let AgentLaunch::Gemini(options) = &self.launch
             && let Some(guidance) = options.initial_prompt_prefix.as_deref()
         {
@@ -1637,6 +2084,7 @@ impl ActorState {
             request_id: request_id.clone(),
             state: SubmissionState::Queued,
             message: None,
+            rate_limit: None,
         });
         let (written_tx, written_rx) = oneshot::channel();
         let internal = self.internal.clone();
@@ -1760,6 +2208,17 @@ impl ActorState {
                 let _ = reply.send(self.handle_queue_op(op));
             }
             Command::Cancel { reply } => {
+                if let Some(prompt) = self.quota_pending.take() {
+                    self.reject_quota_prompt(prompt, DesktopError::cancelled("Account selection cancelled"));
+                    let _ = reply.send(Ok(()));
+                    return true;
+                }
+                if let Some(rotation) = self.quota_rotation.take() {
+                    let error = DesktopError::cancelled("Account switch cancelled");
+                    self.abandon_rotation(rotation, error);
+                    let _ = reply.send(Ok(()));
+                    return true;
+                }
                 let session_id = match self.require_ready() {
                     Ok(id) => id,
                     Err(error) => {
@@ -1867,6 +2326,9 @@ impl ActorState {
                     return true;
                 }
                 self.stopping = true;
+                if let Some(rotation) = self.quota_rotation.take() {
+                    self.abandon_rotation(rotation, DesktopError::cancelled("Chat attachment closed during account switch"));
+                }
                 self.flush_chunk();
                 if let Some(exit) = self.exit.clone() {
                     let _ = reply.send(Ok(exit));
@@ -1913,6 +2375,7 @@ impl ActorState {
             provider: self.launch.provider(),
             web_available: crate::integrations::member_resources::WEB_SUPPORTED && self.config.builtin_web,
             agent_session_id: self.agent_session_id.clone(),
+            quota_continuation: self.config.quota_continuation.clone(),
             process: self.process,
             attachment: self.attachment,
             capabilities: self.capabilities.clone(),
@@ -1933,6 +2396,10 @@ impl ActorState {
     }
 
     async fn fail_bootstrap(&mut self, error: DesktopError) {
+        if let Some(rotation) = self.quota_rotation.take() {
+            self.abandon_rotation(rotation, error);
+            return;
+        }
         let locked = error.code == ErrorCode::Locked;
         self.set_attachment(if locked {
             AttachmentState::Locked
@@ -1956,7 +2423,28 @@ impl ActorState {
     /// Returns false when the loop should exit.
     async fn handle_internal(&mut self, internal: Internal) -> bool {
         match internal {
-            Internal::InitializeResult(result) => {
+            Internal::QuotaSelected { request_id, result } => {
+                if let Some(prompt) = self.quota_pending.take_if(|prompt| prompt.id == request_id) {
+                    if self.stopping || self.process == ProcessState::Exited {
+                        self.reject_quota_prompt(prompt, DesktopError::cancelled("Chat attachment closed during account selection"));
+                    } else if self.quota_context().is_none() {
+                        self.write_prompt(prompt, None);
+                    } else if !self.rotation_idle() {
+                        self.reject_quota_prompt(prompt, DesktopError::conflict("Chat activity changed during account selection"));
+                    } else {
+                        match result {
+                            Ok(Some(switch)) => self.rotate(prompt, switch).await,
+                            Ok(None) => self.write_prompt(prompt, None),
+                            Err(error) => self.reject_quota_prompt(prompt, error),
+                        }
+                    }
+                }
+            }
+            Internal::InitializeResult(epoch, result) => {
+                if epoch != self.bootstrap_epoch {
+                    return true;
+                }
+                let attach = move |result| Internal::AttachResult(epoch, result);
                 let result = match result {
                     Ok(value) => CapabilitySnapshot::from_initialize(&value),
                     Err(error) => Err(errors::map_transport_error(error)),
@@ -1993,7 +2481,7 @@ impl ActorState {
                                 params,
                                 self.config.timeouts.turn,
                                 None,
-                                Internal::AttachResult,
+                                attach,
                             );
                         } else if let Some(source) = self.config.fork_from.clone() {
                             // The copy is made from the agent's transcript on
@@ -2003,22 +2491,28 @@ impl ActorState {
                                 fork_point(&mut params, &at);
                             }
                             self.set_attachment(AttachmentState::New);
-                            self.spawn_request("session/fork", params, self.config.timeouts.turn, None, Internal::AttachResult);
+                            self.spawn_request("session/fork", params, self.config.timeouts.turn, None, attach);
                         } else {
                             self.set_attachment(AttachmentState::New);
-                            self.spawn_request("session/new", params, control, None, Internal::AttachResult);
+                            self.spawn_request("session/new", params, control, None, attach);
                         }
                     }
                     Err(error) => self.fail_bootstrap(error).await,
                 }
             }
-            Internal::AttachResult(result) => match result {
+            Internal::AttachResult(epoch, _) if epoch != self.bootstrap_epoch => {}
+            Internal::AttachResult(_, result) => match result {
                 Ok(value) => {
                     self.flush_chunk();
                     let returned = value
                         .get("sessionId")
                         .and_then(Value::as_str)
                         .map(str::to_string);
+                    let has_native_identity = returned.as_ref().is_some_and(|id| !id.is_empty()) || self.launch.is_resume();
+                    if self.quota_rotation.is_some() && !has_native_identity {
+                        self.fail_bootstrap(DesktopError::protocol("The replacement did not return a native session ID")).await;
+                        return true;
+                    }
                     let agent_session_id = returned.unwrap_or_else(|| self.expected_session_id.clone());
                     if self.launch.is_resume()
                         && matches!(&self.launch, AgentLaunch::Gemini(options) if options.native_acp)
@@ -2042,16 +2536,23 @@ impl ActorState {
                         }
                         self.expected_session_id = agent_session_id.clone();
                     }
-                    self.agent_session_id = Some(agent_session_id);
+                    self.agent_session_id = Some(agent_session_id.clone());
                     if let Some(options) = value.get("configOptions") {
                         self.config_options = self.shape_options(options.clone());
                     }
-                    self.set_attachment(AttachmentState::Attached);
+                    if self.quota_rotation.is_none() {
+                        self.set_attachment(AttachmentState::Attached);
+                    }
                     // The model and the permission mode are config options
                     // set once the session exists, not flags — so they are
                     // set here, and a refusal is reported rather than
                     // silently leaving the session on something else.
                     self.apply_session_config().await;
+                    if let Some(rotation) = self.quota_rotation.take() {
+                        self.finish_rotation(rotation, &agent_session_id).await;
+                    } else if has_native_identity && let Ok(mut native_id) = self.native_id.write() {
+                        *native_id = Some(agent_session_id);
+                    }
                     if let Some(ready) = self.ready.take() {
                         let _ = ready.send(Ok(()));
                     }
@@ -2071,6 +2572,7 @@ impl ActorState {
                     request_id: request_id.clone(),
                     state: SubmissionState::Writing,
                     message: None,
+                    rate_limit: None,
                 });
                 // The prompt is in the transcript the moment the agent has
                 // it. Agents echo it back too, but late — Claude Code after
@@ -2078,7 +2580,11 @@ impl ActorState {
                 // below the work it asked for.
                 if let Some(blocks) = self.submitted_prompts.remove(&request_id) {
                     let content: Vec<ContentBlock> = blocks.iter().filter_map(|block| ContentBlock::from_value(block).ok()).collect();
-                    self.echo = Some(EchoFilter::new(&content));
+                    let mut echo = EchoFilter::new(&content);
+                    if let Some(prefix) = self.quota_echo_prefix.take() {
+                        echo.expected = collapse(&format!("{prefix}{}", echo.expected));
+                    }
+                    self.echo = Some(echo);
                     self.steer_echoes.clear();
                     self.flush_chunk();
                     self.message_run = None;
@@ -2101,6 +2607,7 @@ impl ActorState {
                         request_id: request_id.clone(),
                         state: SubmissionState::Accepted,
                         message: None,
+                        rate_limit: None,
                     });
                     if let Some(reply) = reply {
                         let _ = reply.send(Ok(SubmissionOutcome::Accepted));
@@ -2114,6 +2621,19 @@ impl ActorState {
             }
             Internal::PromptResult { request_id, result } => {
                 self.flush_chunk();
+                if let Some(attempt) = self.quota_attempt.take_if(|attempt| attempt.id == request_id) {
+                    match self.handle_quota_result(attempt, &result).await {
+                        QuotaResult::Unchanged => {}
+                        QuotaResult::Retrying => return true,
+                        QuotaResult::Failed { error, handoff } => {
+                            self.finish_quota_failure(request_id, error);
+                            if let Some(handoff) = handoff {
+                                self.emit(SessionEvent::QuotaHandoff { provider: handoff.provider, account_id: handoff.id });
+                            }
+                            return true;
+                        }
+                    }
+                }
                 self.submitted_prompts.remove(&request_id);
                 let Some(reply) = self.pending_submits.remove(&request_id) else {
                     // Already answered at the write, so this is the turn's own
@@ -2143,8 +2663,9 @@ impl ActorState {
                                 request_id,
                                 state: SubmissionState::Rejected,
                                 message: Some(mapped.message.clone()),
+                                rate_limit: mapped.rate_limit,
                             });
-                            self.apply_turn(TurnInput::PromptFailed { error: &mapped.message });
+                            self.apply_turn(TurnInput::PromptFailed { error: &mapped.message, rate_limit: mapped.rate_limit });
                         }
                     }
                     return true;
@@ -2156,6 +2677,7 @@ impl ActorState {
                             request_id: request_id.clone(),
                             state: SubmissionState::Accepted,
                             message: None,
+                            rate_limit: None,
                         });
                         SubmissionOutcome::Accepted
                     }
@@ -2165,6 +2687,7 @@ impl ActorState {
                             request_id: request_id.clone(),
                             state: SubmissionState::Rejected,
                             message: Some(error.message.clone()),
+                            rate_limit: error.rate_limit,
                         });
                         SubmissionOutcome::Rejected { error }
                     }
@@ -2174,6 +2697,7 @@ impl ActorState {
                             request_id: request_id.clone(),
                             state: SubmissionState::OutcomeUnknown,
                             message: Some(error.message.clone()),
+                            rate_limit: None,
                         });
                         SubmissionOutcome::OutcomeUnknown { error }
                     }
@@ -2330,7 +2854,10 @@ impl ActorState {
         self.last_progress = Instant::now();
         let message = format!("the turn made no progress for {minutes} min and was cancelled");
         self.emit(SessionEvent::Diagnostic { text: message.clone() });
-        self.apply_turn(TurnInput::PromptFailed { error: &message });
+        if let Some(attempt) = &mut self.quota_attempt {
+            attempt.stream_intact = false;
+        }
+        self.apply_turn(TurnInput::PromptFailed { error: &message, rate_limit: None });
     }
 
     fn name_message(&mut self, update: SessionUpdate) -> SessionUpdate {
@@ -2448,11 +2975,18 @@ fn unix_ms(time: std::time::SystemTime) -> i64 {
     time.duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as i64).unwrap_or(0)
 }
 
-fn now_unix_ms() -> u64 {
+pub(super) fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn text_rate_limit(text: &str) -> RateLimit {
+    RateLimit {
+        reset_at_unix_ms: claude::quota::rate_limit_from_text(text, now_unix_ms() / 1000)
+            .reset_at_unix.and_then(|seconds| seconds.checked_mul(1000)),
+    }
 }
 
 fn request_id_string(id: &RequestId) -> String {
@@ -2469,20 +3003,18 @@ async fn run_loop(
     mut incoming: mpsc::Receiver<Incoming>,
     mut internal: mpsc::Receiver<Internal>,
 ) {
-    state.emit(SessionEvent::Process {
-        state: ProcessState::Starting,
-        pid: state.transport.pid(),
-    });
-    state.set_process(ProcessState::Negotiating);
-    let control = state.config.timeouts.control;
-    let claude_adapter = matches!(&state.config.launch, AgentLaunch::Claude(options)
-        if options.local.as_ref().is_none_or(|local| local.kind == crate::agents::local::LocalKind::Agent));
-    let handshake = capabilities::initialize_params(&state.config.client, claude_adapter);
-    state.spawn_request("initialize", handshake, control, None, Internal::InitializeResult);
+    state.initialize_transport();
     let mut tick = time::interval(Duration::from_secs(1));
     let mut incoming_open = true;
 
     loop {
+        if let Some(replacement) = state.replacement_incoming.take() {
+            let previous = std::mem::replace(&mut incoming, replacement);
+            if let Some(rotation) = &mut state.quota_rotation {
+                rotation.previous.incoming = Some(previous);
+            }
+            incoming_open = true;
+        }
         let chunk_deadline = state.chunk_deadline;
         tokio::select! {
             biased;
@@ -2496,6 +3028,9 @@ async fn run_loop(
                 if incoming_open {
                     while let Ok(item) = incoming.try_recv() {
                         state.handle_incoming(item).await;
+                        if state.replacement_incoming.is_some() {
+                            break;
+                        }
                     }
                 }
                 if !state.handle_internal(message).await {
@@ -2505,7 +3040,13 @@ async fn run_loop(
             item = incoming.recv(), if incoming_open => {
                 match item {
                     Some(item) => state.handle_incoming(item).await,
-                    None => incoming_open = false,
+                    None => {
+                        incoming_open = false;
+                        if let Some(attempt) = &mut state.quota_attempt {
+                            attempt.stream_intact = false;
+                        }
+                    }
+
                 }
             }
             Some(command) = commands.recv() => {

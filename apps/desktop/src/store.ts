@@ -881,9 +881,10 @@ async function bindArchive(source: LiveSession, target: LiveSession | undefined,
   }
 }
 
-function idleHandoffSource(get: Get, sessionId: string): LiveSession {
+function idleHandoffSource(get: Get, sessionId: string, allowQuotaHandoff = false): LiveSession {
   const source = get().sessions[sessionId];
-  if (!source || source.projection.attachment !== "attached" || source.projection.process === "exited") throw { code: "NOT_READY", message: t("The source session changed while the continuation was opening. Try again."), retry: "user_action" };
+  if (!source || ((!allowQuotaHandoff || !source.projection.quotaHandoff) &&
+    (source.projection.attachment !== "attached" || source.projection.process === "exited"))) throw { code: "NOT_READY", message: t("The source session changed while the continuation was opening. Try again."), retry: "user_action" };
   const p = source.projection;
   if (source.inFlightRequestId || source.pendingPrompt || source.steerInFlight
     || ["running", "awaiting_user", "cancelling"].includes(p.foreground) || p.autonomous.size
@@ -897,9 +898,9 @@ function idleHandoffSource(get: Get, sessionId: string): LiveSession {
   return source;
 }
 
-async function validateLeaderSource(get: Get, expected: LiveSession, sequence?: string) {
+async function validateLeaderSource(get: Get, expected: LiveSession, sequence?: string, allowQuotaHandoff = false) {
   const check = () => {
-    const current = idleHandoffSource(get, expected.handle.id);
+    const current = idleHandoffSource(get, expected.handle.id, allowQuotaHandoff);
     if (current.handle.attachmentGeneration !== expected.handle.attachmentGeneration
       || current.snapshot.agentSessionId !== expected.snapshot.agentSessionId
       || current.snapshot.provider !== expected.snapshot.provider
@@ -1202,6 +1203,11 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
     usage: existing?.usage ?? EMPTY_SESSION_USAGE,
       lastEventAt: existing?.lastEventAt ?? null,
 };
+  if (!IS_REMOTE && snapshot.quotaContinuation && snapshot.agentSessionId) {
+    void saveContinuation(get, set, snapshot.agentSessionId, {
+      ...snapshot.quotaContinuation, target: continuationTarget(live),
+    });
+  }
   const sameAttachment = existing?.workspaceId === workspaceId && existing.snapshot.provider === snapshot.provider
     && existing.snapshot.agentSessionId === snapshot.agentSessionId
     && (existing.snapshot.accountId ?? "default") === (snapshot.accountId ?? "default");
@@ -1253,6 +1259,14 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
       if (payload.type === "turn" && payload.effect === "started" && payload.kind === "foreground") {
         turnStartedAt = Date.now();
         void get().sampleUsage(id, "start");
+      }
+      if (payload.type === "quota_hop") {
+        current.snapshot = { ...current.snapshot, accountId: payload.toAccount, agentSessionId: payload.toAgentSessionId, provider: payload.toProvider };
+        if (!IS_REMOTE) void saveContinuation(get, set, payload.toAgentSessionId, {
+          fromAgentSessionId: payload.fromAgentSessionId, fromProvider: payload.fromProvider,
+          target: continuationTarget(current), ...(payload.archive ? { archive: payload.archive } : {}),
+        });
+        void get().loadRecords(current.workspaceId);
       }
       if (payload.type === "quota") {
         const { type: _type, ...quota } = payload;
@@ -3350,7 +3364,8 @@ export const useStore = create<State>((set, get) => ({
     function refuse(message: string): never { throw { code: "NOT_READY", message, retry: "user_action" }; }
     const checkSource = () => {
       const session = get().sessions[sessionId];
-      if (!session || session.projection.attachment !== "attached" || session.projection.process === "exited") refuse(t("The source session changed while the continuation was opening. Try again."));
+      if (!session || (!session.projection.quotaHandoff &&
+        (session.projection.attachment !== "attached" || session.projection.process === "exited"))) refuse(t("The source session changed while the continuation was opening. Try again."));
       if (!session!.projection.quotaFailure) refuse(t("This session has not reported an exhausted usage limit."));
       const projection = session!.projection;
       if (session!.inFlightRequestId || session!.pendingPrompt || session!.steerInFlight
@@ -3418,7 +3433,7 @@ export const useStore = create<State>((set, get) => ({
       await saveContinuation(get, set, destinationAgent, continuation);
       // Copy the latest composer state, including edits made during startup.
       checkSource();
-      await validateLeaderSource(get, source, sequence);
+      await validateLeaderSource(get, source, sequence, true);
       set({
         drafts: { ...get().drafts, [opened.id]: get().drafts[sessionId]?.length ? get().drafts[sessionId]! : t("Continue from where the previous session stopped.") },
         attachments: { ...get().attachments, [opened.id]: [...(get().attachments[sessionId] ?? [])] },

@@ -6,6 +6,7 @@
 //! error (F11).
 
 pub mod background;
+pub mod chat_quota;
 pub mod connection;
 pub mod events;
 pub mod session_actor;

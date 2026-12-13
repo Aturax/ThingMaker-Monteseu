@@ -68,6 +68,15 @@ pub fn map_rpc(rpc: &jsonrpc::RpcError) -> DesktopError {
         Some(other) => other.to_string(),
     };
     let combined = if data.is_empty() { rpc.message.clone() } else { format!("{}: {}", rpc.message, data) };
+    let detail = rpc.data.as_ref();
+    if detail.and_then(|data| data.get("errorKind")).and_then(Value::as_str) == Some("rate_limit") {
+        let reset_at_unix_ms = detail.and_then(|data| data.get("resetAtUnixMs")).and_then(Value::as_u64)
+            .or_else(|| detail?.get("resetsAt")?.as_u64()?.checked_mul(1000))
+            .or_else(|| crate::agents::claude::quota::rate_limit_from_error(rpc)?.reset_at_unix?.checked_mul(1000));
+        let mut error = DesktopError::new(crate::ErrorCode::RateLimit, format!("The agent rejected the request: {combined}"), crate::RetryPolicy::UserAction);
+        error.rate_limit = Some(crate::error::RateLimit { reset_at_unix_ms });
+        return error;
+    }
     map_rpc_error(&combined, rpc.code)
 }
 
@@ -109,9 +118,11 @@ mod tests {
         let limited = map_rpc(&RpcError {
             code: -32603,
             message: "Internal error: You've hit your session limit · resets 12:20am".into(),
-            data: Some(json!({"errorKind": "rate_limit"})),
+            data: Some(json!({"errorKind": "rate_limit", "resetAtUnixMs": 123_456})),
         });
         assert!(limited.message.contains("rate_limit"));
+        assert_eq!(limited.code, crate::ErrorCode::RateLimit);
+        assert_eq!(limited.rate_limit.unwrap().reset_at_unix_ms, Some(123_456));
         let missing = map_transport_error(TransportError::Remote(RpcError { code: -32601, message: "Method not found".into(), data: None }));
         assert_eq!(missing.code, crate::ErrorCode::Unsupported);
         let timeout = map_transport_error(TransportError::Timeout { method: "session/prompt".into(), timeout_ms: 30000 });

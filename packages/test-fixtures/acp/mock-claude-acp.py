@@ -20,6 +20,9 @@ see what the desktop asked the SDK for.
 
 Flags:
   --limit          every prompt is refused with the real rate-limit error
+  --chat-incomplete-limit  break output framing before a typed rate-limit reply
+  --chat-unknown-limit     report spent quota, then exit without answering the prompt
+  --tool-then-limit  report a tool call before the rate-limit error
   --ask            the first prompt asks for permission before it does anything
   --session=<id>   the id `session/new` hands out (default: a fixed UUID)
   --refuse-model=<id>  a listed model the account cannot select
@@ -50,6 +53,7 @@ import time
 
 write_lock = threading.Lock()
 LIMIT = "--limit" in sys.argv
+TOOL_THEN_LIMIT = "--tool-then-limit" in sys.argv
 HANG = "--hang" in sys.argv
 HANG_IN_TOOL = "--hang-in-tool" in sys.argv
 hanging = {}
@@ -335,12 +339,23 @@ for line in sys.stdin:
         # stopReason and usage totals — so the turn's updates come first and
         # the response last. A client that expects an acknowledgement here
         # waits for the whole turn.
-        if HANG:
+        if "--chat-unknown-limit" in sys.argv:
+            update(params.get("sessionId"), {
+                "sessionUpdate": "usage_update", "used": 0, "size": 0,
+                "_meta": {"_claude/rateLimit": {"status": "rejected", "rateLimitType": "five_hour"}},
+            })
+            sys.exit(4)
+        elif HANG:
             hanging["request"] = request
         elif HANG_IN_TOOL:
             update(params.get("sessionId"), {"sessionUpdate": "tool_call", "toolCallId": "toolu_wait", "title": "await_jobs", "kind": "other", "status": "in_progress"})
             hanging["request"] = request
-        elif LIMIT:
+        elif LIMIT or TOOL_THEN_LIMIT or "--chat-incomplete-limit" in sys.argv:
+            if "--chat-incomplete-limit" in sys.argv:
+                sys.stdout.write("invalid ACP line\n")
+                sys.stdout.flush()
+            if TOOL_THEN_LIMIT:
+                update(params.get("sessionId"), {"sessionUpdate": "tool_call", "toolCallId": "before-limit", "title": "Already ran", "kind": "other", "status": "completed"})
             send({
                 "jsonrpc": "2.0",
                 "id": request,

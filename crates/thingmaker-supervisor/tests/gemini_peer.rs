@@ -241,3 +241,29 @@ async fn resuming_a_conversation_agy_does_not_have_is_refused() {
     let error = SessionActor::open(missing).await.expect_err("agy started a new conversation instead");
     assert!(error.message.contains("not found") || error.message.contains("no conversation"), "{}", error.message);
 }
+
+#[tokio::test]
+async fn chat_native_resume_is_scoped_to_the_creating_account_and_workspace() {
+    use thingmaker_supervisor::{
+        storage::{Storage, workspaces::SessionOrigin},
+        supervisor::AttachmentState,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let path = root.path().to_string_lossy();
+    let workspace = storage.workspace_upsert(&path, &path, "test").unwrap();
+    let row = storage.session_create_native(&workspace.id, KNOWN, SessionOrigin::Desktop, Provider::Gemini, "work", None).unwrap();
+    assert!(row.native_resume_id(&workspace.id, "moved", Provider::Gemini, "work").is_none());
+
+    for account in ["personal", "work"] {
+        let resume = row.native_resume_id(&workspace.id, &path, Provider::Gemini, account);
+        let config = config(&[], resume, PermissionStance::AcceptEdits).expect("Python");
+        let actor = SessionActor::open(config).await.unwrap();
+        let history = actor.history(0, 10_000).await.unwrap();
+        let loaded = history.iter().any(|event| matches!(&event.payload,
+            SessionEvent::Attachment { state: AttachmentState::Replaying, .. }));
+        assert_eq!(loaded, account == "work");
+        assert_eq!(launches(&actor).await.iter().flatten().any(|arg| arg == "--conversation"), account == "work");
+        actor.stop().await.unwrap();
+    }
+}

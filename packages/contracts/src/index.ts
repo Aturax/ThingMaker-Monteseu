@@ -28,11 +28,14 @@ export type ErrorCode =
   | "IO"
   | "AUTH_REQUIRED"
   | "OUTCOME_UNKNOWN"
+  | "RATE_LIMIT"
   | "PROTOCOL"
   | "LIMIT_EXCEEDED"
   | "CANCELLED";
 
 export type RetryPolicy = "never" | "read_only" | "after_reconcile" | "user_action";
+
+export type RateLimit = { resetAtUnixMs?: number };
 
 export type DesktopError = {
   code: ErrorCode;
@@ -40,6 +43,7 @@ export type DesktopError = {
   message: string;
   retry: RetryPolicy;
   diagnosticId?: string;
+  rateLimit?: RateLimit;
 };
 
 export function isDesktopError(value: unknown): value is DesktopError {
@@ -63,7 +67,7 @@ export type SteerState = "pending" | "delivered" | "rejected" | "outcome_unknown
 export type TurnEffect =
   | { effect: "started"; kind: TurnKind; turnId?: number }
   | { effect: "cancelling"; kind: TurnKind }
-  | { effect: "settled"; kind: TurnKind; turnId?: number; phase: TurnPhase; stopReason?: string; error?: string }
+  | { effect: "settled"; kind: TurnKind; turnId?: number; phase: TurnPhase; stopReason?: string; error?: string; rateLimit?: RateLimit }
   | { effect: "ignored"; reason: string };
 
 // ---------------------------------------------------------------------------
@@ -407,6 +411,19 @@ export type CapabilitySnapshot = {
   raw: unknown;
 };
 
+export type QuotaHop = {
+  requestId: string;
+  fromProvider: Provider;
+  fromAccount: string;
+  fromAgentSessionId: string;
+  toProvider: Provider;
+  toAccount: string;
+  toAgentSessionId: string;
+  reason: string;
+  degraded: boolean;
+  archive?: ContinuityArchive;
+};
+
 export type SessionEvent =
   | { type: "process"; state: ProcessState; pid?: number }
   | { type: "attachment"; state: AttachmentState; agentSessionId?: string }
@@ -414,11 +431,13 @@ export type SessionEvent =
   | ({ type: "update" } & SessionUpdate)
   | ({ type: "runtime_event" } & RuntimeEvent)
   | ({ type: "quota" } & QuotaSnapshot)
+  | ({ type: "quota_hop" } & QuotaHop)
+  | { type: "quota_handoff"; provider: Provider; accountId: string }
   | { type: "diagnostic"; text: string }
   /** The agent program's own log output; not shown in the transcript. */
   | { type: "agent_output"; text: string }
   | ({ type: "turn" } & TurnEffect)
-  | { type: "submission"; requestId: string; state: SubmissionState; message?: string }
+  | { type: "submission"; requestId: string; state: SubmissionState; message?: string; rateLimit?: RateLimit }
   | { type: "steer"; messageId: string; state: SteerState }
   /** The prompts waiting for the running turn, whole, after any change. */
   | ({ type: "queue" } & QueueView)
@@ -468,6 +487,7 @@ export type Snapshot = {
   webAvailable?: boolean;
   handle: SessionHandle;
   /** The provider this attachment runs on, and so which account it spends. */
+  quotaContinuation?: { fromAgentSessionId: string; fromProvider: Provider; archive?: ContinuityArchive };
   provider: Provider;
   /** Account fixed when this attachment opened; independent of the global picker. */
   accountId?: string | null;
@@ -826,6 +846,7 @@ export type JobView = {
   error?: string;
   /** The worker asked for, when another took the task, and why. */
   reroutedFrom?: string;
+  fallback?: { fromAccount: string; toAccount: string; reason: string };
   /** The job this one follows up, in the same worker session. */
   continues?: string;
   /** The worker's attachment handle, once it is open. */

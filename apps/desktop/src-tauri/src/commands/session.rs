@@ -3,8 +3,8 @@
 //! Opening requires an explicit trusted-local decision (UX-02): an agent
 //! starts the project's configured MCP servers and runs its tools, so
 //! launching one is executing project configuration. Submissions are recorded
-//! in the durable outbox before the frame is written and never resent
-//! automatically.
+//! in the durable outbox before the frame is written. Quota fallback may
+//! retry the same request only after positive evidence of a refusal before execution.
 
 use std::{path::{Path, PathBuf}, sync::Arc};
 
@@ -30,7 +30,8 @@ use thingmaker_supervisor::{
     },
     supervisor::{
         AgentLaunch, EnqueueOutcome, EventEnvelope, QueueOp, QueueReply, QueuedPrompt, SessionActor, SessionActorConfig,
-        Snapshot, SteerOutcome, SubmissionOutcome, SubmissionState, session_actor::QUEUE_RESTORE_LIMIT_BYTES,
+        Snapshot, SteerOutcome, SubmissionOutcome, SubmissionState,
+        chat_quota::{ChatQuota, StoredContinuation, stored_continuation}, session_actor::QUEUE_RESTORE_LIMIT_BYTES,
     },
 };
 
@@ -150,6 +151,20 @@ fn transcript_exists(state: &AppState, provider: Provider, root: &Path, session_
         }
         Provider::Local => thingmaker_supervisor::agents::local::conversation_exists(&thingmaker_supervisor::agents::local::local_home(&state.data_dir), root, session_id),
     }
+}
+
+/// Resume history must be present in the selected CLI profile.
+fn account_transcript_exists(state: &AppState, provider: Provider, account: &str, root: &Path, id: &str) -> CommandResult<bool> {
+    let folder = state.try_account_folder(provider, Some(account))?;
+    Ok(match provider {
+        Provider::Claude => folder.as_ref().map(|dir| thingmaker_supervisor::agents::claude::transcript_usage::transcript_path_in(dir, root, id).is_file())
+            .unwrap_or_else(|| transcript_exists(state, provider, root, id)),
+        Provider::Codex => folder.as_ref().map(|dir| thingmaker_supervisor::agents::codex::transcript_usage::find_rollout(dir, id).is_some())
+            .unwrap_or_else(|| transcript_exists(state, provider, root, id)),
+        Provider::Gemini => folder.as_ref().or(state.home.as_ref())
+            .is_some_and(|home| thingmaker_supervisor::agents::gemini::launch::conversation_path(home, id).is_file()),
+        Provider::Local => transcript_exists(state, provider, root, id),
+    })
 }
 
 /// For a fork into another folder (a worktree of the project): Claude Code
@@ -474,9 +489,49 @@ fn restore_setup(storage: &Storage, recorded: Option<&SessionRecord>, model: Opt
     Ok((model, selection))
 }
 
+fn chat_quota_config(
+    state: &AppState, workspace_id: &str, provider: Provider, account: &str, restored: Option<&StoredContinuation>,
+) -> Option<ChatQuota> {
+    if !thingmaker_supervisor::agents::accounts::supports_accounts(provider) {
+        return None;
+    }
+    let delegation = state.delegation.get()?.clone();
+    let primary_account = restored.map(|restored| restored.primary_account.clone())
+        .unwrap_or_else(|| account.to_owned());
+    Some(ChatQuota {
+        delegation, storage: Arc::clone(&state.storage), workspace_id: workspace_id.into(),
+        primary_account, data_dir: state.data_dir.clone(),
+    })
+}
+
+struct NativeOpen<'a> {
+    state: &'a AppState,
+    id: &'a str,
+}
+
+impl<'a> NativeOpen<'a> {
+    fn reserve(state: &'a AppState, id: &'a str) -> CommandResult<Self> {
+        let mut opening = state.opening_native_sessions.lock().unwrap_or_else(|guard| guard.into_inner());
+        if !opening.insert(id.into()) {
+            return Err(DesktopError::conflict("This conversation is already opening"));
+        }
+        Ok(Self { state, id })
+    }
+}
+
+impl Drop for NativeOpen<'_> {
+    fn drop(&mut self) {
+        self.state.opening_native_sessions.lock().unwrap_or_else(|guard| guard.into_inner()).remove(self.id);
+    }
+}
+
 #[tauri::command]
 pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> CommandResult<OpenResponse> {
     let record = trusted_workspace(&state, &request.workspace_id)?;
+    let _reservation = match &request.mode {
+        OpenRequestMode::Resume { session_id } => Some(NativeOpen::reserve(&state, session_id)?),
+        _ => None,
+    };
     let session_id = match &request.mode {
         OpenRequestMode::New | OpenRequestMode::Fork { .. } => SessionId::reserve(),
         OpenRequestMode::Resume { session_id } => SessionId::new(session_id.clone())?,
@@ -495,15 +550,30 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     // The account asked for, else the one this session (or the one it is
     // copied from) was pinned to, else the provider's active account.
     let pinned = pinned_account(&state, provider, request.account_id.as_deref(), request.fixed_account, recorded.as_ref())?;
+    let continuation = recorded.as_ref().filter(|_| matches!(request.mode, OpenRequestMode::Resume { .. }))
+        .and_then(|row| state.with_storage(|s| stored_continuation(s, &row.id)));
+    let rotated_account = if request.account_id.is_none() && continuation.is_some() {
+        recorded.as_ref().and_then(|row| row.native_account_id.as_deref())
+            .and_then(|account| state.session_account_id(provider, Some(account)).ok())
+    } else {
+        None
+    };
     let account_id = match &pinned {
         Some(pin) => pin.id().to_owned(),
-        None => state.session_account_id(provider, None)?,
+        None => rotated_account.map_or_else(|| state.session_account_id(provider, None), Ok)?,
+    };
+    let resume = match &request.mode {
+        OpenRequestMode::Resume { session_id } if provider == Provider::Local => Some(session_id.clone()),
+        OpenRequestMode::Resume { .. } => recorded.as_ref()
+            .and_then(|row| row.native_resume_id(&record.id, &record.canonical_root, provider, &account_id))
+            .map(str::to_string),
+        _ => None,
     };
     // A session that never got a prompt has no transcript, so its provider
     // has nothing to resume and would answer "resource not found". Its row
     // is a tombstone: hidden, and said so plainly.
-    if let OpenRequestMode::Resume { session_id } = &request.mode
-        && !transcript_exists(&state, provider, Path::new(&record.canonical_root), session_id)
+    if let Some(session_id) = &resume
+        && !account_transcript_exists(&state, provider, &account_id, Path::new(&record.canonical_root), session_id)?
     {
         if let Ok(Some(row)) = state.with_storage(|storage| storage.session_by_agent_id(&record.id, session_id)) {
             let _ = state.with_storage(|storage| storage.session_set_archive(&row.id, thingmaker_supervisor::storage::workspaces::ArchiveState::Unavailable));
@@ -541,18 +611,13 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
         ),
         Provider::Codex | Provider::Gemini | Provider::Local => (request.model.clone(), request.reasoning_effort.clone()),
     };
-    let resume = match &request.mode {
-        OpenRequestMode::Resume { session_id } => Some(session_id.clone()),
-        OpenRequestMode::New | OpenRequestMode::Fork { .. } => None,
-    };
     let (model, selection) = state.with_storage(|s| restore_setup(s, recorded.as_ref(), model, request.resources.clone()))?;
     let resolved = super::member_resources::resolve_for(&state, Path::new(&record.canonical_root), provider, model.as_deref(), selection.as_ref())?;
     let opened_model = model.clone();
-    let (target, mut launch) = build_launch_for_account(&state, &record, provider, model, effort, resume, session_id.clone(), &account_id)?;
-    // A newly initialized CLI may already have a private history when the main
-    // account creates its own. Resume with the chosen account only if it can read this conversation.
+    let (target, mut launch) = build_launch_for_account(&state, &record, provider, model, effort, resume.clone(), session_id.clone(), &account_id)?;
+    // A Gemini fork can only read the source from the selected profile.
     if let AgentLaunch::Gemini(options) = &launch
-        && let OpenRequestMode::Resume { session_id } | OpenRequestMode::Fork { session_id } = &request.mode
+        && let OpenRequestMode::Fork { session_id } = &request.mode
         && let Some(home) = options.account_home.as_ref().or(state.home.as_ref())
         && !thingmaker_supervisor::agents::gemini::launch::conversation_path(home, session_id).is_file()
     {
@@ -562,6 +627,11 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     let program = program_of(&target, &launch);
     let mut config = SessionActorConfig::new(target, launch.clone());
     config.account_id = Some(account_id.clone());
+    if request.side_of.is_none() && !matches!(request.mode, OpenRequestMode::Fork { .. }) {
+        let restored = continuation.as_ref().filter(|_| resume.is_some());
+        config.chat_quota = chat_quota_config(&state, &record.id, provider, &account_id, restored);
+        config.quota_continuation = restored.map(|restored| restored.continuation.clone());
+    }
     config.environment = launch_environment(&state).with_program_dir(&program);
     config.attachment_generation = generation;
     if let OpenRequestMode::Fork { session_id } = &request.mode {
@@ -577,7 +647,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     let combo = super::delegation::starting_combo(&state, request.combo.clone(), row_before);
     // A Gemini conversation keeps the transport it began on: only one that
     // started with a team to lead runs on native `agy acp`.
-    let resumed_row = row_before.filter(|_| matches!(request.mode, OpenRequestMode::Resume { .. }));
+    let resumed_row = row_before.filter(|_| resume.is_some());
     let gemini_native = provider == Provider::Gemini && super::delegation::gemini_native(&state, resumed_row, &combo);
     super::delegation::prepare_orchestrator(&state, session_id.as_str(), PathBuf::from(&record.canonical_root), &combo, &mut launch, &mut config, gemini_native);
     let builtin_images = resolved.as_ref().is_some_and(|resources| resources.builtin_images);
@@ -621,8 +691,22 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
         _ => SessionOrigin::Desktop,
     };
     let desktop_session = state
-        .with_storage(|storage| storage.session_upsert_with_resources(&record.id, &recorded_id, origin, provider, selection.as_ref()))
-        .map_err(storage_error)?;
+        .with_storage(|storage| {
+            if resume.is_none() && actor.current_native_id().is_some() {
+                storage.session_create_native(&record.id, &recorded_id, origin, provider, &account_id, selection.as_ref())
+            } else {
+                storage.session_upsert_with_resources(&record.id, &recorded_id, origin, provider, selection.as_ref())
+            }
+        })
+        .map_err(storage_error);
+    let desktop_session = match desktop_session {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = actor.stop().await;
+            super::delegation::release(&state, session_id.as_str()).await;
+            return Err(error);
+        }
+    };
     let local_setup = opened_model.as_ref().filter(|_| provider == Provider::Local)
         .map(|model| LocalSessionSetup { model: model.clone(), resources: selection });
     if let Some(setup) = &local_setup {
@@ -778,12 +862,8 @@ pub async fn session_submit(request: SubmitRequest, state: State<'_, AppState>) 
     let agent_session_id = state.agent_session_id(&request.handle.id);
     let desktop_session_id = state
         .with_storage(|storage| -> Result<Option<String>, thingmaker_supervisor::storage::StorageError> {
-            for workspace in storage.workspace_list()? {
-                if let Some(session) = storage.session_by_agent_id(&workspace.id, &agent_session_id)? {
-                    return Ok(Some(session.id));
-                }
-            }
-            Ok(None)
+            let Some(workspace) = storage.workspace_by_root(&root.to_string_lossy())? else { return Ok(None) };
+            Ok(storage.session_by_agent_id(&workspace.id, &agent_session_id)?.map(|session| session.id))
         })
         .map_err(storage_error)?
         .ok_or_else(|| DesktopError::not_ready("session record missing"))?;

@@ -297,6 +297,16 @@ pub fn provider_login_cancel(run_id: String, state: State<'_, AppState>) -> Comm
 }
 
 /// The models this account can select, from the provider itself.
+pub(crate) fn account_models(resolved: &ResolvedProvider, scratch: &Path, folder: Option<&Path>) -> CommandResult<Vec<ProviderModel>> {
+    let timeout = Duration::from_secs(45);
+    match resolved.provider {
+        Provider::Claude => claude::auth::read_models_for_account(&resolved.program, &resolved.prefix_args, scratch, folder, timeout),
+        Provider::Codex => codex::probe::read_models(&resolved.program, folder, timeout),
+        Provider::Gemini => gemini::probe::read_models_for_account(&resolved.program, folder, timeout),
+        Provider::Local => return Err(DesktopError::unsupported("local models have no provider account")),
+    }.map_err(DesktopError::io)
+}
+
 #[tauri::command]
 pub async fn provider_models(provider: Provider, state: State<'_, AppState>) -> CommandResult<Vec<ProviderModel>> {
     if provider == Provider::Local {
@@ -307,12 +317,7 @@ pub async fn provider_models(provider: Provider, state: State<'_, AppState>) -> 
     // The app's own data directory, not a project: asking for the catalog
     // opens a session, and that should leave nothing in the user's workspace.
     let scratch = state.data_dir.join("provider-probe");
-    tauri::async_runtime::spawn_blocking(move || match provider {
-        Provider::Claude => claude::auth::read_models_for_account(&resolved.program, &resolved.prefix_args, &scratch, folder.as_deref(), Duration::from_secs(45)).map_err(DesktopError::io),
-        Provider::Codex => codex::probe::read_models(&resolved.program, folder.as_deref(), Duration::from_secs(45)).map_err(DesktopError::io),
-        Provider::Gemini => gemini::probe::read_models_for_account(&resolved.program, folder.as_deref(), Duration::from_secs(45)).map_err(DesktopError::io),
-        Provider::Local => unreachable!("local models are listed above"),
-    })
+    tauri::async_runtime::spawn_blocking(move || account_models(&resolved, &scratch, folder.as_deref()))
     .await
     .map_err(|error| DesktopError::io(error.to_string()))?
 }

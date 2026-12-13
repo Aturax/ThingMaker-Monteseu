@@ -163,6 +163,8 @@ pub enum TurnEffect {
         stop_reason: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rate_limit: Option<crate::error::RateLimit>,
     },
     Ignored {
         reason: &'static str,
@@ -187,6 +189,7 @@ pub enum TurnInput<'a> {
     },
     CancelRequested,
     TransportLost,
+    TransportLostWithRateLimit(crate::error::RateLimit),
     /// `session/prompt` came back with an error *after* the turn had already
     /// been reported as started.
     ///
@@ -197,6 +200,11 @@ pub enum TurnInput<'a> {
     /// turn with its message.
     PromptFailed {
         error: &'a str,
+        rate_limit: Option<crate::error::RateLimit>,
+    },
+    PromptOutcomeUnknown {
+        error: &'a str,
+        rate_limit: Option<crate::error::RateLimit>,
     },
 }
 
@@ -266,6 +274,7 @@ impl SessionReducer {
                         phase,
                         stop_reason: stop_reason.map(str::to_string),
                         error: None,
+                        rate_limit: None,
                     }]
                 } else if state == "awaiting_user" || state == "waiting_for_user" {
                     if !self.foreground.is_active() {
@@ -286,19 +295,21 @@ impl SessionReducer {
                     self.start_foreground("turn already running")
                 }
             }
-            TurnInput::PromptFailed { error } => {
+            TurnInput::PromptFailed { error, rate_limit } | TurnInput::PromptOutcomeUnknown { error, rate_limit } => {
                 if !self.foreground.is_active() {
                     return vec![TurnEffect::Ignored {
                         reason: "no active foreground turn to fail",
                     }];
                 }
-                self.foreground = TurnPhase::Failed;
+                let phase = if matches!(input, TurnInput::PromptOutcomeUnknown { .. }) { TurnPhase::Unknown } else { TurnPhase::Failed };
+                self.foreground = phase;
                 vec![TurnEffect::Settled {
                     kind: TurnKind::Foreground,
                     turn_id: None,
-                    phase: TurnPhase::Failed,
+                    phase,
                     stop_reason: None,
                     error: Some(error.to_string()),
+                    rate_limit,
                 }]
             }
             TurnInput::AutonomousTurn {
@@ -337,6 +348,7 @@ impl SessionReducer {
                                 phase,
                                 stop_reason: None,
                                 error: error.map(str::to_string),
+                                rate_limit: None,
                             }]
                         }
                         Some(_) => vec![TurnEffect::Ignored {
@@ -360,7 +372,11 @@ impl SessionReducer {
                     }]
                 }
             }
-            TurnInput::TransportLost => {
+            TurnInput::TransportLost | TurnInput::TransportLostWithRateLimit(_) => {
+                let rate_limit = match input {
+                    TurnInput::TransportLostWithRateLimit(limit) => Some(limit),
+                    _ => None,
+                };
                 let mut effects = Vec::new();
                 if self.foreground.is_active() {
                     self.foreground = TurnPhase::Unknown;
@@ -370,6 +386,7 @@ impl SessionReducer {
                         phase: TurnPhase::Unknown,
                         stop_reason: None,
                         error: Some("transport lost; outcome unknown".into()),
+                        rate_limit,
                     });
                 }
                 for (turn_id, phase) in self.autonomous.iter_mut() {
@@ -381,6 +398,7 @@ impl SessionReducer {
                             phase: TurnPhase::Unknown,
                             stop_reason: None,
                             error: Some("transport lost; outcome unknown".into()),
+                            rate_limit: None,
                         });
                     }
                 }

@@ -289,3 +289,28 @@ async fn forking_copies_the_thread_without_sending_its_turns_back() {
     let _ = actor.stop().await;
 }
 
+
+#[tokio::test]
+async fn chat_native_resume_is_scoped_to_the_creating_account_and_workspace() {
+    use thingmaker_supervisor::{
+        storage::{Storage, workspaces::SessionOrigin},
+        supervisor::AttachmentState,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let path = root.path().to_string_lossy();
+    let workspace = storage.workspace_upsert(&path, &path, "test").unwrap();
+    let row = storage.session_create_native(&workspace.id, THREAD, SessionOrigin::Desktop, Provider::Codex, "work", None).unwrap();
+    assert!(row.native_resume_id(&workspace.id, "moved", Provider::Codex, "work").is_none());
+
+    for account in ["personal", "work"] {
+        let resume = row.native_resume_id(&workspace.id, &path, Provider::Codex, account);
+        let config = config(&[], resume, PermissionStance::AcceptEdits).expect("Python");
+        let actor = SessionActor::open(config).await.unwrap();
+        let history = actor.history(0, 10_000).await.unwrap();
+        let loaded = history.iter().any(|event| matches!(&event.payload,
+            SessionEvent::Attachment { state: AttachmentState::Replaying, .. }));
+        assert_eq!(loaded, account == "work");
+        actor.stop().await.unwrap();
+    }
+}

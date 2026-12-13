@@ -18,6 +18,7 @@ pub enum ErrorCode {
     Io,
     AuthRequired,
     OutcomeUnknown,
+    RateLimit,
     Protocol,
     LimitExceeded,
     Cancelled,
@@ -32,6 +33,13 @@ pub enum RetryPolicy {
     UserAction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_at_unix_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "camelCase")]
 #[error("{code:?}: {message}")]
@@ -42,6 +50,8 @@ pub struct DesktopError {
     pub retry: RetryPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimit>,
 }
 
 impl DesktopError {
@@ -51,6 +61,7 @@ impl DesktopError {
             message: message.into(),
             retry,
             diagnostic_id: None,
+            rate_limit: None,
         }
     }
 

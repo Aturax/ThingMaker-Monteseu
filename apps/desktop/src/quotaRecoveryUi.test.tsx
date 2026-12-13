@@ -5,7 +5,8 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), Channel: class { onmes
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 
 import { useStore } from "./store";
-import { emptyProjection } from "./projection";
+import { applyEvent, emptyProjection } from "./projection";
+import { QuotaHopBadge } from "./components/SessionPanel";
 import { QuotaRecovery } from "./components/QuotaRecovery";
 
 const prepare = vi.fn(async () => "next");
@@ -87,4 +88,36 @@ describe("quota continuation choices", () => {
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", "The continuation could not be prepared. Your original conversation is still available.");
     expect(useStore.getState().drafts.s1).toBe("My unsent draft");
   });
+});
+
+it("projects a typed quota failure and renders the recorded account hop", () => {
+  const projection = emptyProjection();
+  const session = { id: "s1", attachmentGeneration: "1" };
+  applyEvent(projection, { apiVersion: 1, session, sequence: "1", payload: {
+    type: "turn", effect: "settled", phase: "failed", kind: "foreground", error: "Request refused",
+    rateLimit: { resetAtUnixMs: 30000 },
+  } });
+  expect(projection.quotaFailure).toBe(true);
+  expect(projection.quotaResetAt).toBe(30000);
+  applyEvent(projection, { apiVersion: 1, session, sequence: "2", payload: {
+    type: "quota_hop", requestId: "r1", fromProvider: "claude", fromAccount: "work", fromAgentSessionId: "old",
+    toProvider: "claude", toAccount: "personal", toAgentSessionId: "new", reason: "5h limit", degraded: false,
+  } });
+  const hop = projection.quotaHops.get("prompt-r1");
+  expect(hop).toBeDefined();
+  render(<QuotaHopBadge hop={hop!} />);
+  expect(screen.getByText("Claude Code · work → Claude Code · personal (usage limit)").title).toBe("5h limit");
+});
+
+it("preselects the resolved handoff account and still waits for confirmation", async () => {
+  const session = useStore.getState().sessions.s1!;
+  session.projection.quotaHandoff = { provider: "codex", accountId: "work" };
+  useStore.setState({ accounts: { codex: [
+    { id: "work", provider: "codex", isDefault: false, active: false, label: "Work", auth: { loggedIn: true } },
+  ] } } as never);
+  render(<QuotaRecovery sessionId="s1" />);
+  fireEvent.click(screen.getByRole("button", { name: "Continue with another account or provider" }));
+  expect(prepare).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Prepare continuation" }));
+  await waitFor(() => expect(prepare).toHaveBeenCalledWith("s1", { provider: "codex", accountId: "work" }));
 });

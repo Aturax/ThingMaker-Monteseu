@@ -42,6 +42,7 @@ use crate::{
     },
     delegation::{AccountKey, Combo, Delegation, JobStatus, JobView},
     odyssey_notes,
+    quota_fallback::{Resolution, Wanted, resolve},
     storage::{
         Storage, StorageError,
         odyssey::{
@@ -483,15 +484,31 @@ impl Engine {
         self.usage_for(account)
     }
 
-    pub(crate) async fn resample_account(&self, account: &AccountKey, message: Option<&str>) {
+    pub(crate) async fn resample_account(&self, account: &AccountKey, model: Option<&str>, message: Option<&str>) {
         if let Some(message) = message {
-            self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note_limit(account, message, clock::now_ms());
+            let now = clock::now_ms();
+            self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note_limit(account, message, now);
+            if let Some(delegation) = &self.inner.delegation
+                && delegation.quota_fallback_enabled()
+            {
+                let reset = (account.provider == Provider::Claude).then(|| super::usage::claude_reset_at(message, now)).flatten();
+                if let Err(error) = delegation.with_quotas(|book| {
+                    book.record_refusal(account, model, "Rate limit".into(), reset.map(|at| at as u64), now as u64)
+                }) {
+                    tracing::warn!(%error, "could not record coordinator cooldown");
+                }
+            }
             if account.provider == Provider::Claude { return }
         }
         self.refresh_usage(account).await;
     }
 
     pub fn note_quota(&self, account: &AccountKey, quota: &QuotaSnapshot) {
+        if let Some(delegation) = &self.inner.delegation
+            && delegation.quota_fallback_enabled()
+        {
+            delegation.note_account_quota(account.clone(), quota.clone());
+        }
         let snapshot = self.inner.usage.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note_quota(account, quota);
         if let Some(snapshot) = snapshot { self.record_samples(account, &snapshot); }
     }
@@ -560,19 +577,69 @@ impl Engine {
         self.perform_move(state, &goal.id, MoveTarget::Account { account: primary.clone() }, Some(summary)).await
     }
 
-    fn failover_target(&self, loaded: &Loaded, current: &AccountKey, parked: bool, idle: bool, now: i64) -> Option<(MoveTarget, String)> {
+    fn coordinator_cooldown(&self, account: &AccountKey, model: Option<&str>, now: i64) -> Option<(i64, String)> {
+        let delegation = self.inner.delegation.as_ref().filter(|delegation| delegation.quota_fallback_enabled())?;
+        delegation.with_quotas(|book| {
+            book.cooldown_for(account, model, now as u64).map(|cooldown| (cooldown.until_unix_ms as i64, cooldown.reason.clone()))
+        })
+    }
+
+    async fn failover_target(&self, loaded: &Loaded, current: &AccountKey, model: Option<&str>, parked: bool, idle: bool, now: i64) -> Option<(MoveTarget, String)> {
         let goal = &loaded.goal;
-        if coordinator_accounts(goal).is_some() {
+        let policy = coordinator_accounts(goal);
+        let fallback = self.inner.delegation.as_ref().filter(|delegation| delegation.quota_fallback_enabled());
+        if let Some(delegation) = fallback
+            && idle && parked && matches!(goal.state, OdysseyState::Running | OdysseyState::WaitingUsage)
+        {
+            let reason = self.coordinator_cooldown(current, model, now).map(|(_, reason)| reason)
+                .or_else(|| match usage_verdict(self.usage_for(current).as_ref()) {
+                    UsageVerdict::Exhausted { reason, .. } => Some(reason),
+                    UsageVerdict::Ok => None,
+                });
+            if let Some(reason) = reason {
+                let wanted = Wanted {
+                    provider: current.provider, preferred_account: current.id.clone(), model: model.map(str::to_string),
+                    effort: team_of(goal).filter(|team| team.0.provider == Some(current.provider)).and_then(|team| team.0.effort),
+                };
+                let mut candidates = delegation.quota_candidates(&wanted).await;
+                let allowed = policy.as_ref().map(|_| self.alternate_accounts(goal, current));
+                candidates.retain(|candidate| {
+                    allowed.as_ref().is_none_or(|accounts| accounts.contains(&candidate.account))
+                        && !usage_verdict(self.usage_for(&candidate.account).as_ref()).is_exhausted()
+                });
+                if let Some(accounts) = &allowed {
+                    candidates.sort_by_key(|candidate| accounts.iter().position(|account| *account == candidate.account));
+                }
+                let resolution = delegation.with_quotas(|book| {
+                    resolve(&wanted, &candidates, book, clock::now_ms() as u64, std::slice::from_ref(current))
+                });
+                if let Resolution::Resolved { target, .. } = resolution {
+                    let account = AccountKey::new(target.provider, target.account_id);
+                    let summary = format!("Moving to {}: {} is out of quota ({reason})", self.inner.host.account_label(&account), self.inner.host.account_label(current));
+                    return Some((MoveTarget::Account { account }, summary));
+                }
+            }
+        }
+        if policy.is_some() {
             if !idle || !parked || !matches!(goal.state, OdysseyState::Running | OdysseyState::WaitingUsage) { return None }
-            let UsageVerdict::Exhausted { reason, .. } = usage_verdict(self.usage_for(current).as_ref()) else { return None };
+            let reason = match self.coordinator_cooldown(current, model, now) {
+                Some((_, reason)) => reason,
+                None => match usage_verdict(self.usage_for(current).as_ref()) {
+                    UsageVerdict::Exhausted { reason, .. } => reason,
+                    UsageVerdict::Ok => return None,
+                },
+            };
             let account = self.alternate_accounts(goal, current).into_iter().find(|account| {
-                self.usage_for(account).is_some_and(|usage| usage.allowed && usage.primary.is_some() && !usage_verdict(Some(&usage)).is_exhausted()
+                (fallback.is_none() || account.provider != current.provider)
+                    && self.coordinator_cooldown(account, None, now).is_none()
+                    && self.usage_for(account).is_some_and(|usage| usage.allowed && usage.primary.is_some() && !usage_verdict(Some(&usage)).is_exhausted()
                     && now - usage.fetched_at_unix_ms <= 2 * super::usage::PARKED_RESAMPLE_MS)
             })?;
             let summary = format!("Moving to {}: {} is out of quota ({reason})", self.inner.host.account_label(&account), self.inner.host.account_label(current));
             Some((MoveTarget::Account { account }, summary))
         } else {
-            let candidates = self.inner.host.usable_providers();
+            let mut candidates = self.inner.host.usable_providers();
+            candidates.retain(|provider| *provider == current.provider || self.coordinator_cooldown(&self.inner.host.active_account(*provider), None, now).is_none());
             let mut usage: decide::AccountUsage = candidates.iter().filter_map(|provider| {
                 self.usage_for(&self.inner.host.active_account(*provider)).map(|reading| (*provider, reading))
             }).collect();
@@ -645,6 +712,9 @@ impl Engine {
             idle: watch.as_ref().is_some_and(|watch| watch.idle()) && !submitting,
         };
         let usage = self.usage_for(&account);
+        let model = live.as_ref().and_then(|live| live.model.clone())
+            .or_else(|| team_of(&goal).filter(|team| team.0.provider == Some(account.provider)).and_then(|team| team.0.model));
+        let cooldown = self.coordinator_cooldown(&account, model.as_deref(), now);
 
         // Runner dispatch first: it may put workers on tasks, which is what
         // the decision then waits for.
@@ -654,10 +724,12 @@ impl Engine {
         let loaded = if opened { self.load(goal_id).unwrap_or(loaded) } else { loaded };
         let mut extra = match &live {
             Some(live) if goal.dispatch == Dispatch::Runner && journal::briefed_this_session(&loaded.journal)
+                && cooldown.is_none()
                 && (coordinator_accounts(&goal).is_none() || !usage_verdict(usage.as_ref()).is_exhausted()) => self.dispatch_ready(&loaded, live).await,
             _ => Extra::default(),
         };
         extra.waiting_on_you = waiting_on_you;
+        extra.coordinator_cooldown = cooldown;
         let loaded = if extra.dispatched_open.is_empty() { loaded } else { self.load(goal_id).unwrap_or(loaded) };
 
         let decision = decide::decide(&goal, &loaded.milestones, &loaded.journal, condition, usage.as_ref(), now, &extra);
@@ -666,7 +738,7 @@ impl Engine {
         // another subscription sits idle.
         let parked = matches!(decision, Decision::WaitUsage { .. }) || (matches!(decision, Decision::Idle { .. }) && journal::held_until(&loaded.journal).is_some_and(|hold| hold > now));
         let idle = (condition.idle || !condition.attached) && live.as_ref().is_none_or(|live| self.coordinator_idle(live));
-        if let Some((target, summary)) = self.failover_target(&loaded, &account, parked, idle, now) {
+        if let Some((target, summary)) = self.failover_target(&loaded, &account, model.as_deref(), parked, idle, now).await {
             self.note(goal_id, &summary, None);
             self.announce(&goal, &summary);
             if let Err(error) = self.perform_move(state, goal_id, target, Some(summary)).await {
@@ -812,6 +884,8 @@ impl Engine {
         let now = clock::now_ms();
         let live = self.live_for(&goal, false).await;
         let account = self.goal_account(&goal, live.as_ref());
+        let model = live.as_ref().and_then(|live| live.model.clone())
+            .or_else(|| team_of(&goal).filter(|team| team.0.provider == Some(account.provider)).and_then(|team| team.0.model));
         let resume_at = self.runtime(goal_id).resume_at;
         if should_resample(self.usage_for(&account).as_ref(), resume_at, now) && self.begin_quota_probe(&account, now) { self.refresh_usage(&account).await; }
         let idle = live.as_ref().is_none_or(|live| self.coordinator_idle(live));
@@ -822,12 +896,12 @@ impl Engine {
                 if let Err(error) = self.align_coordinator(&mut state, &goal).await { self.note(goal_id, &error.message, None); }
                 return;
             }
-            let mut target = self.failover_target(&loaded, &account, true, true, now);
+            let mut target = self.failover_target(&loaded, &account, model.as_deref(), true, true, now).await;
             if target.is_none() {
                 for other in self.alternate_accounts(&goal, &account) {
                     if should_resample(self.usage_for(&other).as_ref(), None, now) && self.begin_quota_probe(&other, now) {
                         self.refresh_usage(&other).await;
-                        target = self.failover_target(&loaded, &account, true, true, now);
+                        target = self.failover_target(&loaded, &account, model.as_deref(), true, true, now).await;
                         if target.is_some() { break }
                     }
                 }
@@ -841,6 +915,10 @@ impl Engine {
             }
         }
         let usage = self.usage_for(&account);
+        if let Some((until, _)) = self.coordinator_cooldown(&account, model.as_deref(), clock::now_ms()) {
+            self.patch_runtime(goal_id, |runtime| runtime.resume_at = Some(until));
+            return;
+        }
         let (action, reason) = resume_decision(&goal, usage.as_ref(), resume_at, now, account.provider == Provider::Claude);
         match action {
             ResumeAction::Hold => self.patch_runtime(goal_id, |runtime| {
@@ -1037,11 +1115,13 @@ impl Engine {
         // A spent account is a wait, and on this side it can arrive as a
         // refused prompt rather than a failed turn.
         if journal::looks_like_quota_error(Some(message)) {
-            self.resample_account(&live.account(), Some(message)).await;
-            let (resume_at, reason) = match usage_verdict(self.usage_for(&live.account()).as_ref()) {
+            self.resample_account(&live.account(), live.model.as_deref(), Some(message)).await;
+            let (resume_at, reason) = if let Some((until, reason)) = self.coordinator_cooldown(&live.account(), live.model.as_deref(), clock::now_ms()) {
+                (Some(until), reason)
+            } else { match usage_verdict(self.usage_for(&live.account()).as_ref()) {
                 UsageVerdict::Exhausted { resume_at, reason } => (resume_at, reason),
                 UsageVerdict::Ok => (None, message.to_string()),
-            };
+            } };
             self.park(goal, &reason, resume_at, Some(&format!("The agent refused the prompt rather than failing the turn: {message}")));
             return;
         }
@@ -1202,7 +1282,7 @@ impl Engine {
                 )),
             );
             if journal::looks_like_quota_error(error_text) {
-                self.resample_account(&live.account(), error_text).await;
+                self.resample_account(&live.account(), live.model.as_deref(), error_text).await;
             }
             self.changed(goal_id);
             return;
@@ -1221,7 +1301,7 @@ impl Engine {
 
         if phase != TurnPhase::Succeeded {
             if journal::looks_like_quota_error(error_text) {
-                self.resample_account(&live.account(), error_text).await;
+                self.resample_account(&live.account(), live.model.as_deref(), error_text).await;
                 self.changed(goal_id);
                 return;
             }
@@ -1638,8 +1718,32 @@ impl Engine {
                 {
                     return Err(DesktopError::not_ready("the Claude account has no room right now"));
                 }
-                let (model, effort, resources) = team_of(&goal).filter(|team| team.0.provider == Some(provider)).map(|team| (team.0.model, team.0.effort, team.0.resources)).unwrap_or_default();
-                let live = self.inner.host.open(OpenSpec { workspace_id: goal.workspace_id.clone(), provider, account_id: account_id.clone(), model, effort, resources, combo, resume: None }).await?;
+                let (mut model, effort, resources) = team_of(&goal).filter(|team| team.0.provider == Some(provider)).map(|team| (team.0.model, team.0.effort, team.0.resources)).unwrap_or_default();
+                let fallback = self.inner.delegation.as_ref().filter(|delegation| reason.is_some() && delegation.quota_fallback_enabled());
+                let fallback_account = fallback.map(|_| {
+                    account_id.as_ref().map_or_else(|| self.inner.host.active_account(provider), |id| AccountKey::new(provider, id))
+                });
+                if let Some(account) = &fallback_account {
+                    if account_id.is_some()
+                        && let Some(live_model) = current.as_ref().filter(|live| live.provider == provider).and_then(|live| live.model.clone())
+                    {
+                        model = Some(live_model);
+                    }
+                    if self.coordinator_cooldown(account, model.as_deref(), clock::now_ms()).is_some() {
+                        return Err(DesktopError::not_ready("The replacement account is cooling down."));
+                    }
+                }
+                let result = self.inner.host.open(OpenSpec { workspace_id: goal.workspace_id.clone(), provider, account_id: account_id.clone(), model: model.clone(), effort, resources, combo, resume: None }).await;
+                if let (Some(delegation), Some(account), Err(error)) = (fallback, fallback_account.as_ref(), &result)
+                    && error.code == crate::ErrorCode::RateLimit
+                    && let Err(failure) = delegation.with_quotas(|book| book.record_refusal(
+                        account, model.as_deref(), "Rate limit".into(),
+                        error.rate_limit.and_then(|limit| limit.reset_at_unix_ms), clock::now_ms() as u64,
+                    ))
+                {
+                    tracing::warn!(%failure, "could not record coordinator startup cooldown");
+                }
+                let live = result?;
                 if account_id.as_deref().is_some_and(|id| live.account().id != id || live.provider != provider) {
                     let _ = live.actor.stop().await;
                     return Err(DesktopError::not_ready("The replacement session opened on a different account."));

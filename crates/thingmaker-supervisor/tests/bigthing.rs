@@ -15,7 +15,7 @@ use thingmaker_supervisor::{
     DesktopError,
     acp::LaunchTarget,
     agents::{PermissionStance, Provider, claude::launch::ClaudeLaunchOptions, events::QuotaSnapshot},
-    delegation::{Caller, Combo, Delegation, TeamExtension, WorkerLauncher, WorkerSpec, jobs::BoxFuture},
+    delegation::{AccountKey, Caller, Combo, Delegation, TeamExtension, WorkerLauncher, WorkerSpec, jobs::BoxFuture},
     storage::{
         Storage,
         odyssey::{CheckKind, CheckSource, JournalKind, MilestoneState, NewOdyssey, OdysseyState, PlanChangeState},
@@ -55,12 +55,18 @@ struct MockHost {
 
 impl MockHost {
     async fn launch(&self, resume: Option<String>, combo: Option<Combo>) -> Result<LiveSession, DesktopError> {
+        self.launch_on(resume, combo, None).await
+    }
+
+    async fn launch_on(&self, resume: Option<String>, combo: Option<Combo>, account_id: Option<String>) -> Result<LiveSession, DesktopError> {
         let mut prefix = vec![fixture("mock-claude-acp.py")];
         prefix.extend(self.flags.iter().cloned());
+        if let Some(id) = &account_id { prefix.push(format!("--session=mock-{id}")); }
         let mut options = ClaudeLaunchOptions::new(&self.root, self.python.clone(), prefix);
         options.permission_mode = PermissionStance::AcceptEdits;
         options.resume = resume;
         let mut config = SessionActorConfig::new(LaunchTarget::executable(self.python.clone()), AgentLaunch::Claude(options));
+        config.account_id = account_id;
         config.timeouts.turn = Duration::from_secs(20);
         config.timeouts.control = Duration::from_secs(5);
         config.timeouts.shutdown = Duration::from_secs(5);
@@ -90,7 +96,7 @@ impl EngineHost for Host {
     fn open(&self, spec: OpenSpec) -> BoxFuture<Result<LiveSession, DesktopError>> {
         self.0.opened.lock().unwrap().push(spec.clone());
         let host = self.0.clone();
-        Box::pin(async move { host.launch(spec.resume, spec.combo).await })
+        Box::pin(async move { host.launch_on(spec.resume, spec.combo, spec.account_id).await })
     }
     fn quota(&self, _account: thingmaker_supervisor::delegation::AccountKey) -> BoxFuture<Option<QuotaSnapshot>> {
         Box::pin(async { None })
@@ -116,9 +122,22 @@ impl EngineHost for Host {
 struct Workers {
     python: PathBuf,
     launched: Mutex<Vec<WorkerSpec>>,
+    quota_fallback: bool,
 }
 
 impl WorkerLauncher for Workers {
+    fn quota_fallback_enabled(&self) -> bool { self.quota_fallback }
+
+    fn quota_candidates(&self, wanted: &thingmaker_supervisor::quota_fallback::Wanted) -> BoxFuture<Vec<thingmaker_supervisor::quota_fallback::Candidate>> {
+        let provider = wanted.provider;
+        Box::pin(async move {
+            ["default", "backup"].into_iter().map(|id| thingmaker_supervisor::quota_fallback::Candidate {
+                account: AccountKey::new(provider, id),
+                subscription_confirmed: true,
+            }).collect()
+        })
+    }
+
     fn launch(&self, spec: WorkerSpec) -> BoxFuture<Result<SessionActor, DesktopError>> {
         self.launched.lock().unwrap().push(spec.clone());
         let python = self.python.clone();
@@ -154,6 +173,10 @@ struct Fixture {
 }
 
 fn fixture_with(flags: &[&str]) -> Option<Fixture> {
+    fixture_with_quota_fallback(flags, false)
+}
+
+fn fixture_with_quota_fallback(flags: &[&str], quota_fallback: bool) -> Option<Fixture> {
     let python = python()?;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("repo").canonicalize().unwrap_or_else(|_| {
@@ -162,7 +185,7 @@ fn fixture_with(flags: &[&str]) -> Option<Fixture> {
     });
     let storage = Arc::new(Mutex::new(Storage::open(&temp.path().join("t.db")).unwrap()));
     let workspace = storage.lock().unwrap().workspace_upsert(&root.to_string_lossy(), &root.to_string_lossy(), "w-test").unwrap();
-    let workers = Arc::new(Workers { python: python.clone(), launched: Mutex::default() });
+    let workers = Arc::new(Workers { python: python.clone(), launched: Mutex::default(), quota_fallback });
     let jobs: Arc<Mutex<Option<Engine>>> = Arc::new(Mutex::new(None));
     let heard = jobs.clone();
     let delegation = Delegation::new(workers, move |job| {
@@ -300,6 +323,49 @@ async fn a_spent_account_parks_the_run_with_its_reset_time_instead_of_blocking_i
     assert!(wait.summary.starts_with("Waiting for usage: the 5-hour window is at 100%"), "{}", wait.summary);
     assert!(wait.detail.as_deref().unwrap().contains("resume at"), "the refusal named its reset");
     assert!(fixture.engine.runtime(&goal_id).resume_at.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quota_fallback_parks_on_the_shared_book_then_moves_without_resuming_the_old_account() {
+    let fixture = fixture_with_quota_fallback(&["--hang"], true).expect("Python for the mock ACP peer");
+    let (goal_id, old) = fixture.goal(1).await;
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    let backup = AccountKey::new(Provider::Claude, "backup");
+    fixture.delegation.with_quotas(|book| {
+        for account in [old.account(), backup.clone()] {
+            book.record_refusal(&account, Some("opus"), "shared cooldown".into(), Some(now + 120_000), now).unwrap();
+        }
+    });
+    fixture.engine.start_goal(&goal_id).await.unwrap();
+    let waiting = fixture.until(&goal_id, "the shared cooldown to park the goal", 10, |view| view.goal.state == OdysseyState::WaitingUsage).await;
+    assert_eq!(waiting.goal.session_id.as_deref(), Some(old.row_id.as_str()));
+    assert_eq!(fixture.engine.runtime(&goal_id).resume_at, Some((now + 120_000) as i64));
+    assert!(fixture.host.opened.lock().unwrap().is_empty());
+    fixture.delegation.with_quotas(|book| book.reset_cooldowns(thingmaker_supervisor::delegation::combo::CooldownScope {
+        provider: Some(backup.provider), account_id: Some(backup.id), pool: None,
+    }, now + 1).unwrap());
+    let moved = fixture.until(&goal_id, "a move to the available account", 15, |view| view.goal.session_id != waiting.goal.session_id).await;
+    assert_ne!(moved.goal.state, OdysseyState::Blocked);
+    let opened = fixture.host.opened.lock().unwrap();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].account_id.as_deref(), Some("backup"));
+    assert_eq!(opened[0].model.as_deref(), Some("opus"));
+    assert!(opened[0].resume.is_none(), "must not pass {} to the backup", old.agent_session_id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quota_fallback_off_keeps_the_coordinator_on_its_account() {
+    let fixture = fixture_with(&["--hang"]).expect("Python for the mock ACP peer");
+    let (goal_id, live) = fixture.goal(1).await;
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    fixture.delegation.with_quotas(|book| {
+        book.record_refusal(&live.account(), Some("opus"), "shared cooldown".into(), None, now).unwrap();
+    });
+    fixture.engine.start_goal(&goal_id).await.unwrap();
+    let goal = fixture.storage.lock().unwrap().odyssey_get(&goal_id).unwrap().unwrap();
+    assert_eq!(goal.state, OdysseyState::Running);
+    assert_eq!(goal.session_id.as_deref(), Some(live.row_id.as_str()));
+    assert!(fixture.host.opened.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

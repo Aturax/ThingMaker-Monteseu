@@ -88,6 +88,8 @@ pub struct Extra {
     /// Tasks waiting on the user, when nothing else in the milestone can
     /// move. While any is, the orchestrator is not prompted either.
     pub waiting_on_you: Vec<String>,
+    /// A cooldown for the coordinator's account and model pool.
+    pub coordinator_cooldown: Option<(i64, String)>,
 }
 
 /// The next action for a goal. Guards run in order, so a run out of budget is
@@ -108,6 +110,9 @@ pub fn decide(goal: &OdysseyRecord, milestones: &[MilestoneRecord], journal_entr
         && goal.tokens_used >= budget
     {
         return Decision::Block { reason: format!("the token budget of {} is used up", grouped(budget)) };
+    }
+    if let Some((resume_at, reason)) = &extra.coordinator_cooldown {
+        return Decision::WaitUsage { resume_at: Some(*resume_at), reason: reason.clone() };
     }
     if let UsageVerdict::Exhausted { resume_at, reason } = usage_verdict(usage) {
         return Decision::WaitUsage { resume_at, reason };

@@ -52,9 +52,23 @@ struct MockLauncher {
     /// When set, each revision checks that the service's state is free.
     probe: std::sync::OnceLock<Delegation>,
     revisions_under_lock: std::sync::atomic::AtomicUsize,
+    fallback_candidates: Vec<String>,
+    primary_flags: Vec<String>,
+    start_limit: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl WorkerLauncher for MockLauncher {
+    fn quota_fallback_enabled(&self) -> bool { !self.fallback_candidates.is_empty() }
+
+    fn quota_candidates(&self, wanted: &thingmaker_supervisor::quota_fallback::Wanted) -> BoxFuture<Vec<thingmaker_supervisor::quota_fallback::Candidate>> {
+        let provider = wanted.provider;
+        let candidates = self.fallback_candidates.iter().map(|id| thingmaker_supervisor::quota_fallback::Candidate {
+            account: AccountKey::new(provider, id),
+            subscription_confirmed: true,
+        }).collect();
+        Box::pin(async move { candidates })
+    }
+
     fn revision(&self, _orchestrator: &str, root: &std::path::Path, slot: &WorkerSlot) -> Result<Option<String>, DesktopError> {
         if let Some(delegation) = self.probe.get().cloned() {
             let (done, finished) = std::sync::mpsc::channel();
@@ -71,11 +85,20 @@ impl WorkerLauncher for MockLauncher {
     }
     fn launch(&self, spec: WorkerSpec) -> BoxFuture<Result<SessionActor, DesktopError>> {
         self.launched.lock().unwrap().push(spec.clone());
+        if spec.account.id == "default"
+            && let Some(barrier) = self.start_limit.clone()
+        {
+            return Box::pin(async move {
+                barrier.wait().await;
+                Err(DesktopError::new(thingmaker_supervisor::ErrorCode::RateLimit, "Rate limit during worker startup", thingmaker_supervisor::RetryPolicy::UserAction))
+            });
+        }
         let python = self.python.clone();
         let (target, launch) = match spec.slot.provider {
             Provider::Claude => {
                 let mut prefix = vec![fixture("mock-claude-acp.py")];
                 prefix.extend(self.claude_flags.iter().cloned());
+                if spec.account.id == "default" { prefix.extend(self.primary_flags.iter().cloned()); }
                 let mut options = ClaudeLaunchOptions::new(&spec.root, python.clone(), prefix);
                 options.resume = spec.resume.clone();
                 options.model = spec.slot.model.clone();
@@ -144,11 +167,230 @@ fn service(codex_flags: &[&str]) -> Option<(Delegation, Arc<MockLauncher>, Heard
 }
 
 fn service_with_flags(codex_flags: &[&str], claude_flags: &[&str]) -> Option<(Delegation, Arc<MockLauncher>, Heard)> {
-    let launcher = Arc::new(MockLauncher { python: python()?, claude_flags: claude_flags.iter().map(|f| f.to_string()).collect(), codex_flags: codex_flags.iter().map(|f| f.to_string()).collect(), launched: Mutex::default(), released: Mutex::default(), open_elsewhere: Mutex::default(), actors: Default::default(), probe: Default::default(), revisions_under_lock: Default::default() });
+    let launcher = Arc::new(mock_launcher(python()?, codex_flags, claude_flags));
     let changes = Arc::new(Mutex::new(Vec::new()));
     let seen = changes.clone();
     let delegation = Delegation::new(launcher.clone(), move |job: &JobView| seen.lock().unwrap().push(job.clone()));
     Some((delegation, launcher, changes))
+}
+
+fn mock_launcher(python: PathBuf, codex_flags: &[&str], claude_flags: &[&str]) -> MockLauncher {
+    MockLauncher {
+        python, claude_flags: claude_flags.iter().map(|f| f.to_string()).collect(), codex_flags: codex_flags.iter().map(|f| f.to_string()).collect(),
+        launched: Mutex::default(), released: Mutex::default(), open_elsewhere: Mutex::default(), actors: Default::default(),
+        probe: Default::default(), revisions_under_lock: Default::default(), fallback_candidates: Vec::new(), primary_flags: Vec::new(), start_limit: None,
+    }
+}
+
+fn fallback_launcher() -> MockLauncher {
+    let mut launcher = mock_launcher(python().expect("Python for the mock ACP peers"), &[], &[]);
+    launcher.fallback_candidates = ["default", "other", "backup"].map(str::to_string).to_vec();
+    launcher
+}
+
+fn fallback_team(provider: Provider, model: &str) -> Combo {
+    let mut slot = team().workers.pop().unwrap();
+    slot.provider = provider;
+    slot.model = Some(model.into());
+    slot.effort = Some("low".into());
+    Combo { workers: vec![slot], ..Combo::default() }
+}
+
+fn named_fallback_job() -> DelegateArgs {
+    DelegateArgs { task: "Check the patch".into(), worker: Some("sonnet".into()), ..Default::default() }
+}
+
+async fn finished_job(delegation: &Delegation, id: &str) -> JobView {
+    delegation.await_jobs("lead", &[id.to_string()], Duration::from_secs(30), false).await.unwrap().remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quota_fallback_parallel_start_refusals_share_one_cooldown_and_each_open_a_fresh_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quota.db");
+    let mut launcher = fallback_launcher();
+    launcher.start_limit = Some(Arc::new(tokio::sync::Barrier::new(4)));
+    let launcher = Arc::new(launcher);
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let seen = changes.clone();
+    let book = thingmaker_supervisor::delegation::QuotaBook::with_storage(thingmaker_supervisor::storage::Storage::open(&path).unwrap(), 0).unwrap();
+    let delegation = Delegation::with_quota_book(launcher.clone(), move |job| seen.lock().unwrap().push(job.clone()), book);
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), fallback_team(Provider::Claude, "sonnet"));
+    let jobs: Vec<_> = (0..4).map(|_| delegation.delegate("lead", named_fallback_job()).unwrap().id).collect();
+    for id in &jobs {
+        let job = finished_job(&delegation, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+        let fallback = job.fallback.unwrap();
+        assert_eq!((fallback.from_account.as_str(), fallback.to_account.as_str()), ("default", "other"));
+        let changes = changes.lock().unwrap();
+        let hops: Vec<_> = changes.iter().filter(|view| view.id == *id).map(|view| view.fallback.as_ref().map(|hop| &hop.to_account)).collect();
+        assert_eq!(hops.windows(2).filter(|pair| pair[0] != pair[1] && pair[1].is_some()).count(), 1);
+        let hops: Vec<_> = changes.iter().filter(|view| view.id == *id && view.status == JobStatus::Starting && view.fallback.is_some()).collect();
+        assert!(!hops.is_empty() && hops.iter().all(|view| view.worker_session.is_none() && view.agent_session_id.is_none()));
+    }
+    let rows = thingmaker_supervisor::storage::Storage::open(&path).unwrap().quota_cooldowns_load(0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.account_id, "default");
+    {
+        let launched = launcher.launched.lock().unwrap();
+        for id in &jobs {
+            let attempts: Vec<_> = launched.iter().filter(|spec| spec.job_id == *id).collect();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[1].account.id, "other");
+            assert!(attempts[1].resume.is_none() && attempts[1].resume_revision.is_none());
+            assert_eq!(attempts[0].slot, attempts[1].slot);
+            assert_eq!(attempts[1].slot.model.as_deref(), Some("sonnet"));
+            assert_eq!(attempts[1].slot.effort.as_deref(), Some("low"));
+        }
+    }
+    let follow = delegation.delegate("lead", DelegateArgs { task: "Follow up".into(), continue_job: Some(jobs[0].clone()), ..Default::default() }).unwrap();
+    assert_eq!(finished_job(&delegation, &follow.id).await.status, JobStatus::Succeeded);
+    assert_eq!(launcher.launched.lock().unwrap().len(), 8, "follow-up stays in the already-open substitute session");
+    delegation.release("lead").await;
+}
+
+#[tokio::test]
+async fn quota_fallback_revalidates_the_substitute_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(fallback_launcher());
+    let instance = Arc::new(Mutex::new(None::<Delegation>));
+    let callback = instance.clone();
+    let delegation = Delegation::new(launcher.clone(), move |job| {
+        if job.fallback.as_ref().is_some_and(|hop| hop.to_account == "other")
+            && let Some(delegation) = callback.lock().unwrap().take()
+        {
+            delegation.with_quotas(|book| book.record_refusal(
+                &AccountKey::new(Provider::Claude, "other"), None, "parallel refusal".into(), None,
+                thingmaker_supervisor::delegation::jobs::now_unix_ms(),
+            ).unwrap());
+        }
+    });
+    *instance.lock().unwrap() = Some(delegation.clone());
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), fallback_team(Provider::Claude, "sonnet"));
+    delegation.with_quotas(|book| book.record_refusal(
+        &AccountKey::default_for(Provider::Claude), None, "quota".into(), None,
+        thingmaker_supervisor::delegation::jobs::now_unix_ms(),
+    ).unwrap());
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let job = finished_job(&delegation, &job.id).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    assert_eq!(job.fallback.unwrap().to_account, "backup");
+    let accounts: Vec<_> = launcher.launched.lock().unwrap().iter().map(|spec| spec.account.id.clone()).collect();
+    assert_eq!(accounts, ["backup"]);
+    delegation.release("lead").await;
+}
+
+#[tokio::test]
+async fn quota_fallback_skips_cooled_accounts_and_returns_to_primary_after_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(fallback_launcher());
+    let delegation = Delegation::new(launcher.clone(), |_| {});
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), fallback_team(Provider::Claude, "sonnet"));
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    delegation.with_quotas(|book| {
+        for id in ["default", "other"] {
+            book.record_refusal(&AccountKey::new(Provider::Claude, id), Some("sonnet"), "quota".into(), Some(now + 120_000), now - 1000).unwrap();
+        }
+    });
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let job = finished_job(&delegation, &job.id).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    assert_eq!(job.fallback.unwrap().to_account, "backup");
+    // Replace the primary reading with one whose reset has now passed.
+    delegation.with_quotas(|book| {
+        let mut reading = book.cooldown_for(&AccountKey::default_for(Provider::Claude), Some("sonnet"), now).unwrap().clone();
+        reading.observed_at_unix_ms = now - 2;
+        reading.until_unix_ms = now - 1;
+        book.record_cooldown(thingmaker_supervisor::delegation::combo::CooldownKey {
+            provider: Provider::Claude, account_id: "default".into(), pool: thingmaker_supervisor::delegation::combo::CooldownPool::Default,
+        }, reading).unwrap();
+    });
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let job = finished_job(&delegation, &job.id).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    assert!(job.fallback.is_none());
+    assert_eq!(launcher.launched.lock().unwrap().last().unwrap().account.id, "default");
+    delegation.release("lead").await;
+}
+
+#[tokio::test]
+async fn quota_fallback_gemini_checks_only_the_requested_model_pool() {
+    for (cooled, available) in [("claude-opus", "gemini-pro"), ("gemini-pro", "gpt-model")] {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Arc::new(fallback_launcher());
+        let delegation = Delegation::new(launcher.clone(), |_| {});
+        let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+        delegation.with_quotas(|book| book.record_refusal(
+            &AccountKey::default_for(Provider::Gemini), Some(cooled), "quota".into(), None, now,
+        ).unwrap());
+        for (model, expected) in [(cooled, "other"), (available, "default")] {
+            delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), fallback_team(Provider::Gemini, model));
+            let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+            let job = finished_job(&delegation, &job.id).await;
+            assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+            assert_eq!(launcher.launched.lock().unwrap().last().unwrap().account.id, expected);
+        }
+        delegation.release("lead").await;
+    }
+}
+
+#[tokio::test]
+async fn quota_fallback_exhaustion_names_the_earliest_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(fallback_launcher());
+    let delegation = Delegation::new(launcher.clone(), |_| {});
+    delegation.set_retry_policy(RetryPolicy { enabled: false, ..RetryPolicy::default() });
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), fallback_team(Provider::Claude, "sonnet"));
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    delegation.with_quotas(|book| {
+        for (id, delay) in [("default", 360_000), ("other", 120_000), ("backup", 240_000)] {
+            book.record_refusal(&AccountKey::new(Provider::Claude, id), Some("sonnet"), "quota".into(), Some(now + delay), now).unwrap();
+        }
+    });
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let job = finished_job(&delegation, &job.id).await;
+    assert_eq!(job.status, JobStatus::Failed);
+    assert!(job.error.unwrap().contains(&format!("earliest quota reset is {}", thingmaker_supervisor::delegation::combo::format_reset((now + 120_000) / 1000))));
+    assert!(launcher.launched.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn quota_fallback_rotates_only_when_the_refused_turn_did_no_work() {
+    for (flag, expected) in [("--limit", JobStatus::Succeeded), ("--tool-then-limit", JobStatus::Failed)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launcher = fallback_launcher();
+        launcher.primary_flags.push(flag.into());
+        let launcher = Arc::new(launcher);
+        let delegation = Delegation::new(launcher.clone(), |_| {});
+        delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), fallback_team(Provider::Claude, "sonnet"));
+        let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+        let job = finished_job(&delegation, &job.id).await;
+        assert_eq!(job.status, expected, "{job:?}");
+        let attempts = launcher.launched.lock().unwrap().len();
+        if expected == JobStatus::Succeeded {
+            assert_eq!(attempts, 2);
+            assert_eq!(job.fallback.unwrap().to_account, "other");
+        } else {
+            assert_eq!(attempts, 1);
+            assert_eq!(job.tool_calls, 1);
+            assert!(job.fallback.is_none());
+        }
+        delegation.release("lead").await;
+    }
+}
+
+#[tokio::test]
+async fn quota_fallback_off_keeps_the_existing_reroute_to_another_worker() {
+    let (delegation, launcher, _) = service(&["--limit"]).expect("Python for the mock ACP peers");
+    let dir = tempfile::tempdir().unwrap();
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), team());
+    let job = delegation.delegate("lead", DelegateArgs { worker: Some("luna".into()), ..named_fallback_job() }).unwrap();
+    let job = finished_job(&delegation, &job.id).await;
+    assert_eq!((job.status, job.worker.as_str()), (JobStatus::Succeeded, "sonnet"));
+    assert!(job.rerouted_from.unwrap().starts_with("luna (Codex refused"));
+    assert!(job.fallback.is_none());
+    assert_eq!(launcher.launched.lock().unwrap().len(), 2);
+    delegation.release("lead").await;
 }
 
 /// An MCP client on the far side of the relay: lines in, lines out.

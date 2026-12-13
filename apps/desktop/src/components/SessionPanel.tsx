@@ -1,5 +1,5 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type ReactNode } from "react";
-import type { AttachmentSnapshot, ContentBlock, Mention, Provider, ToolPatch } from "@thingmaker/contracts";
+import type { AttachmentSnapshot, ContentBlock, Mention, Provider, QuotaHop, ToolPatch } from "@thingmaker/contracts";
 import { PROVIDER_LABELS } from "@thingmaker/contracts";
 import { t } from "../i18n";
 import { useStore, isWorkerIn, sessionTitle, sessionContinuation, type SessionTab } from "../store";
@@ -7,6 +7,7 @@ import { api } from "../ipc";
 import { ConfigPickers } from "./ConfigPickers";
 import { ContinuityNotice } from "./ContinuityNotice";
 import { QuotaRecovery } from "./QuotaRecovery";
+import { accountName } from "./ProviderAccounts";
 import { useVoiceInput } from "./VoiceInput";
 import { PendingPrompt } from "./PendingPrompt";
 import { TeamChip } from "./TeamEditor";
@@ -330,11 +331,23 @@ function ForkFromHere({ sessionId, cardKey }: { sessionId: string; cardKey: stri
   );
 }
 
+export function QuotaHopBadge({ hop }: { hop: QuotaHop }) {
+  const from = useStore((state) => state.accounts[hop.fromProvider]?.find((account) => account.id === hop.fromAccount));
+  const to = useStore((state) => state.accounts[hop.toProvider]?.find((account) => account.id === hop.toAccount));
+  const reason = hop.reason === "Primary account available" ? t("primary account available") : t("usage limit");
+  return <span className="chip small" title={hop.reason}>{t("{from} → {to} ({reason})", {
+    from: PROVIDER_LABELS[hop.fromProvider] + " · " + (from ? accountName(from) : hop.fromAccount),
+    to: PROVIDER_LABELS[hop.toProvider] + " · " + (to ? accountName(to) : hop.toAccount),
+    reason,
+  })}</span>;
+}
+
 /**
  * The person's own message. The right-hand bubble is always the person: no
  * name over it. Its actions sit under it, shown on hover.
  */
 function PersonMessage({ card, sessionId }: { card: Extract<Card, { kind: "message" }>; sessionId: string }) {
+  const hop = useStore((state) => state.sessions[sessionId]?.projection.quotaHops.get(card.message.messageId));
   const workspaceId = useStore((s) => s.sessions[sessionId]?.workspaceId ?? "");
   const openUrl = useStore((s) => s.openUrl);
   return (
@@ -343,6 +356,7 @@ function PersonMessage({ card, sessionId }: { card: Extract<Card, { kind: "messa
         {card.message.contentUnknown && <span className="chip chip-warn small">{t("content not supplied")}</span>}
         <Blocks blocks={shownBlocks(card)} markdown={false} onLink={(url) => (opensInPanel(url) ? openArtifact(url) : void openUrl(url))} workspaceId={workspaceId} />
       </article>
+      {hop && <QuotaHopBadge hop={hop} />}
       <MessageActions card={card} sessionId={sessionId} />
     </div>
   );

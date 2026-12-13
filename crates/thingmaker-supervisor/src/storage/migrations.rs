@@ -9,7 +9,7 @@ use rusqlite::params;
 
 use super::{Storage, now_unix_ms};
 
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 struct Migration {
     version: i64,
@@ -143,6 +143,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration { version: 25, name: "ultra_reviews", sql: include_str!("schema/0025_ultra_reviews.sql"), rebuilds: false },
     Migration { version: 26, name: "local_models", sql: include_str!("schema/0026_local_models.sql"), rebuilds: true },
     Migration { version: 27, name: "quota_cooldowns", sql: include_str!("schema/0027_quota_cooldowns.sql"), rebuilds: false },
+    Migration { version: 28, name: "native_session_provenance", sql: include_str!("schema/0028_native_session_provenance.sql"), rebuilds: false },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -282,6 +283,44 @@ mod tests {
         assert_eq!(label, "Existing desktop");
         let backup = Storage::open_read_only(&path.with_extension("v26.bak.db")).unwrap();
         assert_eq!(backup.schema_version().unwrap(), 26);
+    }
+
+    #[test]
+    fn native_session_provenance_upgrade_keeps_legacy_sessions_unknown() {
+        use crate::{agents::Provider, storage::workspaces::SessionOrigin};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v27.db");
+        let conn = quota_upgrade_fixture(&path);
+        let migration = &MIGRATIONS[26];
+        conn.execute_batch(migration.sql).unwrap();
+        conn.execute("INSERT INTO migrations VALUES (27, ?1, 0)", [migration.name]).unwrap();
+        conn.pragma_update(None, "user_version", 27).unwrap();
+        conn.execute("INSERT INTO workspaces (id, environment_id, canonical_root, display_path, workspace_hash, trust_state, created_at)
+                      VALUES ('ws', 'local', 'project', 'project', 'digest', 'untrusted', 0)", []).unwrap();
+        conn.execute("INSERT INTO sessions (id, workspace_id, agent_session_id, origin, created_at, provider)
+                      VALUES ('old', 'ws', 'old-agent', 'desktop', 0, 'claude')", []).unwrap();
+        drop(conn);
+
+        let storage = Storage::open(&path).unwrap();
+        assert_eq!(storage.schema_version().unwrap(), 28);
+        let backup = Storage::open_read_only(&path.with_extension("v27.bak.db")).unwrap();
+        assert_eq!(backup.schema_version().unwrap(), 27);
+        let old = storage.session_by_agent_id("ws", "old-agent").unwrap().unwrap();
+        assert_eq!(old.id, "old");
+        assert!(!old.can_resume_native("ws", "project", Provider::Claude, "default"));
+        assert!(storage.session_create_native("ws", "old-agent", SessionOrigin::Desktop, Provider::Claude, "work", None).is_err());
+
+        for provider in [Provider::Claude, Provider::Codex, Provider::Gemini] {
+            let id = provider.as_str();
+            storage.session_create_native("ws", id, SessionOrigin::Desktop, provider, "work", None).unwrap();
+            let row = storage.session_by_agent_id("ws", id).unwrap().unwrap();
+            assert!(row.can_resume_native("ws", "project", provider, "work"));
+            assert!(!row.can_resume_native("ws", "moved", provider, "work"));
+            assert!(!row.can_resume_native("ws", "project", provider, "default"));
+            assert!(!row.can_resume_native("other", "project", provider, "work"));
+            assert!(storage.session_create_native("ws", id, SessionOrigin::Desktop, provider, "default", None).is_err());
+        }
     }
 
     #[test]

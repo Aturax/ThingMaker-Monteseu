@@ -23,6 +23,9 @@ import type {
   PlanContent,
   QueueView,
   QuotaSnapshot,
+  QuotaHop,
+  RateLimit,
+  Provider,
 } from "@thingmaker/contracts";
 import { t } from "./i18n";
 import { isQuotaExhaustion } from "./quotaRecovery";
@@ -85,7 +88,7 @@ export type Projection = {
   detached: Map<string, DetachedCallState>;
   /** Commands left running in the background, by task id. */
   background: Map<string, BackgroundTask>;
-  submissions: Map<string, { state: SubmissionState; message?: string }>;
+  submissions: Map<string, { state: SubmissionState; message?: string; rateLimit?: RateLimit }>;
   steers: Map<string, string>;
   usage: { used: number | null; size: number | null } | null;
   tokens: { total: number | null; input: number | null; output: number | null; thought: number | null; cachedRead: number | null; cachedWrite: number | null } | null;
@@ -94,6 +97,9 @@ export type Projection = {
   quota: QuotaSnapshot | null;
   /** Whether this session's latest reading or failure reported exhaustion. */
   quotaFailure: boolean;
+  quotaHops: Map<string, QuotaHop>;
+  quotaHandoff: { provider: Provider; accountId: string } | undefined;
+  quotaResetAt: number | undefined;
   /** Agent-reported session title (session_info_update), when any. */
   title: string | null;
   /** Latest `config_option_update` payload (or the attach snapshot's options). */
@@ -139,6 +145,9 @@ export function emptyProjection(): Projection {
     exit: null,
     quota: null,
     quotaFailure: false,
+    quotaHops: new Map(),
+    quotaHandoff: undefined,
+    quotaResetAt: undefined,
     title: null,
     configOptions: null,
     lastSequence: "0",
@@ -325,6 +334,18 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
       projection.quotaFailure = quota.status === "rejected";
       break;
     }
+    case "quota_hop": {
+      const { type: _type, ...hop } = payload;
+      projection.quotaHops.set("prompt-" + hop.requestId, hop);
+      projection.quota = null;
+      projection.quotaFailure = false;
+      projection.quotaHandoff = undefined;
+      projection.quotaResetAt = undefined;
+      break;
+    }
+    case "quota_handoff":
+      projection.quotaHandoff = { provider: payload.provider, accountId: payload.accountId };
+      break;
     case "diagnostic":
       // Older sessions stored the protocol's housekeeping as diagnostics;
       // it is left out like the agent_output that replaced it.
@@ -339,7 +360,12 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
       // composer, the activity strip and the reply itself all say so. Only
       // the outcomes you would act on leave a line in the transcript.
       if (payload.effect === "started") {
-        if (payload.kind === "foreground") { projection.foreground = "running"; projection.quotaFailure = false; }
+        if (payload.kind === "foreground") {
+          projection.foreground = "running";
+          projection.quotaFailure = false;
+          projection.quotaResetAt = undefined;
+          projection.quotaHandoff = undefined;
+        }
         else if (payload.turnId !== undefined) projection.autonomous.add(payload.turnId);
       } else if (payload.effect === "cancelling") {
         if (payload.kind === "foreground") projection.foreground = "cancelling";
@@ -347,7 +373,9 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
       } else if (payload.effect === "settled") {
         if (payload.kind === "foreground") {
           projection.foreground = payload.phase;
-          projection.quotaFailure = payload.phase === "failed" && (projection.quotaFailure || isQuotaExhaustion(`${payload.stopReason ?? ""} ${payload.error ?? ""}`));
+          projection.quotaResetAt = payload.rateLimit?.resetAtUnixMs;
+          projection.quotaFailure = (payload.phase === "unknown" && Boolean(payload.rateLimit))
+            || (payload.phase === "failed" && (Boolean(payload.rateLimit) || projection.quotaFailure || isQuotaExhaustion(`${payload.stopReason ?? ""} ${payload.error ?? ""}`)));
         }
         else if (payload.turnId !== undefined) projection.autonomous.delete(payload.turnId);
         projection.settledTurns += 1;
@@ -358,7 +386,11 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
       }
       break;
     case "submission":
-      projection.submissions.set(payload.requestId, { state: payload.state, ...(payload.message ? { message: payload.message } : {}) });
+      if (payload.rateLimit && payload.state === "outcome_unknown") {
+        projection.quotaFailure = true;
+        projection.quotaResetAt = payload.rateLimit.resetAtUnixMs;
+      }
+      projection.submissions.set(payload.requestId, { state: payload.state, ...(payload.message ? { message: payload.message } : {}), ...(payload.rateLimit ? { rateLimit: payload.rateLimit } : {}) });
       break;
     case "steer":
       projection.steers.set(payload.messageId, payload.state);

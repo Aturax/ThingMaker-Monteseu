@@ -66,6 +66,24 @@ pub enum SessionEvent {
     RuntimeEvent(RuntimeEvent),
     /// The account's quota as the agent last reported it.
     Quota(QuotaSnapshot),
+    /// The same visual conversation continued on another CLI account.
+    QuotaHop {
+        request_id: String,
+        from_provider: crate::agents::Provider,
+        from_account: String,
+        from_agent_session_id: String,
+        to_provider: crate::agents::Provider,
+        to_account: String,
+        to_agent_session_id: String,
+        reason: String,
+        degraded: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archive: Option<crate::continuity::ContinuityArchive>,
+    },
+    QuotaHandoff {
+        provider: crate::agents::Provider,
+        account_id: String,
+    },
     Diagnostic {
         text: String,
     },
@@ -83,6 +101,8 @@ pub enum SessionEvent {
         state: SubmissionState,
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rate_limit: Option<crate::error::RateLimit>,
     },
     Steer {
         message_id: String,
@@ -171,7 +191,7 @@ mod tests {
         let submission = EventEnvelope::new(
             handle(),
             DecimalId(1),
-            SessionEvent::Submission { request_id: "r".into(), state: SubmissionState::Accepted, message: None },
+            SessionEvent::Submission { request_id: "r".into(), state: SubmissionState::Accepted, message: None, rate_limit: None },
         );
         let json = serde_json::to_value(&submission).unwrap();
         assert_eq!(json["apiVersion"], 1);
@@ -186,6 +206,7 @@ mod tests {
             phase: TurnPhase::Succeeded,
             stop_reason: Some("end_turn".into()),
             error: None,
+            rate_limit: None,
         }))
         .unwrap();
         assert_eq!(settled["effect"], "settled");

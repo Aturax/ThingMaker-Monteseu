@@ -406,12 +406,16 @@ impl QuotaBook {
     }
 
     pub fn note_refusal_for_model(&mut self, account: &AccountKey, model: Option<&str>, now_unix_ms: u64) {
+        self.note_refusal_with_reset(account, model, None, now_unix_ms);
+    }
+
+    pub(crate) fn note_refusal_with_reset(&mut self, account: &AccountKey, model: Option<&str>, reset_unix_ms: Option<u64>, now_unix_ms: u64) {
         let windows = self.latest.get(account).map(|snapshot| snapshot.windows.clone()).unwrap_or_default();
         let snapshot = QuotaSnapshot { provider: account.provider, status: QuotaStatus::Rejected, windows, plan: None, observed_at_unix_ms: now_unix_ms };
-        let reset = match bucket_of(account.provider, model) {
+        let reset = reset_unix_ms.or_else(|| match bucket_of(account.provider, model) {
             Some(prefix) => full_window_reset(&snapshot, Some(prefix), now_unix_ms).flatten(),
             None => snapshot.available_again_at().map(|reset| reset.saturating_mul(1000)),
-        };
+        });
         if let Err(error) = self.record_refusal(account, model, "Rate limit".into(), reset, now_unix_ms) {
             tracing::warn!(%error, "could not record quota cooldown");
         }
