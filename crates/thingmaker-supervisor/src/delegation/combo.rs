@@ -18,6 +18,7 @@ use crate::agents::{
     Provider,
     events::{QuotaSnapshot, QuotaStatus},
 };
+use crate::storage::{Storage, StorageError};
 
 /// Capabilities the picker offers. Free text is accepted too; these are the
 /// ones the orchestrator's guidance explains.
@@ -186,16 +187,210 @@ impl AccountKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CooldownPool {
+    Default,
+    Gemini,
+    #[serde(rename = "3p")]
+    ThirdParty,
+}
+
+impl CooldownPool {
+    pub const ALL: [Self; 3] = [Self::Default, Self::Gemini, Self::ThirdParty];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Gemini => "gemini",
+            Self::ThirdParty => "3p",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "",
+            Self::Gemini => "Gemini",
+            Self::ThirdParty => "Claude/GPT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CooldownKey {
+    pub provider: Provider,
+    pub account_id: String,
+    pub pool: CooldownPool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CooldownSource {
+    Preventive,
+    Reactive,
+}
+
+impl CooldownSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preventive => "preventive",
+            Self::Reactive => "reactive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cooldown {
+    pub until_unix_ms: u64,
+    pub reason: String,
+    pub source: CooldownSource,
+    pub observed_at_unix_ms: u64,
+}
+
+impl Cooldown {
+    fn is_spent(&self) -> bool {
+        self.until_unix_ms > self.observed_at_unix_ms
+    }
+
+    fn precedence(&self) -> (u64, bool, CooldownSource, u64) {
+        (self.observed_at_unix_ms, self.is_spent(), self.source, self.until_unix_ms)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct CooldownScope {
+    pub provider: Option<Provider>,
+    pub account_id: Option<String>,
+    pub pool: Option<CooldownPool>,
+}
+
+impl CooldownScope {
+    fn matches(&self, key: &CooldownKey) -> bool {
+        self.provider.is_none_or(|provider| key.provider == provider)
+            && self.account_id.as_ref().is_none_or(|id| key.account_id == *id)
+            && self.pool.is_none_or(|pool| key.pool == pool)
+    }
+}
+
+pub const UNKNOWN_RESET_TTL_MS: u64 = 15 * 60 * 1000;
+
+impl CooldownKey {
+    fn for_account(account: &AccountKey, pool: CooldownPool) -> Self {
+        Self { provider: account.provider, account_id: account.id.clone(), pool }
+    }
+}
+
+impl CooldownPool {
+    fn for_model(account: &AccountKey, model: Option<&str>) -> Self {
+        match bucket_of(account.provider, model) {
+            Some("3p-") => Self::ThirdParty,
+            Some(_) => Self::Gemini,
+            None => Self::Default,
+        }
+    }
+}
+
 /// The latest quota per account and capabilities with a separate limit.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct QuotaBook {
     latest: HashMap<AccountKey, QuotaSnapshot>,
     blocked: HashMap<(AccountKey, String), u64>,
+    cooldowns: HashMap<CooldownKey, Cooldown>,
+    resets: HashMap<CooldownScope, u64>,
+    storage: Option<Storage>,
 }
 
 impl QuotaBook {
+    /// Owns the connection used for cooldowns. The live book is serialized
+    /// independently of delegation state and the host's storage handle.
+    pub fn with_storage(storage: Storage, now: u64) -> Result<Self, StorageError> {
+        let cooldowns = storage.quota_cooldowns_load(now)?;
+        Ok(Self { cooldowns: cooldowns.into_iter().collect(), storage: Some(storage), ..Self::default() })
+    }
+
+    pub(crate) fn routing_snapshot(&self) -> Self {
+        Self { latest: self.latest.clone(), blocked: self.blocked.clone(), ..Self::default() }
+    }
+
+    /// An until at or before observation time stands for a free pool.
+    pub fn record_cooldown(&mut self, key: CooldownKey, cooldown: Cooldown) -> Result<(), StorageError> {
+        if self.resets.iter().any(|(scope, reset)| scope.matches(&key) && cooldown.observed_at_unix_ms <= *reset)
+            || self.cooldowns.get(&key).is_some_and(|existing| existing.precedence() >= cooldown.precedence())
+        {
+            return Ok(());
+        }
+        if let Some(storage) = &self.storage {
+            if cooldown.is_spent() {
+                storage.quota_cooldown_upsert(&key, &cooldown)?;
+            } else if self.cooldowns.get(&key).is_some_and(Cooldown::is_spent) {
+                storage.quota_cooldowns_delete(&CooldownScope {
+                    provider: Some(key.provider), account_id: Some(key.account_id.clone()), pool: Some(key.pool),
+                })?;
+            }
+        }
+        self.cooldowns.insert(key, cooldown);
+        Ok(())
+    }
+
+    pub fn cooldown_for(&self, account: &AccountKey, model: Option<&str>, now: u64) -> Option<&Cooldown> {
+        let key = CooldownKey::for_account(account, CooldownPool::for_model(account, model));
+        self.cooldowns.get(&key).filter(|cooldown| cooldown.is_spent() && cooldown.until_unix_ms > now)
+    }
+
+    pub fn active_cooldowns(&self, now: u64) -> Vec<(&CooldownKey, &Cooldown)> {
+        let mut active: Vec<_> = self.cooldowns.iter()
+            .filter(|(_, cooldown)| cooldown.is_spent() && cooldown.until_unix_ms > now)
+            .collect();
+        active.sort_unstable_by_key(|(key, _)| *key);
+        active
+    }
+
+    pub fn reset_cooldowns(&mut self, scope: CooldownScope, now: u64) -> Result<(), StorageError> {
+        if let Some(storage) = &self.storage {
+            storage.quota_cooldowns_delete(&scope)?;
+        }
+        self.cooldowns.retain(|key, _| !scope.matches(key));
+        // In-flight observations only exist in this process. Keep a watermark
+        // even for an empty scope match so a first report cannot undo the reset.
+        let watermark = self.resets.entry(scope).or_default();
+        *watermark = (*watermark).max(now);
+        Ok(())
+    }
+
+    /// Records a model-scoped refusal with its observation time and known reset.
+    pub fn record_refusal(&mut self, account: &AccountKey, model: Option<&str>, reason: String, reset_unix_ms: Option<u64>, observed_at_unix_ms: u64) -> Result<(), StorageError> {
+        self.record_cooldown(
+            CooldownKey::for_account(account, CooldownPool::for_model(account, model)),
+            Cooldown {
+                until_unix_ms: reset_unix_ms.filter(|until| *until > observed_at_unix_ms)
+                    .unwrap_or_else(|| observed_at_unix_ms.saturating_add(UNKNOWN_RESET_TTL_MS)),
+                reason,
+                source: CooldownSource::Reactive,
+                observed_at_unix_ms,
+            },
+        )
+    }
+
     /// Keeps the newer of two reports for an account.
     pub fn note(&mut self, account: AccountKey, snapshot: QuotaSnapshot) {
+        if account.provider == snapshot.provider {
+            let pools: &[(CooldownPool, Option<&str>)] = if account.provider == Provider::Gemini {
+                &[(CooldownPool::Gemini, Some("gemini-")), (CooldownPool::ThirdParty, Some("3p-"))]
+            } else {
+                &[(CooldownPool::Default, None)]
+            };
+            for &(pool, prefix) in pools {
+                if let Some(cooldown) = observed_cooldown(&snapshot, prefix)
+                    && let Err(error) = self.record_cooldown(CooldownKey::for_account(&account, pool), cooldown)
+                {
+                    tracing::warn!(%error, "could not record quota observation");
+                }
+            }
+        }
+        self.note_snapshot(account, snapshot);
+    }
+
+    fn note_snapshot(&mut self, account: AccountKey, snapshot: QuotaSnapshot) {
         match self.latest.get(&account) {
             Some(existing) if existing.observed_at_unix_ms > snapshot.observed_at_unix_ms => {}
             _ => {
@@ -207,8 +402,20 @@ impl QuotaBook {
     /// Marks an account spent now, from a turn that failed as a rate limit
     /// before any quota report said so.
     pub fn note_refusal(&mut self, account: &AccountKey, now_unix_ms: u64) {
+        self.note_refusal_for_model(account, None, now_unix_ms);
+    }
+
+    pub fn note_refusal_for_model(&mut self, account: &AccountKey, model: Option<&str>, now_unix_ms: u64) {
         let windows = self.latest.get(account).map(|snapshot| snapshot.windows.clone()).unwrap_or_default();
-        self.note(account.clone(), QuotaSnapshot { provider: account.provider, status: QuotaStatus::Rejected, windows, plan: None, observed_at_unix_ms: now_unix_ms });
+        let snapshot = QuotaSnapshot { provider: account.provider, status: QuotaStatus::Rejected, windows, plan: None, observed_at_unix_ms: now_unix_ms };
+        let reset = match bucket_of(account.provider, model) {
+            Some(prefix) => full_window_reset(&snapshot, Some(prefix), now_unix_ms).flatten(),
+            None => snapshot.available_again_at().map(|reset| reset.saturating_mul(1000)),
+        };
+        if let Err(error) = self.record_refusal(account, model, "Rate limit".into(), reset, now_unix_ms) {
+            tracing::warn!(%error, "could not record quota cooldown");
+        }
+        self.note_snapshot(account.clone(), snapshot);
     }
 
     pub fn get(&self, account: &AccountKey) -> Option<&QuotaSnapshot> {
@@ -262,18 +469,7 @@ impl QuotaBook {
         }
         let bucket = bucket_of(account.provider, model)?;
         let snapshot = self.latest.get(account)?;
-        let full: Vec<Option<u64>> = snapshot
-            .windows
-            .iter()
-            .filter(|window| window.kind.starts_with(bucket) && window.used_percent.is_some_and(|used| used >= 100.0))
-            .map(|window| window.resets_at.map(|reset| reset.saturating_mul(1000)))
-            .filter(|reset| reset.is_none_or(|at| at > now_unix_ms))
-            .collect();
-        if full.is_empty() {
-            return None;
-        }
-        // Usable again once every full window has reset.
-        Some(full.into_iter().collect::<Option<Vec<u64>>>().and_then(|resets| resets.into_iter().max()))
+        full_window_reset(snapshot, Some(bucket), now_unix_ms)
     }
 
     /// `pressure`, counting only the windows `model` draws on.
@@ -291,6 +487,37 @@ impl QuotaBook {
             })
             .unwrap_or(0.0)
     }
+}
+
+/// Whether any matching window is still full, and, once all reset times
+/// are known, the latest of those resets.
+fn full_window_reset(snapshot: &QuotaSnapshot, prefix: Option<&str>, now: u64) -> Option<Option<u64>> {
+    let mut full = snapshot.windows.iter()
+        .filter(|window| prefix.is_none_or(|prefix| window.kind.starts_with(prefix)) && window.used_percent.is_some_and(|used| used >= 100.0))
+        .map(|window| window.resets_at.map(|reset| reset.saturating_mul(1000)))
+        .filter(|reset| reset.is_none_or(|at| at > now));
+    let first = full.next()?;
+    Some(full.fold(first, |latest, reset| latest.zip(reset).map(|(a, b)| a.max(b))))
+}
+
+fn observed_cooldown(snapshot: &QuotaSnapshot, prefix: Option<&str>) -> Option<Cooldown> {
+    let observed_at_unix_ms = snapshot.observed_at_unix_ms;
+    let reset = if snapshot.status == QuotaStatus::Rejected {
+        Some(snapshot.available_again_at().map(|reset| reset.saturating_mul(1000)))
+    } else {
+        if let Some(prefix) = prefix
+            && !snapshot.windows.iter().any(|window| window.kind.starts_with(prefix) && window.used_percent.is_some())
+        {
+            return None;
+        }
+        full_window_reset(snapshot, prefix, observed_at_unix_ms)
+    };
+    let until_unix_ms = match reset {
+        Some(Some(until)) => until,
+        Some(None) => observed_at_unix_ms.saturating_add(UNKNOWN_RESET_TTL_MS),
+        None => observed_at_unix_ms,
+    };
+    Some(Cooldown { until_unix_ms, reason: "Quota exhausted".into(), source: CooldownSource::Reactive, observed_at_unix_ms })
 }
 
 /// The quota bucket a model draws on, for a provider that splits one
@@ -487,6 +714,83 @@ mod tests {
             workers: vec![slot("sonnet", Provider::Claude, &["code", "review"]), slot("luna", Provider::Codex, &["image", "fast", "code"])],
             native_subagents: false,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cooldown_observations_and_manual_resets_have_stable_precedence() {
+        let mut book = QuotaBook::default();
+        let account = AccountKey::new(Provider::Claude, "work");
+        let key = CooldownKey::for_account(&account, CooldownPool::Default);
+        let free = |now| Cooldown {
+            until_unix_ms: now, reason: String::new(), source: CooldownSource::Reactive, observed_at_unix_ms: now,
+        };
+        book.record_cooldown(key.clone(), free(10)).unwrap();
+        book.note_refusal(&account, 10);
+        book.record_cooldown(key.clone(), free(10)).unwrap();
+        book.record_refusal(&account, None, "stale".into(), Some(20), 9).unwrap();
+        assert_eq!(book.cooldown_for(&account, None, 15).unwrap().until_unix_ms, 10 + UNKNOWN_RESET_TTL_MS);
+        assert!(book.cooldown_for(&account, None, 10 + UNKNOWN_RESET_TTL_MS).is_none());
+        book.record_cooldown(key, free(16)).unwrap();
+        assert!(book.cooldown_for(&account, None, 17).is_none());
+
+        book.reset_cooldowns(CooldownScope { provider: Some(account.provider), ..Default::default() }, 30).unwrap();
+        let unseen = AccountKey::new(account.provider, "unseen");
+        let other_provider = AccountKey::new(Provider::Codex, "unseen");
+        book.note_refusal(&unseen, 30);
+        book.note_refusal(&other_provider, 29);
+        assert!(book.cooldown_for(&unseen, None, 31).is_none());
+        assert!(book.cooldown_for(&other_provider, None, 31).is_some());
+        book.note_refusal(&unseen, 31);
+        assert!(book.cooldown_for(&unseen, None, 31).is_some());
+    }
+
+    #[test]
+    fn quota_cooldowns_survive_reopen_and_prune_expired_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("quota.db");
+        let account = AccountKey::new(Provider::Gemini, "work");
+        {
+            let mut book = QuotaBook::with_storage(Storage::open(&path).unwrap(), 0).unwrap();
+            book.record_refusal(&account, Some("gemini-pro"), "expired".into(), Some(20), 10).unwrap();
+            book.record_refusal(&account, Some("gpt-model"), "old".into(), Some(25), 10).unwrap();
+            book.record_refusal(&account, Some("claude-model"), "active".into(), Some(30), 11).unwrap();
+        }
+        let mut book = QuotaBook::with_storage(Storage::open(&path).unwrap(), 20).unwrap();
+        assert_eq!(book.active_cooldowns(20).len(), 1);
+        assert_eq!(book.cooldown_for(&account, Some("gpt-model"), 20).unwrap(),
+            &Cooldown { until_unix_ms: 30, reason: "active".into(), source: CooldownSource::Reactive, observed_at_unix_ms: 11 });
+        let storage = Storage::open(&path).unwrap();
+        assert_eq!(storage.quota_cooldowns_load(0).unwrap().len(), 1, "expired row was deleted");
+        book.reset_cooldowns(CooldownScope { account_id: Some(account.id.clone()), pool: Some(CooldownPool::Gemini), ..Default::default() }, 20).unwrap();
+        assert_eq!(book.active_cooldowns(20).len(), 1);
+        book.reset_cooldowns(CooldownScope::default(), 21).unwrap();
+        assert!(book.active_cooldowns(21).is_empty());
+        assert!(storage.quota_cooldowns_load(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn gemini_observations_and_refusals_only_cool_their_pool() {
+        let account = AccountKey::new(Provider::Gemini, "work");
+        let other = AccountKey::new(Provider::Gemini, "personal");
+        for ((pool, blocked), (other_pool, available)) in [
+            (("3p", "CLAUDE-opus"), ("gemini", "gemini-pro")),
+            (("gemini", "gemini-pro"), ("3p", "gpt-model")),
+        ] {
+            let mut book = QuotaBook::default();
+            book.note(account.clone(), QuotaSnapshot {
+                provider: account.provider, status: QuotaStatus::Warning, plan: None, observed_at_unix_ms: 10,
+                windows: [(pool, 100.0), (other_pool, 0.0)].into_iter().map(|(pool, used)| QuotaWindow {
+                    kind: format!("{pool}-weekly"), used_percent: Some(used), window_minutes: None, resets_at: Some(2),
+                }).collect(),
+            });
+            assert!(book.cooldown_for(&account, Some(blocked), 500).is_some());
+            assert!(book.cooldown_for(&account, Some(available), 500).is_none());
+            assert!(book.cooldown_for(&other, Some(blocked), 500).is_none());
+            book.note_refusal_for_model(&account, Some(blocked), 900);
+            assert!(book.cooldown_for(&account, Some(available), 999).is_none());
+            assert_eq!(book.cooldown_for(&account, Some(blocked), 999).unwrap().until_unix_ms, 2000);
+            assert!(book.cooldown_for(&account, Some(blocked), 2000).is_none());
         }
     }
 

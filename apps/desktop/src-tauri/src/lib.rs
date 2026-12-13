@@ -484,6 +484,8 @@ pub fn run() {
             commands::voice::voice_cleanup,
             commands::app::settings_get,
             commands::app::settings_set,
+            commands::delegation::quota_cooldowns_get,
+            commands::delegation::quota_cooldowns_reset,
             commands::crew::crew_publish,
             commands::crew::crew_summary,
             commands::crew::crew_open,

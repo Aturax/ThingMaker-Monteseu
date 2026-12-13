@@ -9,7 +9,7 @@ use rusqlite::params;
 
 use super::{Storage, now_unix_ms};
 
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 struct Migration {
     version: i64,
@@ -142,6 +142,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration { version: 24, name: "drop_activity", sql: include_str!("schema/0024_drop_activity.sql"), rebuilds: false },
     Migration { version: 25, name: "ultra_reviews", sql: include_str!("schema/0025_ultra_reviews.sql"), rebuilds: false },
     Migration { version: 26, name: "local_models", sql: include_str!("schema/0026_local_models.sql"), rebuilds: true },
+    Migration { version: 27, name: "quota_cooldowns", sql: include_str!("schema/0027_quota_cooldowns.sql"), rebuilds: false },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -254,6 +255,53 @@ mod tests {
             .conn()
             .query_row("SELECT COUNT(*) FROM review_baselines", [], |row| row.get(0))
             .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    fn quota_upgrade_fixture(path: &std::path::Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        for migration in MIGRATIONS.iter().filter(|migration| migration.version <= 26) {
+            conn.execute_batch(migration.sql).unwrap();
+            conn.execute("INSERT INTO migrations VALUES (?1, ?2, 0)", params![migration.version, migration.name]).unwrap();
+        }
+        conn.execute("UPDATE environments SET label = 'Existing desktop' WHERE id = 'local'", []).unwrap();
+        conn.pragma_update(None, "user_version", 26).unwrap();
+        conn
+    }
+
+    #[test]
+    fn quota_cooldown_upgrade_keeps_data_and_backs_up_v26() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v26.db");
+        drop(quota_upgrade_fixture(&path));
+        let storage = Storage::open(&path).unwrap();
+        assert_eq!(storage.schema_version().unwrap(), SCHEMA_VERSION);
+        assert!(storage.quota_cooldowns_load(0).unwrap().is_empty());
+        let label: String = storage.conn().query_row("SELECT label FROM environments WHERE id = 'local'", [], |row| row.get(0)).unwrap();
+        assert_eq!(label, "Existing desktop");
+        let backup = Storage::open_read_only(&path.with_extension("v26.bak.db")).unwrap();
+        assert_eq!(backup.schema_version().unwrap(), 26);
+    }
+
+    #[test]
+    fn a_failed_quota_cooldown_migration_rolls_back_its_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v26.db");
+        let conn = quota_upgrade_fixture(&path);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_quota_migration BEFORE INSERT ON migrations
+             WHEN NEW.version = 27 BEGIN SELECT RAISE(ABORT, 'migration failed'); END;",
+        ).unwrap();
+        drop(conn);
+        assert!(matches!(Storage::open(&path), Err(StorageError::Sqlite(_))));
+        let storage = Storage::open_read_only(&path).unwrap();
+        assert_eq!(storage.schema_version().unwrap(), 26);
+        let count: i64 = storage.conn().query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'quota_cooldowns'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
         assert_eq!(count, 0);
     }
 

@@ -8,22 +8,23 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use thingmaker_supervisor::{
     DesktopError, SessionHandle,
     acp::SessionId,
-    agents::Provider,
+    agents::{Provider, accounts::valid_id},
     delegation::{
-        AccountKey, Combo, Delegation, JobView, WorkerLauncher, WorkerSpec,
+        AccountKey, Combo, Delegation, JobView, QuotaBook, WorkerLauncher, WorkerSpec,
+        combo::{CooldownPool, CooldownScope, CooldownSource},
         jobs::{
-            BoxFuture, RetryPolicy, looks_rate_limited,
+            BoxFuture, RetryPolicy, looks_rate_limited, now_unix_ms,
             chat::{ChatEvent, ChatView, Receipt},
         },
         orchestrator_guidance,
         socket::{DelegationSocket, RELAY_ARG, server_entry, socket_path},
     },
-    storage::{settings::GLOBAL_SCOPE, workspaces::SessionOrigin},
+    storage::{Storage, settings::GLOBAL_SCOPE, workspaces::SessionOrigin},
     supervisor::{AgentLaunch, SessionActor, SessionActorConfig, SessionEvent, TurnEffect, TurnPhase},
 };
 
@@ -103,13 +104,17 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let launcher = Arc::new(HostLauncher { app: app.clone() });
     let emitter = app.clone();
-    let delegation = Delegation::new(launcher, move |job: &JobView| {
+    let path = state.with_storage(|storage| storage.path().map(std::path::Path::to_path_buf))
+        .ok_or("quota cooldowns need the desktop database path")?;
+    let storage = Storage::open(&path).map_err(|error| error.to_string())?;
+    let quotas = QuotaBook::with_storage(storage, now_unix_ms()).map_err(|error| error.to_string())?;
+    let delegation = Delegation::with_quota_book(launcher, move |job: &JobView| {
         let _ = emitter.emit(JOB_EVENT, job);
         // Big Thing follows the jobs it gave out, and the tasks they are named after.
         if let Some(engine) = emitter.try_state::<AppState>().and_then(|state| state.engine.get().cloned()) {
             engine.note_job(job);
         }
-    });
+    }, quotas);
     delegation.add_extension(Arc::new(super::continuity::ContinuityTools { app: app.clone() }));
     let chat = app.clone();
     delegation.on_chat(move |event| match event {
@@ -209,7 +214,7 @@ pub fn prepare_orchestrator(state: &AppState, key: &str, root: PathBuf, combo: &
 }
 
 /// After the orchestrator is open: its quota reports feed the router.
-pub fn watch_orchestrator(state: &AppState, actor: &SessionActor, account: AccountKey) {
+pub fn watch_orchestrator(state: &AppState, actor: &SessionActor, account: AccountKey, model: Option<String>) {
     let Some(delegation) = state.delegation.get().cloned() else { return };
     delegation.attach_chat_lead(actor);
     let mut subscription = actor.subscribe();
@@ -218,7 +223,7 @@ pub fn watch_orchestrator(state: &AppState, actor: &SessionActor, account: Accou
             match &event.payload {
                 SessionEvent::Quota(snapshot) => delegation.note_account_quota(account.clone(), snapshot.clone()),
                 SessionEvent::Turn(TurnEffect::Settled { phase: TurnPhase::Failed, error, stop_reason, .. })
-                    if error.as_deref().or(stop_reason.as_deref()).is_some_and(looks_rate_limited) => delegation.note_account_refusal(&account),
+                    if error.as_deref().or(stop_reason.as_deref()).is_some_and(looks_rate_limited) => delegation.note_account_refusal_for_model(&account, model.as_deref()),
                 SessionEvent::Exited(_) => break,
                 _ => {}
             }
@@ -500,6 +505,75 @@ pub async fn delegation_job_cancel(request: JobCancelRequest, state: State<'_, A
 #[tauri::command]
 pub fn delegation_quota(provider: Provider, state: State<'_, AppState>) -> CommandResult<Option<thingmaker_supervisor::agents::events::QuotaSnapshot>> {
     Ok(delegation(&state)?.quota(&AccountKey::new(provider, state.active_account(provider))))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaCooldownView {
+    provider: Provider,
+    account_id: String,
+    pool: CooldownPool,
+    pool_label: &'static str,
+    until_unix_ms: u64,
+    reason: String,
+    source: CooldownSource,
+}
+
+#[tauri::command]
+pub fn quota_cooldowns_get(state: State<'_, AppState>) -> CommandResult<Vec<QuotaCooldownView>> {
+    Ok(delegation(&state)?.with_quotas(|book| {
+        book.active_cooldowns(now_unix_ms())
+            .into_iter()
+            .map(|(key, cooldown)| QuotaCooldownView {
+                provider: key.provider,
+                account_id: key.account_id.clone(),
+                pool: key.pool,
+                pool_label: key.pool.label(),
+                until_unix_ms: cooldown.until_unix_ms,
+                reason: cooldown.reason.clone(),
+                source: cooldown.source,
+            })
+            .collect()
+    }))
+}
+
+#[tauri::command]
+pub fn quota_cooldowns_reset(provider: Option<Provider>, account_id: Option<String>, pool: Option<CooldownPool>, state: State<'_, AppState>) -> CommandResult<()> {
+    if account_id.as_deref().is_some_and(|id| !valid_id(id)) {
+        return Err(DesktopError::unsupported("invalid account id"));
+    }
+    let scope = CooldownScope { provider, account_id, pool };
+    delegation(&state)?.with_quotas(|book| book.reset_cooldowns(scope, now_unix_ms())).map_err(storage_error)
+}
+
+#[cfg(test)]
+mod quota_cooldown_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cooldown_view_matches_the_settings_contract() {
+        let pool = CooldownPool::ThirdParty;
+        let view = QuotaCooldownView {
+            provider: Provider::Gemini,
+            account_id: "work".into(),
+            pool,
+            pool_label: pool.label(),
+            until_unix_ms: 123,
+            reason: "Rate limit".into(),
+            source: CooldownSource::Reactive,
+        };
+        assert_eq!(serde_json::to_value(view).unwrap(), json!({
+            "provider": "gemini",
+            "accountId": "work",
+            "pool": "3p",
+            "poolLabel": "Claude/GPT",
+            "untilUnixMs": 123,
+            "reason": "Rate limit",
+            "source": "reactive"
+        }));
+        assert_eq!(serde_json::from_value::<CooldownPool>(json!("3p")).unwrap(), pool);
+    }
 }
 
 #[derive(Debug, Deserialize)]

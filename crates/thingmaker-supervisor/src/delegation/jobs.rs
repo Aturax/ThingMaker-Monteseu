@@ -391,7 +391,6 @@ struct State {
     jobs: HashMap<String, JobRecord>,
     /// Job ids per orchestrator, oldest first.
     order: HashMap<String, Vec<String>>,
-    quotas: QuotaBook,
     serial: u64,
     retry: RetryPolicy,
 }
@@ -400,6 +399,7 @@ struct Inner {
     launcher: Arc<dyn WorkerLauncher>,
     on_change: Box<dyn Fn(&JobView) + Send + Sync>,
     state: Mutex<State>,
+    quotas: Mutex<QuotaBook>,
     changed: watch::Sender<u64>,
     extensions: std::sync::RwLock<Vec<Arc<dyn TeamExtension>>>,
     reaper: std::sync::atomic::AtomicBool,
@@ -443,12 +443,17 @@ fn cap(text: &str, chars: usize) -> String {
 impl Delegation {
     /// `on_change` hears every change to every job, for the UI.
     pub fn new(launcher: Arc<dyn WorkerLauncher>, on_change: impl Fn(&JobView) + Send + Sync + 'static) -> Self {
+        Self::with_quota_book(launcher, on_change, QuotaBook::default())
+    }
+
+    pub fn with_quota_book(launcher: Arc<dyn WorkerLauncher>, on_change: impl Fn(&JobView) + Send + Sync + 'static, quotas: QuotaBook) -> Self {
         let (changed, _) = watch::channel(0);
         Self {
             inner: Arc::new(Inner {
                 launcher,
                 on_change: Box::new(on_change),
                 state: Mutex::new(State::default()),
+                quotas: Mutex::new(quotas),
                 changed,
                 extensions: std::sync::RwLock::new(Vec::new()),
                 reaper: std::sync::atomic::AtomicBool::new(false),
@@ -462,6 +467,16 @@ impl Delegation {
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn quotas(&self) -> std::sync::MutexGuard<'_, QuotaBook> {
+        self.inner.quotas.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Accesses the live quota book under its own lock. Gather account and
+    /// settings inputs before calling this method.
+    pub fn with_quotas<T>(&self, f: impl FnOnce(&mut QuotaBook) -> T) -> T {
+        f(&mut self.quotas())
     }
 
     /// Makes `session` an orchestrator with `combo`, and returns the token
@@ -564,21 +579,26 @@ impl Delegation {
 
     pub fn note_account_quota(&self, account: AccountKey, snapshot: QuotaSnapshot) {
         if account.provider == snapshot.provider {
-            self.state().quotas.note(account, snapshot);
+            self.quotas().note(account, snapshot);
         }
     }
 
     pub fn note_account_refusal(&self, account: &AccountKey) {
-        self.state().quotas.note_refusal(account, now_unix_ms());
+        self.note_account_refusal_for_model(account, None);
+    }
+
+    pub fn note_account_refusal_for_model(&self, account: &AccountKey, model: Option<&str>) {
+        let observed_at = now_unix_ms();
+        self.quotas().note_refusal_for_model(account, model, observed_at);
     }
 
     pub fn quota(&self, account: &AccountKey) -> Option<QuotaSnapshot> {
-        self.state().quotas.get(account).cloned()
+        self.quotas().get(account).cloned()
     }
 
     /// Whether this account is currently out of quota.
     pub fn is_spent(&self, account: &AccountKey) -> bool {
-        self.state().quotas.is_spent(account, now_unix_ms())
+        self.quotas().is_spent(account, now_unix_ms())
     }
 
     /// Jobs not finished, across every orchestrator: running, starting, or
@@ -627,7 +647,7 @@ impl Delegation {
         };
         let Some((root, team)) = team else { return Revisions::default() };
         // A follow-up stays with its own worker; a new job may go to anyone.
-        let members = team.workers.iter().cloned().filter(|slot| follow_up.as_ref().is_none_or(|name| *name == slot.name)).map(|slot| {
+        let members = team.workers.iter().filter(|slot| follow_up.as_ref().is_none_or(|name| *name == slot.name)).cloned().map(|slot| {
             let account = self.inner.launcher.account(session, &slot);
             let mut resolved = slot.clone();
             resolved.account_id = Some(account.id.clone());
@@ -661,6 +681,7 @@ impl Delegation {
             // the disk, and other delegation calls must not wait on that. A
             // team edited in between is read again.
             let revisions = self.candidate_revisions(session, &args);
+            let quotas = self.quotas().routing_snapshot();
             let mut state = self.state();
             let Some(orchestrator) = state.orchestrators.get(session) else {
                 return Err("This session is not an orchestrator in ThingMaker.".into());
@@ -724,15 +745,15 @@ impl Delegation {
                         return Err(format!("Job {previous}'s worker is no longer open; delegate a new job instead."));
                     }
                 }
-                None => match route(&combo, args.worker.as_deref(), args.capability.as_deref(), &state.quotas, &[], now, account_for) {
+                None => match route(&combo, args.worker.as_deref(), args.capability.as_deref(), &quotas, &[], now, account_for) {
                     Ok(route) => (route, None),
                     Err(error) => {
                         // Only limits in the way: the job is queued to wait
                         // them out rather than refused.
                         let open = route(&combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], now, account_for).ok().filter(|_| state.retry.enabled);
                         let Some(open) = open else { return Err(error) };
-                        let resets = state.quotas.spent_for(&open.account, open.slot.model.as_deref(), now).flatten().or_else(|| {
-                            args.capability.as_deref().and_then(|capability| state.quotas.capability_blocked(&open.account, capability, now))
+                        let resets = quotas.spent_for(&open.account, open.slot.model.as_deref(), now).flatten().or_else(|| {
+                            args.capability.as_deref().and_then(|capability| quotas.capability_blocked(&open.account, capability, now))
                         });
                         let limit = Limit { reason: error, resets_at_unix_ms: resets, capability: None };
                         // Planned now, so the caller hears of a wait that is
@@ -833,12 +854,13 @@ impl Delegation {
     }
 
     fn route_current(&self, session: &str, args: &DelegateArgs, named: Option<&str>, excluded: &[AccountKey]) -> Option<Result<Route, String>> {
-        let (team, quotas) = {
+        let team = {
             let state = self.state();
             let orchestrator = state.orchestrators.get(session)?;
-            (team_for(&orchestrator.combo, args, orchestrator.provider), state.quotas.clone())
+            team_for(&orchestrator.combo, args, orchestrator.provider)
         };
         let accounts: Vec<_> = team.workers.iter().map(|slot| (slot, self.inner.launcher.account(session, slot))).collect();
+        let quotas = self.quotas();
         Some(route(&team, named, args.capability.as_deref(), &quotas, excluded, now_unix_ms(), |slot| {
             accounts.iter().find(|(member, _)| *member == slot).map(|(_, account)| account.clone()).unwrap_or_else(|| AccountKey::for_slot(slot))
         }))
@@ -883,10 +905,10 @@ impl Delegation {
                         }
                         Some(Err(reason)) => {
                             let resets = {
-                                let state = self.state();
+                                let quotas = self.quotas();
                                 let now = now_unix_ms();
-                                state.quotas.spent_for(&spec.account, spec.slot.model.as_deref(), now).flatten().or_else(|| {
-                                    args.capability.as_deref().and_then(|capability| state.quotas.capability_blocked(&spec.account, capability, now))
+                                quotas.spent_for(&spec.account, spec.slot.model.as_deref(), now).flatten().or_else(|| {
+                                    args.capability.as_deref().and_then(|capability| quotas.capability_blocked(&spec.account, capability, now))
                                 })
                             };
                             wait = Some(Wait { limit: Limit { reason, resets_at_unix_ms: resets, capability: None }, partial: None });
@@ -970,7 +992,7 @@ impl Delegation {
                     let policy = self.state().retry;
                     if let Some(capability) = limit.capability {
                         let until = limit.resets_at_unix_ms.unwrap_or_else(|| now_unix_ms() + policy.delay(attempt + 1).as_millis() as u64);
-                        self.state().quotas.block_capability(&spec.account, capability, until);
+                        self.quotas().block_capability(&spec.account, capability, until);
                     }
                     if !policy.enabled {
                         self.finish(&job_id, JobStatus::Failed, Some(text), Some(limit.reason));
@@ -986,7 +1008,7 @@ impl Delegation {
                 }
                 TurnOutcome::Failed { error, rate_limited, produced, transient } => {
                     if rate_limited {
-                        self.note_account_refusal(&spec.account);
+                        self.note_account_refusal_for_model(&spec.account, spec.slot.model.as_deref());
                     }
                     // A refusal before any work moves the job to another
                     // worker that fits, once per account. A follow-up stays:
@@ -1019,7 +1041,7 @@ impl Delegation {
                         excluded.retain(|account| *account != spec.account);
                     }
                     if (rate_limited || transient) && self.state().retry.enabled {
-                        let resets = if rate_limited { self.state().quotas.available_again_ms(&spec.account, now_unix_ms()) } else { None };
+                        let resets = if rate_limited { self.quotas().available_again_ms(&spec.account, now_unix_ms()) } else { None };
                         let reason = if rate_limited {
                             format!("{} is out of quota", spec.slot.provider.label())
                         } else {
@@ -1402,10 +1424,10 @@ impl Delegation {
     async fn refresh_quotas(&self, accounts: Vec<AccountKey>) {
         let now = now_unix_ms();
         let stale: Vec<AccountKey> = {
-            let state = self.state();
+            let quotas = self.quotas();
             let mut stale: Vec<AccountKey> = Vec::new();
             for account in accounts {
-                let fresh = state.quotas.get(&account).is_some_and(|quota| now.saturating_sub(quota.observed_at_unix_ms) < QUOTA_FRESH_FOR.as_millis() as u64);
+                let fresh = quotas.get(&account).is_some_and(|quota| now.saturating_sub(quota.observed_at_unix_ms) < QUOTA_FRESH_FOR.as_millis() as u64);
                 if account.provider != Provider::Local && !fresh && !stale.contains(&account) {
                     stale.push(account);
                 }
@@ -1434,14 +1456,15 @@ impl Delegation {
             combo.workers.iter().map(|slot| self.inner.launcher.account(session, slot)).collect()
         };
         self.refresh_quotas(accounts).await;
-        let (combo, quotas, provider, running) = {
+        let (combo, provider, running) = {
             let state = self.state();
             let Some(orchestrator) = state.orchestrators.get(session) else {
                 return Err("This session is not an orchestrator in ThingMaker.".into());
             };
             let running = state.order.get(session).into_iter().flatten().filter(|id| state.jobs.get(*id).is_some_and(|record| !record.view.status.is_finished() && !record.view.chat)).count();
-            (orchestrator.combo.clone(), state.quotas.clone(), orchestrator.provider, running)
+            (orchestrator.combo.clone(), orchestrator.provider, running)
         };
+        let quotas = self.quotas().routing_snapshot();
         let now = now_unix_ms();
         let workers: Vec<serde_json::Value> = combo
             .workers

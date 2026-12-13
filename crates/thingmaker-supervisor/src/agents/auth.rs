@@ -44,6 +44,21 @@ impl ProviderAuthStatus {
             problem: Some(text.into()),
         }
     }
+
+    /// Requires a subscription sign-in and a recognized plan from the CLI.
+    pub fn subscription_confirmed(&self) -> bool {
+        if self.logged_in != Some(true) || self.setup_required == Some(true) || self.problem.is_some() {
+            return false;
+        }
+        let method = self.method.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+        let plan = self.plan.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+        match (self.provider, method.as_str()) {
+            (Provider::Claude, "claude.ai") => matches!(plan.as_str(), "pro" | "max" | "team" | "enterprise"),
+            (Provider::Codex, "chatgpt") => matches!(plan.as_str(), "plus" | "pro" | "team" | "business" | "enterprise" | "edu"),
+            (Provider::Gemini, "google") => matches!(plan.as_str(), "pro" | "ultra"),
+            _ => false,
+        }
+    }
 }
 
 /// One model a provider says this account can select.
@@ -104,5 +119,24 @@ mod tests {
         assert_eq!(status.setup_required, None);
         status.setup_required = Some(true);
         assert_eq!(serde_json::to_value(status).unwrap()["setupRequired"], true);
+    }
+
+    #[test]
+    fn subscription_confirmation_requires_the_sign_in_method_and_plan() {
+        for (provider, method, plan, confirmed) in [
+            ("claude", "claude.ai", "max", true),
+            ("claude", "api_key", "max", false),
+            ("gemini", "google", "Ultra", true),
+            ("gemini", "google", "Starter", false),
+            ("codex", "chatgpt", "free", false),
+            ("local", "ollama", "pro", false),
+        ] {
+            let mut status: ProviderAuthStatus = serde_json::from_value(serde_json::json!({
+                "provider": provider, "loggedIn": true, "method": method, "plan": plan,
+            })).unwrap();
+            assert_eq!(status.subscription_confirmed(), confirmed);
+            status.setup_required = Some(true);
+            assert!(!status.subscription_confirmed());
+        }
     }
 }

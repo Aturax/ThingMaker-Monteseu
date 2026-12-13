@@ -14,7 +14,7 @@ use thingmaker_supervisor::{DesktopError, storage::settings::GLOBAL_SCOPE};
 use super::{CommandResult, storage_error};
 use crate::state::AppState;
 
-pub const SETTINGS_KEY: &str = "notifications";
+pub use thingmaker_supervisor::quota_fallback::NOTIFICATION_SETTINGS_KEY as SETTINGS_KEY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +53,8 @@ pub struct NotificationSettings {
     pub reply_suggestion_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_suggestion_provider: Option<thingmaker_supervisor::agents::Provider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_fallback_enabled: Option<bool>,
     pub voice_cleanup_model: Option<String>,
     pub voice_cleanup_provider: Option<thingmaker_supervisor::agents::Provider>,
     pub voice_input_device: Option<String>,
@@ -110,6 +112,7 @@ impl Default for NotificationSettings {
             claude_orchestrator_effort: None,
             reply_suggestion_model: None,
             reply_suggestion_provider: None,
+            quota_fallback_enabled: None,
             voice_cleanup_model: None,
             voice_cleanup_provider: None,
             voice_input_device: None,
@@ -317,6 +320,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<NotificationSettings>(serde_json::to_value(&selected).unwrap()).unwrap(), selected);
         let parsed: NotificationSettings = serde_json::from_str("{\"enabled\": false}").unwrap();
         assert!(!parsed.enabled && parsed.notify_failed);
+        assert_eq!(parsed.quota_fallback_enabled, None);
         assert!(parsed.keep_awake && !parsed.keep_awake_on_battery, "settings saved before keep-awake existed turn it on, on mains power only");
     }
 }

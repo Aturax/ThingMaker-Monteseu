@@ -52,6 +52,7 @@ pub mod odyssey_checkpoint;
 pub mod odyssey_notes;
 pub mod odyssey_spend;
 pub mod review;
+pub mod quota_fallback;
 pub mod security;
 pub mod storage;
 pub mod bigthing;

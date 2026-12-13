@@ -18,12 +18,14 @@ import {
   type NotificationSettings,
   type Provider,
   type ProviderModel,
+  type QuotaCooldownView,
   type StorageReport,
 } from "@thingmaker/contracts";
 import { useStore, basenameOf, type SettingsTab } from "../store";
 import { api } from "../ipc";
 import { redactText } from "../redact";
 import { chooseLanguage, languageChoice, t, type LanguageChoice } from "../i18n";
+import { accountName } from "./ProviderAccounts";
 import { ContinuitySettings } from "./ContinuitySettings";
 import { VoiceSettings } from "./VoiceSettings";
 import { PhoneSection } from "./PhoneSection";
@@ -482,6 +484,8 @@ function ModelsTab({ settings, update }: TabProps) {
           />
         </SettingRow>
       </SettingGroup>
+
+      <QuotaFallbackGroups settings={settings} update={update} />
     </>
   );
 }
@@ -841,5 +845,113 @@ function SupportBundle() {
       </SettingRow>
       {preview && <textarea aria-label={t("Support bundle")} className="set-bundle" readOnly value={preview.text} />}
     </SettingGroup>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Quota fallback
+// ---------------------------------------------------------------------------
+
+/** Time left, as the largest two units that matter: "2 h 5 min", "40 s". */
+function untilText(untilUnixMs: number, now: number): string {
+  const seconds = Math.max(0, Math.ceil((untilUnixMs - now) / 1000));
+  if (seconds < 60) return t("{n} s", { n: seconds });
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return t("{n} min", { n: minutes });
+  const hours = Math.floor(minutes / 60);
+  return t("{h} h {m} min", { h: hours, m: minutes % 60 });
+}
+
+function QuotaFallbackGroups({ settings, update }: TabProps) {
+  const enabled = settings.quotaFallbackEnabled === true;
+  const accounts = useStore((s) => s.accounts);
+  const loadAccounts = useStore((s) => s.loadAccounts);
+  const [rows, setRows] = useState<QuotaCooldownView[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const asked = useRef(new Set<Provider>());
+
+  const refresh = () => {
+    setFailed(false);
+    api.quotaCooldownsGet().then(
+      (list) => setRows(Array.isArray(list) ? list : []),
+      () => setFailed(true),
+    );
+  };
+  const reset = (scope: { provider?: Provider; accountId?: string; pool?: string }) => {
+    api.quotaCooldownsReset(scope).then(refresh, () => setFailed(true));
+  };
+
+  useEffect(() => {
+    if (!enabled) return;
+    refresh();
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [enabled]);
+  useEffect(() => {
+    if (!enabled) return;
+    for (const provider of new Set((rows ?? []).map((row) => row.provider))) {
+      // Ask once per provider: a failed load leaves the list empty, which must not loop.
+      if (!accounts[provider] && !asked.current.has(provider)) {
+        asked.current.add(provider);
+        void loadAccounts(provider);
+      }
+    }
+  }, [enabled, rows, accounts, loadAccounts]);
+
+  const label = (row: QuotaCooldownView) => {
+    const account = accounts[row.provider]?.find((entry) => entry.id === row.accountId);
+    return `${PROVIDER_LABELS[row.provider]} · ${account ? accountName(account) : row.accountId}`;
+  };
+  const live = (rows ?? []).filter((row) => row.untilUnixMs > now);
+
+  return (
+    <>
+      <SettingGroup title={t("Quota fallback")}>
+        <SettingRow
+          hint={t("Uses only your other signed-in accounts of the same provider. Keeps the model and effort, never changes saved teams, and never uses pay-per-use API keys.")}
+          name={t("Switch account when a limit is reached")}
+        >
+          <Switch checked={enabled} label={t("Switch account when a limit is reached")} onChange={(on) => update({ quotaFallbackEnabled: on })} />
+        </SettingRow>
+      </SettingGroup>
+      {enabled && (
+        <SettingGroup
+          action={
+            live.length > 0 ? (
+              <button className="set-link" onClick={() => reset({})} type="button">
+                {t("Reset all")}
+              </button>
+            ) : undefined
+          }
+          title={t("Cooling down")}
+        >
+          {failed ? (
+            <SettingRow name={<span className="muted small">{t("Could not load the accounts that are cooling down.")}</span>}>
+              <button className="set-link" onClick={refresh} type="button">
+                {t("Retry")}
+              </button>
+            </SettingRow>
+          ) : rows === null ? (
+            <SettingRow name={<span className="muted small">{t("Loading…")}</span>} />
+          ) : live.length === 0 ? (
+            <SettingRow name={<span className="muted small">{t("No account is cooling down")}</span>} />
+          ) : (
+            live.map((row) => (
+              <SettingRow hint={`${row.poolLabel} · ${t("back in {time}", { time: untilText(row.untilUnixMs, now) })}`} key={`${row.provider}/${row.accountId}/${row.pool}`} name={label(row)}>
+                <button
+                  aria-label={t("Reset {account}", { account: label(row) })}
+                  className="set-link"
+                  onClick={() => reset({ provider: row.provider, accountId: row.accountId, pool: row.pool })}
+                  type="button"
+                >
+                  {t("Reset")}
+                </button>
+              </SettingRow>
+            ))
+          )}
+        </SettingGroup>
+      )}
+    </>
   );
 }

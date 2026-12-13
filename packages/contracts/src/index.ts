@@ -1960,6 +1960,19 @@ export type NotificationSettings = {
   crewWidgetCorner?: CrewWidgetCorner;
   /** A short chime when a session comes to need you or finishes its turn; follows quiet hours. On by default. */
   crewChime?: boolean;
+  /** Switch to another signed-in account of the same provider when a limit is reached. Absent = off. */
+  quotaFallbackEnabled?: boolean;
+};
+
+/** An account pool that is cooling down after a limit, until `untilUnixMs`. */
+export type QuotaCooldownView = {
+  provider: Provider;
+  accountId: string;
+  pool: string;
+  poolLabel: string;
+  untilUnixMs: number;
+  reason: string;
+  source: "reactive" | "preventive";
 };
 
 export type CrewWidgetMode = "always" | "needs" | "off";
@@ -2122,6 +2135,8 @@ export const COMMANDS = {
   appUpdateCheck: "app_update_check",
   appUpdateInstall: "app_update_install",
   keepAwakeRefresh: "keep_awake_refresh",
+  quotaCooldownsGet: "quota_cooldowns_get",
+  quotaCooldownsReset: "quota_cooldowns_reset",
   sessionCancel: "session_cancel",
   sessionSetConfigOption: "session_set_config_option",
   sessionStop: "session_stop",

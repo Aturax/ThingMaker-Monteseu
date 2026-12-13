@@ -113,6 +113,62 @@ describe("Settings", () => {
     expect(calls.api.prefSet).toHaveBeenLastCalledWith("projectTeamPresets", {});
   });
 
+  describe("Quota fallback", () => {
+    const cooling = (over = {}) => ({ provider: "claude", accountId: "a2", pool: "five_hour", poolLabel: "Claude/GPT · 5h", untilUnixMs: Date.now() + 90 * 60_000 - 5_000, reason: "limit", source: "reactive", ...over });
+    const open = (extra = {}) => {
+      useStore.setState({
+        view: { kind: "settings", tab: "models" },
+        settings: { ...settings, quotaFallbackEnabled: true },
+        accounts: { claude: [{ id: "a1", label: "Main", isDefault: true }, { id: "a2", label: "Work", isDefault: false }] },
+        ...extra,
+      } as never);
+    };
+
+    it("is off by default and persists the toggle", async () => {
+      const saveSettings = vi.fn(async () => undefined);
+      useStore.setState({ view: { kind: "settings", tab: "models" }, saveSettings } as never);
+      render(<SettingsPanel />);
+      const toggle = screen.getByRole("switch", { name: "Switch account when a limit is reached" });
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(screen.queryByText("Cooling down")).toBeNull();
+      fireEvent.click(toggle);
+      expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ quotaFallbackEnabled: true }));
+      await act(async () => {});
+    });
+
+    it("lists the accounts cooling down and resets one or all", async () => {
+      calls.api.quotaCooldownsGet = vi.fn(async () => [cooling(), cooling({ provider: "codex", accountId: "x9", pool: "weekly", poolLabel: "GPT · week" })]);
+      calls.api.quotaCooldownsReset = vi.fn(async () => undefined);
+      open();
+      render(<SettingsPanel />);
+      await act(async () => {});
+      expect(screen.getByText("Claude Code · Work")).toBeTruthy();
+      expect(screen.getByText(/Claude\/GPT · 5h · back in 1 h 30 min/)).toBeTruthy();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Reset Claude Code · Work" })));
+      expect(calls.api.quotaCooldownsReset).toHaveBeenLastCalledWith({ provider: "claude", accountId: "a2", pool: "five_hour" });
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Reset all" })));
+      expect(calls.api.quotaCooldownsReset).toHaveBeenLastCalledWith({});
+    });
+
+    it("says so when nothing is cooling down", async () => {
+      calls.api.quotaCooldownsGet = vi.fn(async () => []);
+      open();
+      render(<SettingsPanel />);
+      await act(async () => {});
+      expect(screen.getByText("No account is cooling down")).toBeTruthy();
+    });
+
+    it("shows an error and retries", async () => {
+      calls.api.quotaCooldownsGet = vi.fn().mockRejectedValueOnce(new Error("boom")).mockResolvedValueOnce([]);
+      open();
+      render(<SettingsPanel />);
+      await act(async () => {});
+      expect(screen.getByText("Could not load the accounts that are cooling down.")).toBeTruthy();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
+      expect(screen.getByText("No account is cooling down")).toBeTruthy();
+    });
+  });
+
   it("shows the alert types only while notifications are on", () => {
     useStore.setState({ view: { kind: "settings", tab: "notifications" } } as never);
     const { rerender } = render(<SettingsPanel />);

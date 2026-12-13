@@ -652,7 +652,7 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     }
     let _ = state.with_storage(|storage| storage.session_touch(&desktop_session.id));
     let _ = state.with_storage(|storage| storage.setting_set(super::delegation::COMBO_KEY, &super::delegation::session_scope(&desktop_session.id), &combo));
-    super::delegation::watch_orchestrator(&state, &actor, thingmaker_supervisor::delegation::AccountKey::new(provider, account_id));
+    super::delegation::watch_orchestrator(&state, &actor, thingmaker_supervisor::delegation::AccountKey::new(provider, account_id), opened_model.clone());
     super::forks::watch_nested(&state, &actor);
     super::web::attach(&state, &actor, web);
     state.insert_actor(handle.id.clone(), recorded_id.clone(), actor, PathBuf::from(&record.canonical_root));

@@ -8,7 +8,8 @@
 //! phone, and reading the project's files and changes. Not on it: sign-ins
 //! and provider settings, workspace trust, the terminal, git writes, file
 //! writes, MCP installs, the runtime environment, deleting, and anything
-//! that opens something on the computer's screen.
+//! that opens something on the computer's screen. Quota cooldowns can also be
+//! read and reset from the phone.
 //!
 //! Two things follow from that list. The continuity archives are the
 //! computer's: saving one writes a file of the caller's choosing into
@@ -108,6 +109,8 @@ pub const ALLOWED: &[&str] = &[
     "delegation_job_retry",
     "delegation_retry_policy_get",
     "provider_quota",
+    "quota_cooldowns_get",
+    "quota_cooldowns_reset",
     "providers_status",
     "provider_models",
     "settings_get",
@@ -322,6 +325,8 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
         "delegation_job_retry" => sync_call!(app, args, delegation::delegation_job_retry, "request"),
         "delegation_retry_policy_get" => sync_call!(app, args, delegation::delegation_retry_policy_get),
         "provider_quota" => async_call!(app, args, providers::provider_quota, "provider"),
+        "quota_cooldowns_get" => sync_call!(app, args, delegation::quota_cooldowns_get),
+        "quota_cooldowns_reset" => sync_call!(app, args, delegation::quota_cooldowns_reset, "provider", "accountId", "pool"),
         "providers_status" => async_call!(app, args, providers::providers_status),
         "provider_models" => async_call!(app, args, providers::provider_models, "provider"),
         "settings_get" => sync_call!(app, args, app_commands::settings_get),
