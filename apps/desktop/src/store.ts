@@ -400,6 +400,8 @@ type State = {
   setUiPrefs: (patch: Partial<UiPrefs>) => Promise<void>;
   exportTranscript: (sessionId: string) => Promise<void>;
   exportContinuity: (sessionId: string) => Promise<void>;
+  /** Hides the continuity archive's notice for this session, for good. The archive stays readable. */
+  closeContinuityNotice: (sessionId: string) => Promise<void>;
   loadSettings: () => Promise<void>;
   saveSettings: (settings: NotificationSettings) => Promise<void>;
   testNotification: () => Promise<void>;
@@ -725,8 +727,10 @@ export type ForkSource = { workspaceId: string; agentSessionId: string; provider
  * `briefPending` says a prepared brief is waiting for the session's first
  * message; the brief itself is kept apart (see `pendingBriefKey`).
  * `pendingBrief` is how development builds kept it, and is never written.
+ * `noticeClosed` says the user closed the archive's notice; the archive
+ * itself stays, for the leader to read. A new continuation starts without it.
  */
-export type Continuation = { fromAgentSessionId: string; fromProvider: Provider; briefPending?: boolean; pendingBrief?: string; archive?: ContinuityArchive; target?: { workspaceId: string; provider: Provider; accountId: string } };
+export type Continuation = { fromAgentSessionId: string; fromProvider: Provider; briefPending?: boolean; pendingBrief?: string; archive?: ContinuityArchive; noticeClosed?: boolean; target?: { workspaceId: string; provider: Provider; accountId: string } };
 
 /** A durable id can coincide across accounts/providers. Never inject another
  * account's pending text or show its private archive location. */
@@ -2833,6 +2837,14 @@ export const useStore = create<State>((set, get) => ({
     } catch (error) {
       set({ error: asError(error) });
     }
+  },
+
+  async closeContinuityNotice(sessionId) {
+    const agent = get().sessions[sessionId]?.snapshot.agentSessionId;
+    const entry = sessionContinuation(get().sessions[sessionId], get().continuations);
+    // Only the record this session owns: one seen through another account is a copy.
+    if (!agent || !entry?.archive || entry.noticeClosed || get().continuations[agent] !== entry) return;
+    await saveContinuation(get, set, agent, { ...entry, noticeClosed: true });
   },
 
   async exportContinuity(sessionId) {

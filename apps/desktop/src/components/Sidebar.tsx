@@ -3,7 +3,7 @@ import { IS_REMOTE } from "../remote/mode";
 import { PhoneAppSettings } from "../remote/PhoneAppSettings";
 import type { Provider, QuickChat } from "@thingmaker/contracts";
 import { PROVIDERS, PROVIDER_LABELS } from "@thingmaker/contracts";
-import { useStore, sessionTitle, basenameOf as basename, isWorkerIn } from "../store";
+import { useStore, sessionTitle, basenameOf as basename, isWorkerIn, sessionContinuation } from "../store";
 import { api } from "../ipc";
 import { ProviderBadge } from "./ProviderMark";
 import { NavArrows } from "./TopBar";
@@ -407,6 +407,10 @@ export function RowMenu({ row, at, onClose, onRename, onMoveUp, onMoveDown, pare
   const root = useStore((s) => s.workspaces.find((workspace) => workspace.id === row.workspaceId)?.canonicalRoot);
   const setError = useStore((s) => s.setError);
   const quick = useStore((s) => s.quickChats.find((chat) => chat.workspaceId === row.workspaceId));
+  // A running session handed a continuity archive can export it from here,
+  // the notice above its composer being closable.
+  const hasArchive = useStore((s) => !!row.liveId && !!sessionContinuation(s.sessions[row.liveId], s.continuations)?.archive);
+  const exportContinuity = useStore((s) => s.exportContinuity);
 
   return (
     <div
@@ -478,6 +482,11 @@ export function RowMenu({ row, at, onClose, onRename, onMoveUp, onMoveDown, pare
       {root && (
         <button className="context-item" onClick={act(() => void api.revealInFinder(root).catch(setError))} role="menuitem" type="button">
           {t("Open folder")}
+        </button>
+      )}
+      {hasArchive && !IS_REMOTE && (
+        <button className="context-item" onClick={act(() => row.liveId && void exportContinuity(row.liveId).catch(() => undefined))} role="menuitem" title={t("Save this conversation, with the earlier ones it continues, as Markdown")} type="button">
+          {t("Export continuity…")}
         </button>
       )}
       {row.id && (

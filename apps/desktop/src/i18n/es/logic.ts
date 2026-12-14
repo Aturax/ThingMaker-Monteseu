@@ -266,4 +266,6 @@ export const logic: Record<string, string> = {
   "The new leader can consult the earlier visible conversation a page at a time. Hidden reasoning, binary files and unsent drafts are not in it.": "El nuevo líder puede consultar la conversación visible anterior página a página. No incluye el razonamiento oculto, los archivos binarios ni los borradores sin enviar.",
   "The new session receives a recent excerpt and can consult the private archive of the earlier conversation. Your draft stays editable; nothing is sent until you send it.": "La nueva sesión recibe un extracto reciente y puede consultar el archivo privado de la conversación anterior. Tu borrador sigue editable; no se envía nada hasta que lo envíes tú.",
   "Export continuity…": "Exportar continuidad…",
+  "Hide this notice. The new leader can still read the archive.": "Oculta este aviso. El nuevo líder puede seguir leyendo el archivo.",
+  "Save this conversation, with the earlier ones it continues, as Markdown": "Guarda esta conversación, con las anteriores que continúa, en Markdown",
 };
