@@ -1518,6 +1518,18 @@ body.resizing-sidebar * {
   color: #ffe9c2;
 }
 
+/* The continuity notice can be closed: the × sits in its top right corner. */
+.continuity-notice {
+  position: relative;
+  padding-right: 40px;
+}
+
+.continuity-notice-close {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+}
+
 /* ---------- Welcome ---------- */
 
 .welcome {
