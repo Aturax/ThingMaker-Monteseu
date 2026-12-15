@@ -7,7 +7,7 @@ Archivo vivo. Cada sesión lo lee al empezar y lo actualiza al terminar un paso 
 - Rama de trabajo: `build/aturax-2.7` = tu rama anterior + fusión con upstream **v2.7.0** (commit `eef9e6e`). Instalada en `D:\ThingMaker` (exe del 15-dic 21:18) y arrancando bien.
 - Copia de seguridad de la rama anterior: `build/aturax-next` (no tocar). Otras copias: `backup/*`, `build/aturax`.
 - Base de datos en **schema 28** (migraciones 27 y 28 son del quota fallback). Upstream oficial soporta hasta 26: **cualquier build oficial no abre esta base de datos** (panic al arrancar, exit `0xc0000409`). Origen del problema del 15-dic: el updater automático instaló la 2.7.0 oficial.
-- Sin commitear en el directorio de trabajo: fix de reanudación de sesiones antiguas (`commands/session.rs`, `storage/migrations.rs`, `storage/workspaces.rs`; NULL = desconocido y reanudable). Parche de respaldo en el scratchpad de la sesión del 15-dic. También sin seguimiento: `docs/big-thing/BRIEF.md`, `docs/plans/gemini-member-resources*`.
+- (Resuelto en 1.1) fix de reanudación de sesiones antiguas (`commands/session.rs`, `storage/migrations.rs`, `storage/workspaces.rs`; NULL = desconocido y reanudable). Parche de respaldo en el scratchpad de la sesión del 15-dic. También sin seguimiento: `docs/big-thing/BRIEF.md`, `docs/plans/gemini-member-resources*`.
 
 ## Mapa de features
 
@@ -40,8 +40,8 @@ Lo que añadió la 2.7.0 (no sustituye al quota fallback): cuenta atrás hasta e
 Marca cada paso al terminarlo, con fecha y commit.
 
 ### Fase 1: proteger lo que funciona
-- [ ] 1.1 Commitear el fix de reanudación en `build/aturax-2.7` (pedir OK al usuario antes; memoria dice "sin commitear hasta que lo diga").
-- [ ] 1.2 Cortar o convertir en solo aviso la auto-actualización en esta build (`tauri.conf.json` → `plugins.updater`, `commands/update.rs`). Motivo: cada release oficial reinstala sin nuestras features y rompe el schema.
+- [x] 1.1 Fix de reanudación commiteado en `build/aturax-2.7` (`94351bd`, 2026-12-15, con OK del usuario).
+- [x] 1.2 Auto-actualización apagada (2026-12-15): `app_update_check` consulta, solo registra en el log la versión nueva y devuelve "sin actualización"; `app_update_install` se niega. Sin compilar aún: el crate de escritorio no compila desde una sesión; se verá al construir el instalador. Para ver versiones nuevas: `git fetch upstream --no-tags` y `git log HEAD..upstream/main`.
 - [ ] 1.3 Documentar el procedimiento de actualización a mano: `git fetch upstream --no-tags`, `git merge upstream/main` en una rama nueva, resolver conflictos, `tsc` + `vitest`, `cargo check -p thingmaker-supervisor`, y compilar el instalador desde PowerShell externo.
 - [ ] 1.4 Hacer copia de `%APPDATA%\dev.thingmaker.desktop` antes del siguiente cambio de schema.
 

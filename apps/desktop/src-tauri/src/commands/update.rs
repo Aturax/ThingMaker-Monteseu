@@ -49,6 +49,14 @@ pub async fn app_update_check(app: AppHandle, state: State<'_, AppState>) -> Com
     let current = app.package_info().version.to_string();
     let updater = app.updater().map_err(|error| DesktopError::unsupported(format!("updates are not available in this build: {error}")))?;
     let found = updater.check().await.map_err(|error| DesktopError::io(format!("could not check for updates: {error}")))?;
+    // The Aturax build carries migrations upstream does not have, and the
+    // official installer would replace it with a build that cannot open the
+    // database (15 December 2026). The release is only logged; updating means
+    // merging upstream into this branch (docs/plans/aturax-continuity.md).
+    if let Some(update) = &found {
+        tracing::info!(version = %update.version, "a newer upstream release exists; automatic updates are off in this build");
+    }
+    let found: Option<tauri_plugin_updater::Update> = None;
     let available = found.as_ref().map(|update| AvailableUpdate {
         version: update.version.clone(),
         notes: update.body.clone().filter(|notes| !notes.trim().is_empty()),
@@ -67,7 +75,7 @@ pub async fn app_update_install(app: AppHandle, on_progress: Channel<UpdateProgr
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
-        .ok_or_else(|| DesktopError::not_ready("there is no update to install; check again"))?;
+        .ok_or_else(|| DesktopError::not_ready("automatic updates are off in this build; merge upstream into the Aturax branch instead"))?;
     tracing::info!(from = %update.current_version, to = %update.version, "installing an update");
     let mut downloaded: u64 = 0;
     let mut reported: u64 = 0;
