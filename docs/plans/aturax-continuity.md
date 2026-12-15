@@ -1,0 +1,78 @@
+# Aturax build: continuidad
+
+Archivo vivo. Cada sesión lo lee al empezar y lo actualiza al terminar un paso (marca la casilla, anota fecha y commit). Última actualización: **2026-12-15**.
+
+## Estado actual
+
+- Rama de trabajo: `build/aturax-2.7` = tu rama anterior + fusión con upstream **v2.7.0** (commit `eef9e6e`). Instalada en `D:\ThingMaker` (exe del 15-dic 21:18) y arrancando bien.
+- Copia de seguridad de la rama anterior: `build/aturax-next` (no tocar). Otras copias: `backup/*`, `build/aturax`.
+- Base de datos en **schema 28** (migraciones 27 y 28 son del quota fallback). Upstream oficial soporta hasta 26: **cualquier build oficial no abre esta base de datos** (panic al arrancar, exit `0xc0000409`). Origen del problema del 15-dic: el updater automático instaló la 2.7.0 oficial.
+- Sin commitear en el directorio de trabajo: fix de reanudación de sesiones antiguas (`commands/session.rs`, `storage/migrations.rs`, `storage/workspaces.rs`; NULL = desconocido y reanudable). Parche de respaldo en el scratchpad de la sesión del 15-dic. También sin seguimiento: `docs/big-thing/BRIEF.md`, `docs/plans/gemini-member-resources*`.
+
+## Mapa de features
+
+| Feature | Estado | Rama | PR upstream (Monteseu/ThingMaker) |
+|---|---|---|---|
+| Orden de proyectos/sesiones, equipo por defecto, tooltips de reset, composer, archivo por proyecto, ubicación de sesiones nuevas | Fusionado en upstream | varias | #19 #20 #21 #23 #28 #29 #39 |
+| Salir de un equipo | En PR, sin revisar | `feat/session-leave-team` | #45 |
+| Cambiar coordinador de equipo guardado (+ modelo del líder, + equipos por defecto en otro proveedor) | En PR, sin revisar | `fix/team-lead-switch` | #47 (sustituye #38, #46 cerrados) |
+| Cuota por cuenta, no por proveedor | En PR, sin revisar | `feat/per-account-quotas` | #51 |
+| Barra lateral igual en PC y móvil | En PR, sin revisar | `feat/share-sidebar-with-phone` | #52 |
+| Test de permisos en Windows | En PR, sin revisar | `fix/sign-ins-test-windows` | #56 |
+| Cuota por cuenta en el móvil | Hecho, sin PR (depende de #51) | `feat/phone-account-quotas` | - |
+| Quota fallback (cambiar de cuenta del mismo proveedor) | Hecho fase A, sin PR | `feat/quota-fallback-phase-a` | - |
+| Recursos de miembros Gemini | Solo diseño v3.1, 0 código. **Pausado** | `feat/gemini-member-resources` | - |
+
+Comprobado el 15-dic con `git merge-tree` contra upstream v2.7.0: #45 #47 #51 #52 #56 se fusionan sin conflictos; `feat/phone-account-quotas` y `feat/quota-fallback-phase-a` tienen 2 conflictos cada una. Solo se comprobó que fusionan, no que los tests pasen.
+
+Lo que añadió la 2.7.0 (no sustituye al quota fallback): cuenta atrás hasta el reset y "Continuar tras el reinicio" en la misma cuenta (`usageReset.ts`, `agents/limit_error.rs`). Solapamiento real: `acp/errors.rs` (nuestro límite tipado) y `limit_error.rs` (el suyo) leen el mismo error por dos caminos.
+
+## Decisiones tomadas
+
+1. La build personal es la prioridad; los PR son un extra que no depende de nosotros.
+2. No reescribir los PR abiertos: siguen limpios sobre 2.7.0. El 15-dic se dejó un comentario en #45, #47, #51, #52 y #56 pidiendo revisión. Esperar respuesta.
+3. #51 es la pieza clave: el móvil y el quota fallback dependen de él. No invertir más en esas dos hasta saber si #51 entra.
+4. Quota fallback se queda solo en la build personal. No abrir PR hasta estabilizarlo; entonces partirlo en PR pequeños (cooldowns, resolver, cableado) con migraciones renumeradas.
+5. Gemini recursos: pausado hasta que haya uso diario de miembros Gemini con recursos personalizados.
+
+## Plan de trabajo
+
+Marca cada paso al terminarlo, con fecha y commit.
+
+### Fase 1: proteger lo que funciona
+- [ ] 1.1 Commitear el fix de reanudación en `build/aturax-2.7` (pedir OK al usuario antes; memoria dice "sin commitear hasta que lo diga").
+- [ ] 1.2 Cortar o convertir en solo aviso la auto-actualización en esta build (`tauri.conf.json` → `plugins.updater`, `commands/update.rs`). Motivo: cada release oficial reinstala sin nuestras features y rompe el schema.
+- [ ] 1.3 Documentar el procedimiento de actualización a mano: `git fetch upstream --no-tags`, `git merge upstream/main` en una rama nueva, resolver conflictos, `tsc` + `vitest`, `cargo check -p thingmaker-supervisor`, y compilar el instalador desde PowerShell externo.
+- [ ] 1.4 Hacer copia de `%APPDATA%\dev.thingmaker.desktop` antes del siguiente cambio de schema.
+
+### Fase 2: limpieza
+- [ ] 2.1 Revisar y borrar ramas locales ya fusionadas en upstream (`feat/usage-reset-tooltip`, `feat/sidebar-*`, `feat/project-default-team`, `feat/new-sessions-default-placement`, `fix/composer-team-overflow`, `fix/project-archive-disclosure`). Mirar `target/` de cada working copy antes de borrar nada.
+- [ ] 2.2 Quitar worktrees que sobren (`ThingMaker-wt-gemini-resources`, `-wt-lead`, `-wt-share`) tras confirmar que su rama está en el remoto.
+- [ ] 2.3 Decidir si `build/aturax`, `build/aturax-next` y los `backup/*` se archivan como tags.
+- [ ] 2.4 Añadir `docs/big-thing/BRIEF.md` a git o a `.gitignore`.
+
+### Fase 3: estabilizar el quota fallback
+- [ ] 3.1 Unificar la lectura del límite: un solo camino entre `acp/errors.rs` y `limit_error.rs`.
+- [ ] 3.2 Escribir los tests de integración que prometía el plan: rechazos paralelos (una sola fila de cooldown, un salto por job), regreso a la principal tras el reset, cadena agotada, sin resume entre cuentas.
+- [ ] 3.3 Probar con cuentas reales (opt-in) y anotar resultados aquí.
+- [ ] 3.4 Resolver los 2 conflictos de `feat/quota-fallback-phase-a` y de `feat/phone-account-quotas` con 2.7.0, o darlas por absorbidas por `build/aturax-2.7`.
+
+### Fase 4: PR y upstream (según respuesta)
+- [ ] 4.1 Revisar los PR cada pocos días: `gh pr list --repo Monteseu/ThingMaker --author Aturax`.
+- [ ] 4.2 Si #51 entra: abrir PR de la cuota por cuenta en el móvil. Si lo rechazan: decidir si móvil y fallback viven solo en la build.
+- [ ] 4.3 Si el fallback va a upstream: renumerar migraciones, partir en PR pequeños, cada uno con sus tests.
+
+### Fase 5: aparcado
+- [ ] 5.1 Gemini recursos (`docs/plans/gemini-member-resources.md`): retomar solo si hay uso real. Irá contra `main`, no contra esta build.
+- [ ] 5.2 Fallback entre proveedores, umbral preventivo y editor de cadena (Fase B de `docs/plans/quota-fallback.md`).
+
+## Cómo trabajar
+
+- Compilar el instalador: PowerShell **externo**, con ThingMaker cerrado: `E:\Proyectos\rust-toolchain\build-thingmaker.ps1 -Install`. Desde una sesión de agente no compila (se cuelga o falta `link.exe`). Después comprobar que `D:\ThingMaker\thingmaker-desktop.exe` tiene la fecha de hoy.
+- Verificación desde una sesión: `npx tsc --noEmit -p tsconfig.json` y `npx vitest run` en `apps/desktop`; `cargo check -p thingmaker-supervisor --target x86_64-pc-windows-msvc` con `CARGO_HOME=E:\Proyectos\rust-toolchain\cargo-home` y `RUSTUP_HOME=...\rustup-home`.
+- Fallos conocidos en Windows sin relación con nuestros cambios: `images_mcp::arguments_become_a_request_on_an_installed_model`, `ultrareview::checkout::...git_lfs...`, y tres tests de integración (ver `quota-fallback-feature.md` en la memoria).
+- Antes de borrar una rama o worktree, mirar si tiene `target/` con algo útil.
+
+## Registro
+
+- 2026-12-15: la 2.7.0 oficial no abría por el schema 28. Se creó `build/aturax-2.7` fusionando upstream 2.7.0 (3 conflictos resueltos en `App.tsx`, `QuotaRecovery.tsx`, `projection.ts`). Instalada y verificada. Comentarios de estado puestos en los PR #45, #47, #51, #52 y #56. Se escribió este archivo.

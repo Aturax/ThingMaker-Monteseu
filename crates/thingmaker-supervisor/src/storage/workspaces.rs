@@ -166,10 +166,13 @@ impl SessionRecord {
         self.can_resume_native(workspace_id, root, provider, account_id).then_some(&self.agent_session_id)
     }
 
+    /// A recorded account or folder must match. An unrecorded one (a session
+    /// from before provenance was kept) is unknown, not foreign: its transcript
+    /// is still the user's, so it resumes and `session_adopt_native` pins it.
     pub fn can_resume_native(&self, workspace_id: &str, root: &str, provider: Provider, account_id: &str) -> bool {
         self.workspace_id == workspace_id && self.provider == provider
-            && self.native_account_id.as_deref() == Some(account_id)
-            && self.native_workspace_root.as_deref() == Some(root)
+            && self.native_account_id.as_deref().is_none_or(|recorded| recorded == account_id)
+            && self.native_workspace_root.as_deref().is_none_or(|recorded| recorded == root)
     }
 }
 
@@ -490,6 +493,18 @@ impl Storage {
         row.native_account_id = Some(account_id.into());
         row.native_workspace_root = Some(root);
         Ok(row)
+    }
+
+    /// Pins a session whose creator was never recorded to the account and
+    /// folder it was just resumed on. Recorded values are never overwritten.
+    pub fn session_adopt_native(&self, id: &str, provider: Provider, account_id: &str, root: &str) -> Result<bool, StorageError> {
+        let changed = self.conn().execute(
+            "UPDATE sessions SET native_account_id = COALESCE(native_account_id, ?3),
+                                 native_workspace_root = COALESCE(native_workspace_root, ?4)
+             WHERE id = ?1 AND provider = ?2 AND (native_account_id IS NULL OR native_workspace_root IS NULL)",
+            params![id, provider.as_str(), account_id, root],
+        )?;
+        Ok(changed == 1)
     }
 
     fn session_set_resources(&self, id: &str, resources: Option<&ResourceSelection>) -> Result<(), StorageError> {

@@ -695,7 +695,13 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
             if resume.is_none() && actor.current_native_id().is_some() {
                 storage.session_create_native(&record.id, &recorded_id, origin, provider, &account_id, selection.as_ref())
             } else {
-                storage.session_upsert_with_resources(&record.id, &recorded_id, origin, provider, selection.as_ref())
+                let row = storage.session_upsert_with_resources(&record.id, &recorded_id, origin, provider, selection.as_ref())?;
+                // A session from before provenance was kept learns its account
+                // and folder the first time it is resumed.
+                if resume.is_some() && provider != Provider::Local {
+                    storage.session_adopt_native(&row.id, provider, &account_id, &record.canonical_root)?;
+                }
+                Ok(row)
             }
         })
         .map_err(storage_error);

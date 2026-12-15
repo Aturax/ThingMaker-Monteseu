@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn native_session_provenance_upgrade_keeps_legacy_sessions_unknown() {
+    fn native_session_provenance_upgrade_keeps_legacy_sessions_resumable() {
         use crate::{agents::Provider, storage::workspaces::SessionOrigin};
 
         let temp = tempfile::tempdir().unwrap();
@@ -308,7 +308,17 @@ mod tests {
         assert_eq!(backup.schema_version().unwrap(), 27);
         let old = storage.session_by_agent_id("ws", "old-agent").unwrap().unwrap();
         assert_eq!(old.id, "old");
-        assert!(!old.can_resume_native("ws", "project", Provider::Claude, "default"));
+        // Unknown is not foreign: a legacy session resumes, but only in its own workspace and provider.
+        assert!(old.can_resume_native("ws", "project", Provider::Claude, "default"));
+        assert!(!old.can_resume_native("other", "project", Provider::Claude, "default"));
+        assert!(!old.can_resume_native("ws", "project", Provider::Codex, "default"));
+        // The first resume pins it; after that it is as strict as a native one.
+        assert!(storage.session_adopt_native("old", Provider::Claude, "default", "project").unwrap());
+        assert!(!storage.session_adopt_native("old", Provider::Claude, "work", "elsewhere").unwrap());
+        let pinned = storage.session_by_agent_id("ws", "old-agent").unwrap().unwrap();
+        assert!(pinned.can_resume_native("ws", "project", Provider::Claude, "default"));
+        assert!(!pinned.can_resume_native("ws", "project", Provider::Claude, "work"));
+        assert!(!pinned.can_resume_native("ws", "moved", Provider::Claude, "default"));
         assert!(storage.session_create_native("ws", "old-agent", SessionOrigin::Desktop, Provider::Claude, "work", None).is_err());
 
         for provider in [Provider::Claude, Provider::Codex, Provider::Gemini] {
