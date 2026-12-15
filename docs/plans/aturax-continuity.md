@@ -77,6 +77,16 @@ La app ya no se actualiza sola (paso 1.2). Cuando salga una versión nueva:
 5. Instalador desde PowerShell externo con ThingMaker cerrado (ver "Cómo trabajar"). Comprobar la fecha del exe y que arranca.
 6. Registrar aquí el resultado.
 
+## Pendiente de verificar en la próxima build
+
+Desde una sesión de agente no se pueden ejecutar los tests de Rust ni compilar el crate de escritorio (falta `link.exe`). En **cada** build, desde el PowerShell externo y antes o después de instalar, lanzar:
+
+- `cargo test -p thingmaker-supervisor --lib --target x86_64-pc-windows-msvc` (con el entorno de `scripts\windows-build-env.ps1`), y pegar aquí el resultado.
+- Confirmar que el crate de escritorio compila: lo hace `build-thingmaker.ps1`, pero comprobar que no falla en `commands/update.rs` (paso 1.2).
+
+Tests escritos pero **aún sin ejecutar** (anotar al correrlos):
+- `limit_error::tests::the_typed_refusal_reads_the_full_window_not_the_later_one` (3.1)
+
 ## Cómo trabajar
 
 - Compilar el instalador: PowerShell **externo**, con ThingMaker cerrado: `E:\Proyectos\rust-toolchain\build-thingmaker.ps1 -Install`. Desde una sesión de agente no compila (se cuelga o falta `link.exe`). Después comprobar que `D:\ThingMaker\thingmaker-desktop.exe` tiene la fecha de hoy.
