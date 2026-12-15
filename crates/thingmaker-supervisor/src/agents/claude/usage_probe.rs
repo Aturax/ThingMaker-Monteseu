@@ -193,7 +193,7 @@ pub fn parse_iso8601(text: &str) -> Option<u64> {
 }
 
 /// Howard Hinnant's civil-to-days.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);

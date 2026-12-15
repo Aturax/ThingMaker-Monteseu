@@ -128,72 +128,11 @@ pub fn rate_limit_from_text(message: &str, now_unix_seconds: u64) -> RateLimit {
 }
 
 /// `resets 12:20am`, `resets at 3pm`, `resets 14:05` → the next time that
-/// clock reading comes round.
-///
-/// The named zone is *not* applied: reading it would need a tz database, and
-/// the machine the desktop runs on is overwhelmingly the machine the account
-/// is used from, so local time is the better of two guesses. It is only ever
-/// used to decide when to try again, and trying again early costs one refused
-/// prompt.
+/// clock reading comes round, read on this machine's clock (see
+/// [`crate::agents::limit_error::reset_from_text`]). It is only ever used to
+/// decide when to try again, and trying again early costs one refused prompt.
 fn parse_reset_clock(message: &str, now_unix_seconds: u64) -> Option<u64> {
-    let lower = message.to_lowercase();
-    let after = lower.split("reset").nth(1)?;
-    let bytes = after.as_bytes();
-    let start = bytes.iter().position(u8::is_ascii_digit)?;
-    let rest = &after[start..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == ':').collect();
-    let mut parts = digits.split(':');
-    let mut hour: u32 = parts.next()?.parse().ok()?;
-    let minute: u32 = match parts.next() {
-        Some(text) => text.parse().ok()?,
-        None => 0,
-    };
-    if hour > 23 || minute > 59 {
-        return None;
-    }
-    let suffix = rest[digits.len()..].trim_start();
-    if suffix.starts_with("pm") && hour < 12 {
-        hour += 12;
-    } else if suffix.starts_with("am") && hour == 12 {
-        hour = 0;
-    }
-    Some(next_local_clock(now_unix_seconds, hour, minute))
-}
-
-/// The next time the local clock reads `hour:minute`, as unix seconds.
-///
-/// Local, and deliberately arithmetic rather than calendrical: a reset is
-/// hours away, and the only thing that depends on this is when to re-sample.
-fn next_local_clock(now_unix_seconds: u64, hour: u32, minute: u32) -> u64 {
-    let offset = local_offset_seconds(now_unix_seconds);
-    let local = now_unix_seconds as i64 + offset;
-    let midnight = local - local.rem_euclid(86_400);
-    let target = midnight + i64::from(hour) * 3600 + i64::from(minute) * 60;
-    let target = if target <= local { target + 86_400 } else { target };
-    (target - offset).max(0) as u64
-}
-
-/// This machine's UTC offset in seconds, from the C library rather than a
-/// crate: the desktop has no tz dependency and this is the one place that
-/// needs one.
-fn local_offset_seconds(now_unix_seconds: u64) -> i64 {
-    // `localtime_r` fills a `tm` whose `tm_gmtoff` is exactly this.
-    #[cfg(unix)]
-    {
-        unsafe {
-            let time = now_unix_seconds as libc::time_t;
-            let mut out: libc::tm = std::mem::zeroed();
-            if libc::localtime_r(&time, &mut out).is_null() {
-                return 0;
-            }
-            out.tm_gmtoff as i64
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = now_unix_seconds;
-        0
-    }
+    crate::agents::limit_error::reset_from_text(message, now_unix_seconds)
 }
 
 fn now_unix() -> u64 {

@@ -83,6 +83,7 @@ import { IS_REMOTE } from "./remote/mode";
 import { idleSweep, loadTouches, saveTouches, touch } from "./idleSessions";
 import { navEntry, navTarget, recordVisit, type NavEntry } from "./navHistory";
 import { rememberedPlace, rememberPlace, type Place } from "./remote/lastPlace";
+import type { ResumeView, UsageResume } from "./usageReset";
 
 export const CLOSE_REQUESTED_EVENT = "thingmaker://close-requested";
 
@@ -455,6 +456,19 @@ type State = {
   handOff: (sessionId: string, provider: Provider, preset?: TeamPreset) => Promise<void>;
   /** Prepares an editable continuation after exhaustion; never sends a prompt. */
   prepareQuotaContinuation: (sessionId: string, target: { provider: Provider; accountId?: string }) => Promise<string | null>;
+  /** "Continue after usage reset", per live session (see usageReset.ts). Kept
+   *  while the app runs, not across a restart. */
+  usageResume: Record<string, UsageResume>;
+  /** Turns "continue after the usage reset" on or off for a session. */
+  setUsageResume: (sessionId: string, on: boolean) => void;
+  /** Turns it off by itself, with the reason when there is one to show. */
+  endUsageResume: (sessionId: string, problem?: string) => void;
+  /** Keeps it on for the next reset, after a continue the limit refused. */
+  rearmUsageResume: (sessionId: string, entry: UsageResume) => void;
+  /** What the scheduler reads of a session; `null` once it is gone. */
+  resumeView: (sessionId: string) => ResumeView | null;
+  /** Sends the one continue prompt, once the reset has passed. */
+  continueAfterReset: (sessionId: string, resetAt: number) => Promise<void>;
   /**
    * Copies a session into a new one nested under it, on the same provider,
    * model, effort and team, and opens it. With a point, the copy ends there
@@ -1359,6 +1373,7 @@ export const useStore = create<State>((set, get) => ({
   providerModels: {},
   pendingProvider: {},
   continuations: {},
+  usageResume: {},
   continuationHistory: {},
   teamPresets: [],
   helperPresets: [],
@@ -3374,6 +3389,8 @@ export const useStore = create<State>((set, get) => ({
       });
       const key = opened.id;
       opened = null;
+      // Continuing elsewhere replaces waiting out the limit here.
+      get().endUsageResume(sessionId);
       get().selectSession(key);
       void get().renameSession(source.workspaceId, destinationAgent, sessionTitle(current));
       return key;
@@ -3903,6 +3920,68 @@ export const useStore = create<State>((set, get) => ({
 
   setDraft(sessionId, draft) {
     set({ drafts: { ...get().drafts, [sessionId]: draft } });
+  },
+
+  setUsageResume(sessionId, on) {
+    const { [sessionId]: _previous, ...rest } = get().usageResume;
+    const session = get().sessions[sessionId];
+    if (!on || !session) {
+      set({ usageResume: rest });
+      return;
+    }
+    set({ usageResume: { ...rest, [sessionId]: { armed: true, starts: session.projection.foregroundStarts } } });
+  },
+
+  endUsageResume(sessionId, problem) {
+    const { [sessionId]: entry, ...rest } = get().usageResume;
+    if (!entry) return;
+    set({ usageResume: problem && get().sessions[sessionId] ? { ...rest, [sessionId]: { armed: false, starts: entry.starts, problem } } : rest });
+  },
+
+  rearmUsageResume(sessionId, entry) {
+    if (!get().usageResume[sessionId]?.armed) return;
+    set({ usageResume: { ...get().usageResume, [sessionId]: entry } });
+  },
+
+  resumeView(sessionId) {
+    const session = get().sessions[sessionId];
+    if (!session) return null;
+    const agent = session.snapshot.agentSessionId;
+    const archived = Boolean(agent) && (get().records[session.workspaceId] ?? []).some((record) => record.agentSessionId === agent && record.archiveState === "archived");
+    return {
+      projection: session.projection,
+      sending: Boolean(session.inFlightRequestId || session.steerInFlight) || leaderContinuations.has(sessionId) || quotaContinuationSessions.has(sessionId),
+      archived,
+    };
+  },
+
+  async continueAfterReset(sessionId, resetAt) {
+    const entry = get().usageResume[sessionId];
+    const session = get().sessions[sessionId];
+    if (!entry?.armed || entry.awaiting !== undefined || !session) return;
+    const text = t("The usage limit has reset. Continue where you left off.");
+    const requestId = crypto.randomUUID();
+    const pendingPrompt = { requestId, text, attachments: [], mentions: [], queued: false, accepted: false };
+    // Marked before anything is awaited, so the turn it starts is known as its own.
+    set({
+      usageResume: { ...get().usageResume, [sessionId]: { ...entry, awaiting: session.projection.foregroundStarts + 1, firedForReset: resetAt } },
+      sessions: { ...get().sessions, [sessionId]: { ...session, inFlightRequestId: requestId, pendingPrompt } },
+    });
+    const fail = (message: string) => get().endUsageResume(sessionId, t("Could not continue after the reset: {reason}", { reason: message }));
+    try {
+      const response = await api.sessionSubmit(session.handle, requestId, text);
+      if (response.outcome.outcome === "accepted") {
+        const current = get().sessions[sessionId];
+        if (current) set({ sessions: { ...get().sessions, [sessionId]: { ...current, pendingPrompt: current.pendingPrompt?.requestId === requestId && !promptPublished(current.projection, requestId) ? { ...pendingPrompt, accepted: true } : undefined } } });
+      } else {
+        fail(response.outcome.error.message);
+      }
+    } catch (error) {
+      fail(asError(error).message);
+    } finally {
+      const current = get().sessions[sessionId];
+      if (current) set({ sessions: { ...get().sessions, [sessionId]: { ...current, inFlightRequestId: current.inFlightRequestId === requestId ? null : current.inFlightRequestId, pendingPrompt: current.pendingPrompt?.accepted ? current.pendingPrompt : undefined } } });
+    }
   },
 
   async send(sessionId) {
