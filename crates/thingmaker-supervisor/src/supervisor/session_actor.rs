@@ -517,6 +517,7 @@ impl SessionActor {
             pending_submits: BTreeMap::new(),
             queue: VecDeque::new(),
             queue_paused: None,
+            spent_until: None,
             queue_sending: None,
             queue_jump: false,
             queue_steers: BTreeMap::new(),
@@ -809,6 +810,9 @@ struct ActorState {
     /// Prompts waiting for the running turn, in sending order.
     queue: VecDeque<QueuedPrompt>,
     queue_paused: Option<String>,
+    /// When the last quota this session published said the account comes
+    /// back (Unix seconds), while it said the account is spent.
+    spent_until: Option<u64>,
     /// The queued prompt being written now, kept until the agent has it so
     /// a refusal puts it back rather than losing it.
     queue_sending: Option<QueuedPrompt>,
@@ -832,6 +836,9 @@ struct ActorState {
 
 impl ActorState {
     fn emit(&mut self, payload: SessionEvent) {
+        if let SessionEvent::Quota(quota) = &payload {
+            self.spent_until = quota.available_again_at();
+        }
         self.sequence = self.sequence.next();
         let envelope = Arc::new(EventEnvelope::new(self.handle.clone(), self.sequence, payload));
         self.history.push_back(Arc::clone(&envelope));
@@ -946,6 +953,22 @@ impl ActorState {
             && self.attachment == AttachmentState::Attached
             && self.process != ProcessState::Exited
             && !self.stopping
+    }
+
+    /// A prompt refused because the account is spent publishes the quota the
+    /// refusal names, so the session can say when it comes back: Claude
+    /// reports its rate-limit state only after a turn reports usage, which a
+    /// refused one never does. A reading that already says when (Codex's
+    /// `account/rateLimits/updated`) is kept rather than replaced by one read
+    /// from words. Published before the turn settles, so the settle reads it.
+    fn note_limit_refusal(&mut self, rpc: &crate::transport::jsonrpc::RpcError) {
+        let now = now_unix_ms();
+        if self.spent_until.is_some_and(|at| at > now / 1000) {
+            return;
+        }
+        if let Some(quota) = crate::agents::limit_error::quota_from_limit_error(self.launch.provider(), rpc, now) {
+            self.emit(SessionEvent::Quota(quota));
+        }
     }
 
     /// What the queue does when a foreground turn settles: send the next
@@ -2656,7 +2679,10 @@ impl ActorState {
                         }
                         Err(error) => {
                             let mapped = match error {
-                                TransportError::Remote(rpc) => errors::map_rpc(&rpc),
+                                TransportError::Remote(rpc) => {
+                                    self.note_limit_refusal(&rpc);
+                                    errors::map_rpc(&rpc)
+                                }
                                 other => errors::map_transport_error(other),
                             };
                             self.emit(SessionEvent::Submission {
@@ -2682,6 +2708,7 @@ impl ActorState {
                         SubmissionOutcome::Accepted
                     }
                     Err(TransportError::Remote(rpc)) => {
+                        self.note_limit_refusal(&rpc);
                         let error = errors::map_rpc(&rpc);
                         self.emit(SessionEvent::Submission {
                             request_id: request_id.clone(),

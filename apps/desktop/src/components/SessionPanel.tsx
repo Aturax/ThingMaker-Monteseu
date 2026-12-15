@@ -468,7 +468,12 @@ function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
     case "diagnostic":
       return <div className="line line-diagnostic">{card.text}</div>;
     case "turn":
-      return <div className="line line-turn">{card.text}</div>;
+      return card.detail ? (
+        <details className="line line-turn line-details">
+          <summary>{card.text}</summary>
+          <pre className="text small">{card.detail}</pre>
+        </details>
+      ) : <div className="line line-turn">{card.text}</div>;
     case "compaction":
       return <div className="line line-turn">{card.text}</div>;
     default:

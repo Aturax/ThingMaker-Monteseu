@@ -1510,6 +1510,18 @@ body.resizing-sidebar * {
   color: #ffe9c2;
 }
 
+/* The continuity notice can be closed: the × sits in its top right corner. */
+.continuity-notice {
+  position: relative;
+  padding-right: 40px;
+}
+
+.continuity-notice-close {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+}
+
 /* ---------- Welcome ---------- */
 
 .welcome {
@@ -2710,6 +2722,19 @@ body.resizing-sidebar * {
 .line-turn {
   color: var(--muted);
   text-align: center;
+}
+
+.line-details summary {
+  cursor: pointer;
+}
+
+.line-details pre {
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow: auto;
+  margin: 6px 0 0;
 }
 
 .unknown summary {
@@ -11557,6 +11582,22 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
 
 .quota-recovery p {
   margin: 6px 0;
+}
+
+.quota-reset {
+  margin: 6px 0 10px;
+}
+
+.quota-reset-countdown {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.quota-reset-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
 }
 
 .quota-recovery-options {

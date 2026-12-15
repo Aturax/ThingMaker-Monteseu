@@ -4,6 +4,7 @@ import { useStore } from "../store";
 import { IS_REMOTE } from "../remote/mode";
 import { t } from "../i18n";
 import { accountName } from "./ProviderAccounts";
+import { quotaResetAt, resetCountdown } from "../usageReset";
 
 /** An explicit escape from an exhausted subscription, scoped to this session. */
 export function QuotaRecovery({ sessionId }: { sessionId: string }) {
@@ -19,6 +20,18 @@ export function QuotaRecovery({ sessionId }: { sessionId: string }) {
   const [problem, setProblem] = useState<string | null>(null);
   const locked = useRef(false);
   const exhausted = session?.projection.quotaFailure;
+  const resume = useStore((s) => s.usageResume[sessionId]);
+  const setResume = useStore((s) => s.setUsageResume);
+  const resetAt = exhausted ? quotaResetAt(session?.projection.quota) : null;
+  const [now, setNow] = useState(() => Date.now());
+
+  // The countdown moves on by itself; a minute is its finest step.
+  useEffect(() => {
+    if (resetAt === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [resetAt]);
 
   useEffect(() => {
     setOpen(false);
@@ -58,7 +71,6 @@ export function QuotaRecovery({ sessionId }: { sessionId: string }) {
   const handoffKey = handoff && JSON.stringify([handoff.provider, handoff.accountId]);
   const selection = selected || handoffKey || "";
   const target = targets.find((candidate) => candidate.key === selection && !candidate.disabled);
-  const reset = session.projection.quotaResetAt;
   const choose = async () => {
     if (!target || locked.current || active) return;
     locked.current = true;
@@ -78,7 +90,21 @@ export function QuotaRecovery({ sessionId }: { sessionId: string }) {
     <section aria-label={t("Continue after a usage limit")} className="banner quota-recovery">
       <strong>{t("{provider} reported that this session's usage limit was reached.", { provider: PROVIDER_LABELS[source] })}</strong>
       <p className="small">{t("You can wait for the limit to reset, or prepare a continuation with another signed-in account or provider.")}</p>
-      {reset !== undefined && <p className="small">{t("Usage resets at {time}", { time: new Date(reset).toLocaleString() })}</p>}
+      {resetAt !== null && (
+        <div className="quota-reset">
+          <p className="small quota-reset-countdown">{resetCountdown(resetAt, now)}</p>
+          <label className="quota-reset-toggle small">
+            <input checked={resume?.armed === true} onChange={(event) => setResume(sessionId, event.target.checked)} type="checkbox" />
+            {t("Continue after usage reset")}
+          </label>
+          <p className="small muted">
+            {resume?.armed
+              ? t("Sends “continue” about a minute after the reset, unless you send something first. Stays on while ThingMaker is open.")
+              : t("Sends “continue” by itself once the limit resets.")}
+          </p>
+        </div>
+      )}
+      {resume?.problem && !resume.armed && <p className="small" role="alert">{resume.problem}</p>}
       <button aria-expanded={open} className="button button-small" disabled={working} onClick={() => setOpen(!open)} type="button">
         {t("Continue with another account or provider")}
       </button>
