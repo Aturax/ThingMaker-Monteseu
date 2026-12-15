@@ -81,11 +81,10 @@ La app ya no se actualiza sola (paso 1.2). Cuando salga una versión nueva:
 
 Desde una sesión de agente no se pueden ejecutar los tests de Rust ni compilar el crate de escritorio (falta `link.exe`). En **cada** build, desde el PowerShell externo y antes o después de instalar, lanzar:
 
-- `cargo test -p thingmaker-supervisor --lib --target x86_64-pc-windows-msvc` (con el entorno de `scripts\windows-build-env.ps1`), y pegar aquí el resultado.
+- `cargo test -p thingmaker-supervisor --lib --target x86_64-pc-windows-msvc`; usar el script `E:\Proyectosust-toolchainun-supervisor-tests.ps1` (evita el `NativeCommandError` de PowerShell 5.1) y pegar aquí el resultado.
 - Confirmar que el crate de escritorio compila: lo hace `build-thingmaker.ps1`, pero comprobar que no falla en `commands/update.rs` (paso 1.2).
 
-Tests escritos pero **aún sin ejecutar** (anotar al correrlos):
-- `limit_error::tests::the_typed_refusal_reads_the_full_window_not_the_later_one` (3.1)
+Resultado del 2026-12-16 (script `E:\Proyectosust-toolchainun-supervisor-tests.ps1`, `cargo test -p thingmaker-supervisor --lib`): **498 pasan, 2 fallan, 7 ignorados**. Los 2 fallos son los conocidos de Windows (`images_mcp::arguments_become_a_request_on_an_installed_model`, `ultrareview::checkout::...git_lfs...`). `the_typed_refusal_reads_the_full_window_not_the_later_one` (3.1) y `a_failed_quota_cooldown_migration_rolls_back_its_table` pasan. Quedan por ejecutar los tests de integración (`--tests`) y los del crate de escritorio.
 
 ## Cómo trabajar
 
