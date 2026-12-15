@@ -19,6 +19,7 @@ pub mod claude;
 pub mod codex;
 pub mod events;
 pub mod gemini;
+pub mod limit_error;
 pub mod local;
 pub mod login;
 pub mod usage;

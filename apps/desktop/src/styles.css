@@ -2732,6 +2732,19 @@ body.resizing-sidebar * {
   text-align: center;
 }
 
+.line-details summary {
+  cursor: pointer;
+}
+
+.line-details pre {
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow: auto;
+  margin: 6px 0 0;
+}
+
 .unknown summary {
   color: var(--warn);
 }
@@ -11528,6 +11541,22 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
 
 .quota-recovery p {
   margin: 6px 0;
+}
+
+.quota-reset {
+  margin: 6px 0 10px;
+}
+
+.quota-reset-countdown {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.quota-reset-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
 }
 
 .quota-recovery-options {

@@ -47,7 +47,7 @@ export type Card =
   | { kind: "permission"; key: string; requestId: string; title: string | null; decision: string }
   | { kind: "runtime"; key: string; text: string }
   | { kind: "diagnostic"; key: string; text: string }
-  | { kind: "turn"; key: string; text: string }
+  | { kind: "turn"; key: string; text: string; /** The provider's raw words, shown on request. */ detail?: string }
   | { kind: "compaction"; key: string; text: string };
 
 /** Inspector view of a subagent as reported by `subagent_state_changed`. */
@@ -105,6 +105,9 @@ export type Projection = {
    *  routine successes that no longer leave a card in the transcript, so
    *  anything keyed to "a turn just finished" still fires. */
   settledTurns: number;
+  /** Foreground turns started, so a turn someone else started can be told
+   *  from one a scheduled continue started. */
+  foregroundStarts: number;
   inspector: Inspector;
   /** Prompts waiting for the running turn, as the actor last published them. */
   queue: QueueView;
@@ -145,6 +148,7 @@ export function emptyProjection(): Projection {
     snapshotNeeded: false,
     eventCount: 0,
     settledTurns: 0,
+    foregroundStarts: 0,
     inspector: emptyInspector(),
     queue: EMPTY_QUEUE,
     plan: null,
@@ -339,7 +343,7 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
       // composer, the activity strip and the reply itself all say so. Only
       // the outcomes you would act on leave a line in the transcript.
       if (payload.effect === "started") {
-        if (payload.kind === "foreground") { projection.foreground = "running"; projection.quotaFailure = false; }
+        if (payload.kind === "foreground") { projection.foreground = "running"; projection.quotaFailure = false; projection.foregroundStarts += 1; }
         else if (payload.turnId !== undefined) projection.autonomous.add(payload.turnId);
       } else if (payload.effect === "cancelling") {
         if (payload.kind === "foreground") projection.foreground = "cancelling";
@@ -353,7 +357,15 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
         projection.settledTurns += 1;
         if (payload.phase !== "succeeded") {
           const reason = payload.stopReason ? ` (${payload.stopReason})` : payload.error ? ` (${payload.error})` : "";
-          pushCard(projection, { kind: "turn", text: turnLine(payload.kind, payload.phase, reason) }, envelope.sequence);
+          const raw = turnLine(payload.kind, payload.phase, reason);
+          if (payload.kind === "foreground" && projection.quotaFailure) {
+            // The limit is explained by the card below the transcript; the
+            // provider's payload stays one click away.
+            const words = limitWords(payload.error ?? payload.stopReason ?? "");
+            pushCard(projection, { kind: "turn", text: words ? t("The turn stopped at the usage limit: {reason}", { reason: words }) : t("The turn stopped at the usage limit."), detail: raw }, envelope.sequence);
+          } else {
+            pushCard(projection, { kind: "turn", text: raw }, envelope.sequence);
+          }
         }
       }
       break;
@@ -482,6 +494,23 @@ function applyUpdate(projection: Projection, update: Extract<SessionEvent, { typ
     default:
       break;
   }
+}
+
+/**
+ * The provider's own sentence out of a limit refusal: without our prefix,
+ * the protocol's, and the structured data some providers append.
+ * `The agent rejected the request: Internal error: You've hit your 5-hour
+ * limit · resets 5:10pm (Europe/Madrid): {"poolId":…}` → `You've hit your
+ * 5-hour limit · resets 5:10pm (Europe/Madrid)`.
+ */
+export function limitWords(error: string): string {
+  let text = error.trim()
+    .replace(/^The agent rejected the request:\s*/i, "")
+    .replace(/^Internal error:\s*/i, "");
+  const data = text.search(/:?\s*[{[]/);
+  if (data >= 0) text = text.slice(0, data);
+  text = text.trim().replace(/[.:\s]+$/, "");
+  return text.length > 280 ? `${text.slice(0, 279)}…` : text;
 }
 
 /** A turn that did not succeed, as its transcript line. */

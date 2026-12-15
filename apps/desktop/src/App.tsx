@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { IS_REMOTE } from "./remote/mode";
 import { ConnectionBanner } from "./remote/ConnectionBanner";
 import { useStore } from "./store";
+import { startUsageResume } from "./usageReset";
 import { TopBar } from "./components/TopBar";
 import { Sidebar } from "./components/Sidebar";
 import { WorkspaceView } from "./components/WorkspaceView";
@@ -127,6 +128,9 @@ export function App() {
   }, [bootstrap]);
   // The desktop widget and a paired phone follow the crew from here.
   useCrewPublisher(!IS_REMOTE);
+  // "Continue after usage reset" is timed here, for every session, whatever
+  // panel is open. The phone leaves it to the computer.
+  useEffect(() => (IS_REMOTE ? undefined : startUsageResume(useStore)), []);
 
   // On the phone, a crew widget on the home screen opens the app on a
   // session (CrewWidgets.kt), or on Home. The session may not have arrived
