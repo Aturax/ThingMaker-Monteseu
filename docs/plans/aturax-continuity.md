@@ -52,7 +52,7 @@ Marca cada paso al terminarlo, con fecha y commit.
 - [x] 2.4 (2026-12-15) `docs/big-thing/BRIEF.md` añadido a git (sin secretos; lo adjunta ThingMaker a cada tarea de worker).
 
 ### Fase 3: estabilizar el quota fallback
-- [ ] 3.1 Unificar la lectura del límite: un solo camino entre `acp/errors.rs` y `limit_error.rs`.
+- [x] 3.1 (2026-12-15) `acp/errors.rs` (`map_rpc`, la negativa tipada) ahora saca el reset de `limit_error::reset_at_unix_ms`, que usa las mismas ventanas que la cuenta atrás de upstream: la más tardía de las llenas, si no la más temprana. Antes leía `resetsAt` solo como entero y un ISO caía al texto. Test nuevo `the_typed_refusal_reads_the_full_window_not_the_later_one`. Verificado: `cargo check -p thingmaker-supervisor --lib --tests` compila; los tests de Rust NO se han ejecutado (sin `link.exe` en la sesión).
 - [ ] 3.2 Escribir los tests de integración que prometía el plan: rechazos paralelos (una sola fila de cooldown, un salto por job), regreso a la principal tras el reset, cadena agotada, sin resume entre cuentas.
 - [ ] 3.3 Probar con cuentas reales (opt-in) y anotar resultados aquí.
 - [ ] 3.4 Resolver los 2 conflictos de `feat/quota-fallback-phase-a` y de `feat/phone-account-quotas` con 2.7.0, o darlas por absorbidas por `build/aturax-2.7`.
@@ -85,5 +85,7 @@ La app ya no se actualiza sola (paso 1.2). Cuando salga una versión nueva:
 - Antes de borrar una rama o worktree, mirar si tiene `target/` con algo útil.
 
 ## Registro
+
+- 2026-12-15 (incidente): al borrar los worktrees `-wt-share` y `-wt-gemini-resources`, que tenían enlaces (junctions) a `node_modules` del repo principal, quedó vacío `packages/contracts` del principal (fuentes y `node_modules`). Los fuentes se restauraron con `git checkout -- packages/contracts` (estaban commiteados, sin pérdida) y los enlaces con `pnpm install --offline --frozen-lockfile --force`. Verificado: `tsc` limpio y 961 tests pasando. Lección: antes de borrar la carpeta de un worktree, listar y quitar sus enlaces (`Get-ChildItem -Recurse -Attributes ReparsePoint`) y comprobar después `git status` del principal.
 
 - 2026-12-15: la 2.7.0 oficial no abría por el schema 28. Se creó `build/aturax-2.7` fusionando upstream 2.7.0 (3 conflictos resueltos en `App.tsx`, `QuotaRecovery.tsx`, `projection.ts`). Instalada y verificada. Comentarios de estado puestos en los PR #45, #47, #51, #52 y #56. Se escribió este archivo.

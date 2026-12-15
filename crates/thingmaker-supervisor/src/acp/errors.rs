@@ -71,7 +71,7 @@ pub fn map_rpc(rpc: &jsonrpc::RpcError) -> DesktopError {
     let detail = rpc.data.as_ref();
     if detail.and_then(|data| data.get("errorKind")).and_then(Value::as_str) == Some("rate_limit") {
         let reset_at_unix_ms = detail.and_then(|data| data.get("resetAtUnixMs")).and_then(Value::as_u64)
-            .or_else(|| detail?.get("resetsAt")?.as_u64()?.checked_mul(1000))
+            .or_else(|| crate::agents::limit_error::reset_at_unix_ms(rpc, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)))
             .or_else(|| crate::agents::claude::quota::rate_limit_from_error(rpc)?.reset_at_unix?.checked_mul(1000));
         let mut error = DesktopError::new(crate::ErrorCode::RateLimit, format!("The agent rejected the request: {combined}"), crate::RetryPolicy::UserAction);
         error.rate_limit = Some(crate::error::RateLimit { reset_at_unix_ms });

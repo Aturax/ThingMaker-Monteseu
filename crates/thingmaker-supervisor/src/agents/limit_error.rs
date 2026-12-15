@@ -63,6 +63,24 @@ pub fn quota_from_limit_error(provider: Provider, error: &RpcError, now_unix_ms:
     Some(QuotaSnapshot { provider, status: QuotaStatus::Rejected, windows, plan: None, observed_at_unix_ms: now_unix_ms })
 }
 
+/// When the account comes back, in Unix ms, read from the same places as
+/// [`quota_from_limit_error`] so the typed refusal and the published quota can
+/// never disagree: the latest reset among the windows that are full, else the
+/// earliest one named. `None` when the error is not a limit or names no time.
+pub fn reset_at_unix_ms(error: &RpcError, now_unix_ms: u64) -> Option<u64> {
+    if !is_limit_error(error) {
+        return None;
+    }
+    let windows = error.data.as_ref().map(windows_from_data).unwrap_or_default();
+    if windows.is_empty() {
+        return reset_from_text(&error.message, now_unix_ms / 1000).and_then(|at| at.checked_mul(1000));
+    }
+    let named = |full_only: bool| {
+        windows.iter().filter(move |window| !full_only || window.used_percent.unwrap_or(0.0) >= 100.0).filter_map(|window| window.resets_at)
+    };
+    named(true).max().or_else(|| named(false).min()).and_then(|at| at.checked_mul(1000))
+}
+
 fn windows_from_data(data: &Value) -> Vec<QuotaWindow> {
     let mut windows: Vec<QuotaWindow> = Vec::new();
     if let Some(limit) = data.get("rateLimit").filter(|value| value.is_object()) {
@@ -300,6 +318,17 @@ mod tests {
                 }
             })),
         )
+    }
+
+    #[test]
+    fn the_typed_refusal_reads_the_full_window_not_the_later_one() {
+        // five_hour is full (resets 1797351000), seven_day is not (1797732000).
+        assert_eq!(reset_at_unix_ms(&claude_refusal(), 1_797_300_000_000), Some(1_797_351_000_000));
+        // The top-level ISO time alone, which a plain integer read cannot take.
+        let iso = error("Internal error: limit", Some(json!({ "errorKind": "rate_limit", "meterId": "five_hour", "resetsAt": "2026-12-15T16:10:00.000Z" })));
+        assert_eq!(reset_at_unix_ms(&iso, 1_797_300_000_000), Some(1_797_351_000_000));
+        // Not a limit: nothing to read.
+        assert_eq!(reset_at_unix_ms(&error("Internal error: boom", None), 1_797_300_000_000), None);
     }
 
     #[test]
