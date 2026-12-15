@@ -42,8 +42,8 @@ Marca cada paso al terminarlo, con fecha y commit.
 ### Fase 1: proteger lo que funciona
 - [x] 1.1 Fix de reanudación commiteado en `build/aturax-2.7` (`94351bd`, 2026-12-15, con OK del usuario).
 - [x] 1.2 Auto-actualización apagada (2026-12-15): `app_update_check` consulta, solo registra en el log la versión nueva y devuelve "sin actualización"; `app_update_install` se niega. Sin compilar aún: el crate de escritorio no compila desde una sesión; se verá al construir el instalador. Para ver versiones nuevas: `git fetch upstream --no-tags` y `git log HEAD..upstream/main`.
-- [ ] 1.3 Documentar el procedimiento de actualización a mano: `git fetch upstream --no-tags`, `git merge upstream/main` en una rama nueva, resolver conflictos, `tsc` + `vitest`, `cargo check -p thingmaker-supervisor`, y compilar el instalador desde PowerShell externo.
-- [ ] 1.4 Hacer copia de `%APPDATA%\dev.thingmaker.desktop` antes del siguiente cambio de schema.
+- [x] 1.3 Procedimiento de actualización a mano escrito (sección "Actualizar a una release nueva de upstream", 2026-12-15).
+- [x] 1.4 Copia consistente de la base de datos (2026-12-15): `%APPDATA%\dev.thingmaker.desktopackups-aturax	hingmaker.v28.2026-12-15.db`, schema 28, `integrity_check` ok, hecha con la API de backup de SQLite con la app abierta. Existe además `thingmaker.v26.bak.db` (14-dic), la copia automática previa a la migración 27. Repetir antes de cada cambio de schema.
 
 ### Fase 2: limpieza
 - [ ] 2.1 Revisar y borrar ramas locales ya fusionadas en upstream (`feat/usage-reset-tooltip`, `feat/sidebar-*`, `feat/project-default-team`, `feat/new-sessions-default-placement`, `fix/composer-team-overflow`, `fix/project-archive-disclosure`). Mirar `target/` de cada working copy antes de borrar nada.
@@ -65,6 +65,17 @@ Marca cada paso al terminarlo, con fecha y commit.
 ### Fase 5: aparcado
 - [ ] 5.1 Gemini recursos (`docs/plans/gemini-member-resources.md`): retomar solo si hay uso real. Irá contra `main`, no contra esta build.
 - [ ] 5.2 Fallback entre proveedores, umbral preventivo y editor de cadena (Fase B de `docs/plans/quota-fallback.md`).
+
+## Actualizar a una release nueva de upstream
+
+La app ya no se actualiza sola (paso 1.2). Cuando salga una versión nueva:
+
+1. `git fetch upstream --no-tags` y `git log --oneline HEAD..upstream/main` para ver qué trae. Mirar si cambia `SCHEMA_VERSION` o añade migraciones con los mismos números que las nuestras (27, 28).
+2. Copia de la base de datos si hay cambio de schema (ver 1.4).
+3. Rama nueva desde la actual: `git switch -c build/aturax-X.Y`, y `git merge upstream/main`. Resolver conflictos; los habituales están en `App.tsx`, `QuotaRecovery.tsx`, `projection.ts` y `session_actor.rs`.
+4. `npx tsc --noEmit -p tsconfig.json` y `npx vitest run` en `apps/desktop`, más `cargo check -p thingmaker-supervisor`.
+5. Instalador desde PowerShell externo con ThingMaker cerrado (ver "Cómo trabajar"). Comprobar la fecha del exe y que arranca.
+6. Registrar aquí el resultado.
 
 ## Cómo trabajar
 
