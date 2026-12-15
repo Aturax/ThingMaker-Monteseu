@@ -95,6 +95,8 @@ Resultado del 2026-12-16 (script `E:\Proyectosust-toolchainun-supervisor-tests
 
 ## Registro
 
+- 2026-12-16: instalador compilado e instalado desde el PowerShell externo con `5b0e002` (`target/installed-build.txt`). `D:\ThingMaker	hingmaker-desktop.exe` con fecha 00:15; arranca (log `desktop state initialized`, schema 28 sin error). Con eso compila el crate de escritorio, incluido `update.rs` (1.2). Tests de Rust: 498 ok, 2 fallos conocidos. Pendiente: Fase 4 (respuesta de upstream a los PR) y Fase 5 (aparcado).
+
 - 2026-12-15 (incidente): al borrar los worktrees `-wt-share` y `-wt-gemini-resources`, que tenían enlaces (junctions) a `node_modules` del repo principal, quedó vacío `packages/contracts` del principal (fuentes y `node_modules`). Los fuentes se restauraron con `git checkout -- packages/contracts` (estaban commiteados, sin pérdida) y los enlaces con `pnpm install --offline --frozen-lockfile --force`. Verificado: `tsc` limpio y 961 tests pasando. Lección: antes de borrar la carpeta de un worktree, listar y quitar sus enlaces (`Get-ChildItem -Recurse -Attributes ReparsePoint`) y comprobar después `git status` del principal.
 
 - 2026-12-15: la 2.7.0 oficial no abría por el schema 28. Se creó `build/aturax-2.7` fusionando upstream 2.7.0 (3 conflictos resueltos en `App.tsx`, `QuotaRecovery.tsx`, `projection.ts`). Instalada y verificada. Comentarios de estado puestos en los PR #45, #47, #51, #52 y #56. Se escribió este archivo.
