@@ -7,6 +7,7 @@ import { useEffect } from "react";
 import type { SubmissionState } from "@thingmaker/contracts";
 import { useStore } from "../store";
 import { t } from "../i18n";
+import { ErrorText } from "./ErrorText";
 
 /** Where a submission stands, as the person reads it. */
 const STATE = (): Record<SubmissionState, string> => ({
@@ -48,7 +49,7 @@ export function OutboxPanel({ workspaceId }: { workspaceId: string }) {
                 <span className="chip small chip-warn">{STATE()[entry.record.state] ?? entry.record.state.replace("_", " ")}</span>
                 <span className="mono small muted">{t("session {id}", { id: entry.agentSessionId ?? "?" })}</span>
                 <span className="small muted">{new Date(entry.record.createdAt).toLocaleString()}</span>
-                {entry.record.message && <span className="small muted">{entry.record.message}</span>}
+                {entry.record.message && <ErrorText className="small muted" message={entry.record.message} />}
               </div>
               <pre className="text">{entry.text ?? t("(payload unavailable)")}</pre>
               <div className="row wrap">

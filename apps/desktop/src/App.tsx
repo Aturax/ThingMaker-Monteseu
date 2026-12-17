@@ -3,6 +3,7 @@ import { IS_REMOTE } from "./remote/mode";
 import { ConnectionBanner } from "./remote/ConnectionBanner";
 import { useStore } from "./store";
 import { startUsageResume } from "./usageReset";
+import { ErrorBanner } from "./components/ErrorBanner";
 import { TopBar } from "./components/TopBar";
 import { Sidebar } from "./components/Sidebar";
 import { WorkspaceView } from "./components/WorkspaceView";
@@ -90,26 +91,8 @@ function WelcomeCard() {
   );
 }
 
-/** What an error says about trying again, in words. */
-function retryLabel(retry: string): string {
-  switch (retry) {
-    case "never":
-      return t("trying again will not help");
-    case "read_only":
-      return t("safe to try again");
-    case "after_reconcile":
-      return t("try again once reconnected");
-    case "user_action":
-      return t("check before trying again");
-    default:
-      return retry;
-  }
-}
-
 export function App() {
   const bootstrap = useStore((s) => s.bootstrap);
-  const error = useStore((s) => s.error);
-  const clearError = useStore((s) => s.clearError);
   const busy = useStore((s) => s.busy);
   const view = useStore((s) => s.view);
   const announcement = useStore((s) => s.announcement);
@@ -218,15 +201,7 @@ export function App() {
               <ZoomIndicator />
             </div>
           )}
-          {error && (
-            <div className="banner banner-error" role="alert">
-              <strong>{error.code}</strong> {error.message}
-              <span className="muted"> ({retryLabel(error.retry)})</span>{" "}
-              <button className="link" onClick={clearError} type="button">
-                {t("dismiss")}
-              </button>
-            </div>
-          )}
+          <ErrorBanner />
           {busy && (
             <div className="banner banner-busy" role="status">
               {busy}…

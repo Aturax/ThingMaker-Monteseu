@@ -11,6 +11,7 @@ import { DocumentWarnings } from "./DocumentWarnings";
  */
 import type { QueueView } from "@thingmaker/contracts";
 import { t } from "../i18n";
+import { ErrorText } from "./ErrorText";
 import { useStore } from "../store";
 import { IconX } from "./icons";
 
@@ -28,7 +29,7 @@ export function QueueStrip({ sessionId, queue, active, canSteer }: { sessionId: 
     <div aria-label={t("Queued prompts")} className="queue-strip">
       {queue.paused && (
         <div className="queue-paused small" role="status">
-          <span>{t("Queue paused: {reason}.", { reason: queue.paused })}</span>
+          <ErrorText format={(reason) => t("Queue paused: {reason}.", { reason })} message={queue.paused} />
           <button className="link small" onClick={() => void queueOp(sessionId, { op: "resume" })} title={active ? t("Send them after the running turn") : t("Send the first one now")} type="button">
             {t("Resume")}
           </button>
