@@ -84,6 +84,7 @@ import { idleSweep, loadTouches, saveTouches, touch } from "./idleSessions";
 import { navEntry, navTarget, recordVisit, type NavEntry } from "./navHistory";
 import { rememberedPlace, rememberPlace, type Place } from "./remote/lastPlace";
 import type { ResumeView, UsageResume } from "./usageReset";
+import { describeError } from "./errorText";
 
 export const CLOSE_REQUESTED_EVENT = "thingmaker://close-requested";
 
@@ -3967,7 +3968,7 @@ export const useStore = create<State>((set, get) => ({
       usageResume: { ...get().usageResume, [sessionId]: { ...entry, awaiting: session.projection.foregroundStarts + 1, firedForReset: resetAt } },
       sessions: { ...get().sessions, [sessionId]: { ...session, inFlightRequestId: requestId, pendingPrompt } },
     });
-    const fail = (message: string) => get().endUsageResume(sessionId, t("Could not continue after the reset: {reason}", { reason: message }));
+    const fail = (message: string) => get().endUsageResume(sessionId, t("Could not continue after the reset: {reason}", { reason: describeError(message).short }));
     try {
       const response = await api.sessionSubmit(session.handle, requestId, text);
       if (response.outcome.outcome === "accepted") {

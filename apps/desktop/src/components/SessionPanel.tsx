@@ -7,6 +7,7 @@ import { api } from "../ipc";
 import { ConfigPickers } from "./ConfigPickers";
 import { ContinuityNotice } from "./ContinuityNotice";
 import { QuotaRecovery } from "./QuotaRecovery";
+import { SubmissionStatus } from "./SubmissionStatus";
 import { useVoiceInput } from "./VoiceInput";
 import { PendingPrompt } from "./PendingPrompt";
 import { TeamChip } from "./TeamEditor";
@@ -1038,8 +1039,6 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
   const sendKey = uiPrefs.enterSends ? "Enter" : "Shift+Enter";
   const hasInput = !!draft.trim() || attachments.length > 0 || mentions.length > 0;
   const canSend = !inFlightRequestId && !fileDrop.uploading && projection.attachment === "attached" && projection.process !== "exited";
-  // Only a submission that went wrong is worth a line under the prompt.
-  const lastSubmission = [...projection.submissions.entries()].filter(([, entry]) => entry.state === "rejected" || entry.state === "outcome_unknown").at(-1);
   const mediaOk = { image: projection.capabilities?.promptImage ?? false, audio: projection.capabilities?.promptAudio ?? false };
   const windowStart = Math.max(0, filteredCards.length - visible);
   hiddenAboveRef.current = windowStart;
@@ -1477,17 +1476,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
         </div>
         </div>
         <div className="row wrap composer-meta">
-          {lastSubmission && (
-            <span className="small muted">
-              {t("last submission {id}: {state}", { id: String(lastSubmission[0]).slice(0, 8), state: String(lastSubmission[1].state).replace("_", " ") })}
-              {lastSubmission[1].message ? ` (${lastSubmission[1].message})` : ""}
-            </span>
-          )}
-          {[...projection.steers.entries()].slice(-1).map(([id, state]) => (
-            <span className="small muted" key={id}>
-              {t("steer {id}: {state}", { id, state: state.replace("_", " ") })}
-            </span>
-          ))}
+          <SubmissionStatus projection={projection} />
         </div>
         </>
         )}
