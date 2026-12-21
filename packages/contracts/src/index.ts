@@ -2264,6 +2264,7 @@ export const COMMANDS = {
   delegationJobRetry: "delegation_job_retry",
   delegationRetryPolicyGet: "delegation_retry_policy_get",
   delegationRetryPolicySet: "delegation_retry_policy_set",
+  delegationWaitOutLimits: "delegation_wait_out_limits",
   workspacePick: "workspace_pick",
   revealInFinder: "reveal_in_finder",
   replySuggest: "reply_suggest",

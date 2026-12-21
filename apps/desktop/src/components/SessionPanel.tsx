@@ -7,7 +7,6 @@ import { api } from "../ipc";
 import { ConfigPickers } from "./ConfigPickers";
 import { ContinuityNotice } from "./ContinuityNotice";
 import { QuotaRecovery } from "./QuotaRecovery";
-import { SubmissionStatus } from "./SubmissionStatus";
 import { useVoiceInput } from "./VoiceInput";
 import { PendingPrompt } from "./PendingPrompt";
 import { TeamChip } from "./TeamEditor";
@@ -44,12 +43,13 @@ import { Markdown, type PathHandler } from "../markdown";
 import { copiesItself, forkPointAt, splitNestedReports } from "../fork";
 import { isLocalChat } from "../localModels";
 import { ContextRing } from "./ContextRing";
+import { AutopilotButton } from "./AutopilotButton";
 import { LocalBadge, PendingLocalResources } from "./LocalBadge";
 import { NestedBanner, NestedReportsCard, NestedReportsStrip } from "./NestedSessions";
 import type { Card } from "../projection";
 import { assignImages, keyOf, type ImageRef } from "../transcriptImages";
 import { detectTestRun, editedFilesIn, shellResultsOf } from "../toolSummary";
-import { CodeChangesCard, EditedFilesList, TestsCard } from "./ChangeCards";
+import { EditedFilesList, TestsCard } from "./ChangeCards";
 import { PlanBar, PlanCard, planText } from "./PlanChecklist";
 import { QueueStrip } from "./QueueStrip";
 import { ProviderMark } from "./ProviderMark";
@@ -1266,9 +1266,6 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
               </Fragment>
             ))}
             <PendingPrompt sessionId={sessionId} />
-            {/* What this session has changed on disk, at the end of the
-                reading order so it is the last thing before the composer. */}
-            {projection.cards.length > 0 && <CodeChangesCard refreshKey={projection.cards.length} sessionId={sessionId} workspaceId={session.workspaceId} />}
             {observedImages.length > 0 && (
               // Most of these already appear inline where the agent produced
               // them, so this catch-all stays folded: it is a backstop for
@@ -1432,6 +1429,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
             <IconPaperclip />
           </button>
           <ContextRing sessionId={sessionId} />
+          {!IS_REMOTE && !localChat && !isWorker && session.snapshot.provider !== "local" && <AutopilotButton sessionId={sessionId} />}
           <ConfigPickers configOptions={configOptions} disabled={projection.process === "exited" || busy !== null} sessionId={sessionId} />
           {!configOptions && <span className="chip small">{t("the account's default model")}</span>}
           {!localChat && !quick && <TeamChip disabled={projection.process === "exited"} sessionId={sessionId} />}
@@ -1474,9 +1472,6 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
             </button>
           )}
         </div>
-        </div>
-        <div className="row wrap composer-meta">
-          <SubmissionStatus projection={projection} />
         </div>
         </>
         )}

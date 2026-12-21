@@ -479,6 +479,21 @@ pub fn delegation_job_retry(request: JobRetryRequest, state: State<'_, AppState>
     delegation(&state)?.retry_now(&request.handle.id, &request.job_id).map_err(DesktopError::not_ready)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitOutLimitsRequest {
+    pub handle: SessionHandle,
+    pub on: bool,
+}
+
+/// Autopilot for a session's helpers: their jobs wait out a usage limit
+/// until it resets, however long that is.
+#[tauri::command]
+pub fn delegation_wait_out_limits(request: WaitOutLimitsRequest, state: State<'_, AppState>) -> CommandResult<()> {
+    delegation(&state)?.set_wait_out_limits(&request.handle.id, request.on);
+    Ok(())
+}
+
 /// What a job does after a temporary limit.
 #[tauri::command]
 pub fn delegation_retry_policy_get(state: State<'_, AppState>) -> CommandResult<RetryPolicy> {

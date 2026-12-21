@@ -83,7 +83,8 @@ import { IS_REMOTE } from "./remote/mode";
 import { idleSweep, loadTouches, saveTouches, touch } from "./idleSessions";
 import { navEntry, navTarget, recordVisit, type NavEntry } from "./navHistory";
 import { rememberedPlace, rememberPlace, type Place } from "./remote/lastPlace";
-import type { ResumeView, UsageResume } from "./usageReset";
+import { quotaResetAt, type ResumeView, type UsageResume } from "./usageReset";
+import { AUTOPILOT_KEY, autopilotArms } from "./autopilot";
 import { describeError } from "./errorText";
 
 export const CLOSE_REQUESTED_EVENT = "thingmaker://close-requested";
@@ -141,6 +142,10 @@ export type LiveSession = {
   openedAt: number;
   /** Wall-clock start of the current foreground turn, for the activity view. */
   turnStartedAt: number | null;
+  /** When the latest foreground turn started that this app run saw start
+   *  (never one replayed from history): autopilot only acts on a limit that
+   *  such a turn ran into. */
+  liveTurnAt?: number;
   /** When this session last received any event. A turn that says it is running
    *  and has produced nothing for a long time has stopped being a turn. */
   lastEventAt: number | null;
@@ -466,6 +471,18 @@ type State = {
   endUsageResume: (sessionId: string, problem?: string) => void;
   /** Keeps it on for the next reset, after a continue the limit refused. */
   rearmUsageResume: (sessionId: string, entry: UsageResume) => void;
+  /** Autopilot, by agent session id: every usage-limit card of the session
+   *  starts with "Continue after usage reset" ticked, and its helpers wait
+   *  limits out. Kept across restarts. */
+  autopilot: Record<string, true>;
+  /** The quota reading (`observedAtUnixMs`) autopilot last armed for, per
+   *  session: a card the person unticked stays unticked. */
+  autopilotHandled: Record<string, number>;
+  loadAutopilot: () => Promise<void>;
+  setAutopilot: (sessionId: string, on: boolean) => void;
+  /** Ticks "Continue after usage reset" on the new limit cards of sessions
+   *  on autopilot (see autopilot.ts). */
+  autoArmLimits: () => void;
   /** What the scheduler reads of a session; `null` once it is gone. */
   resumeView: (sessionId: string) => ResumeView | null;
   /** Sends the one continue prompt, once the reset has passed. */
@@ -1239,6 +1256,7 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
     let attention = current.attention;
     let announcement: string | null = null;
     let turnStartedAt = current.turnStartedAt;
+    let liveTurnAt = current.liveTurnAt;
     const worker = isWorkerSession(get, id, current);
     for (const event of events) {
       if (BigInt(event.sequence) <= BigInt(current.projection.lastSequence)) continue;
@@ -1249,6 +1267,7 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
       const payload = event.payload;
       if (payload.type === "turn" && payload.effect === "started" && payload.kind === "foreground") {
         turnStartedAt = Date.now();
+        liveTurnAt = turnStartedAt;
         void get().sampleUsage(id, "start");
       }
       if (payload.type === "quota") {
@@ -1267,7 +1286,7 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
       }
     }
     if (viewing) attention = "none";
-    set({ sessions: { ...get().sessions, [id]: { ...current, projection: { ...current.projection }, pendingPrompt: current.pendingPrompt && !promptPublished(current.projection, current.pendingPrompt.requestId) ? current.pendingPrompt : undefined, attention, turnStartedAt, lastEventAt: Date.now() } } });
+    set({ sessions: { ...get().sessions, [id]: { ...current, projection: { ...current.projection }, pendingPrompt: current.pendingPrompt && !promptPublished(current.projection, current.pendingPrompt.requestId) ? current.pendingPrompt : undefined, attention, turnStartedAt, ...(liveTurnAt !== undefined ? { liveTurnAt } : {}), lastEventAt: Date.now() } } });
     if (announcement) get().announce(announcement);
     if (!viewing && attention !== "none" && attention !== current.attention) {
       const settings = get().settings;
@@ -1375,6 +1394,8 @@ export const useStore = create<State>((set, get) => ({
   pendingProvider: {},
   continuations: {},
   usageResume: {},
+  autopilot: {},
+  autopilotHandled: {},
   continuationHistory: {},
   teamPresets: [],
   helperPresets: [],
@@ -1423,6 +1444,7 @@ export const useStore = create<State>((set, get) => ({
       void get().loadSettings();
       void get().loadUiPrefs();
       void get().loadContinuations();
+      void get().loadAutopilot();
       void get().loadProviders();
       // Whether a provider program has fallen behind: once shortly after
       // start, then twice a day. It asks npm, so it is never on the hot path.
@@ -3937,6 +3959,58 @@ export const useStore = create<State>((set, get) => ({
     const { [sessionId]: entry, ...rest } = get().usageResume;
     if (!entry) return;
     set({ usageResume: problem && get().sessions[sessionId] ? { ...rest, [sessionId]: { armed: false, starts: entry.starts, problem } } : rest });
+  },
+
+  async loadAutopilot() {
+    try {
+      const stored = await api.prefGet<unknown>(AUTOPILOT_KEY);
+      if (Array.isArray(stored)) set({ autopilot: Object.fromEntries(stored.filter((id): id is string => typeof id === "string").map((id) => [id, true as const])) });
+    } catch {
+      // None yet.
+    }
+  },
+
+  setAutopilot(sessionId, on) {
+    const session = get().sessions[sessionId];
+    const agent = session?.snapshot.agentSessionId;
+    if (!session || !agent) return;
+    const { [agent]: _was, ...others } = get().autopilot;
+    const autopilot = on ? { ...others, [agent]: true as const } : others;
+    set({ autopilot });
+    void api.prefSet(AUTOPILOT_KEY, Object.keys(autopilot)).catch(() => undefined);
+    // Its helpers are told by the autopilot watcher (autopilot.ts).
+    if (!on) {
+      // The waits autopilot armed go with it; one the person ticked stays.
+      if (get().usageResume[sessionId]?.by === "autopilot") get().setUsageResume(sessionId, false);
+      return;
+    }
+    // Turned on beside a limit card: that card is ticked too.
+    const projection = session.projection;
+    const reset = quotaResetAt(projection.quota);
+    if (projection.quotaFailure && projection.quota && reset !== null && reset > Date.now() && !get().usageResume[sessionId]?.armed) {
+      set({
+        usageResume: { ...get().usageResume, [sessionId]: { armed: true, starts: projection.foregroundStarts, by: "autopilot" } },
+        autopilotHandled: { ...get().autopilotHandled, [sessionId]: projection.quota.observedAtUnixMs },
+      });
+    }
+  },
+
+  autoArmLimits() {
+    const state = get();
+    const now = Date.now();
+    let usageResume: Record<string, UsageResume> | null = null;
+    let handled: Record<string, number> | null = null;
+    for (const [sessionId, session] of Object.entries(state.sessions)) {
+      const agent = session.snapshot.agentSessionId;
+      if (!agent || !state.autopilot[agent]) continue;
+      const observed = autopilotArms(session.projection, session.liveTurnAt, state.usageResume[sessionId], state.autopilotHandled[sessionId], now);
+      if (observed === null) continue;
+      usageResume ??= { ...state.usageResume };
+      handled ??= { ...state.autopilotHandled };
+      usageResume[sessionId] = { armed: true, starts: session.projection.foregroundStarts, by: "autopilot" };
+      handled[sessionId] = observed;
+    }
+    if (usageResume && handled) set({ usageResume, autopilotHandled: handled });
   },
 
   rearmUsageResume(sessionId, entry) {

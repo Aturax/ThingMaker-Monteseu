@@ -12,7 +12,6 @@ import { describeError, resetInMessage } from "./errorText";
 import { isQuotaExhaustion } from "./quotaRecovery";
 import { ErrorText } from "./components/ErrorText";
 import { ErrorBanner } from "./components/ErrorBanner";
-import { SubmissionStatus } from "./components/SubmissionStatus";
 import { QueueStrip } from "./components/QueueStrip";
 
 // As the 17 December 2026 report showed it under the prompt (v2.7.0).
@@ -86,17 +85,6 @@ describe("an error as a line", () => {
 });
 
 describe("where a refused prompt shows", () => {
-  it("under the prompt, as the last submission", () => {
-    const projection = emptyProjection();
-    projection.submissions.set("0d1c2b3a-0000", { state: "rejected", message: CLAUDE });
-    const { container, rerender } = render(<SubmissionStatus projection={projection} />);
-    expect(container.querySelector("summary")!.textContent).toBe(`last submission 0d1c2b3a: rejected · Usage limit reached · resets ${clock()}Details`);
-    // One accepted after it: the problem has passed.
-    const later = { ...projection, submissions: new Map([...projection.submissions, ["e5f6", { state: "accepted" as const }]]) };
-    rerender(<SubmissionStatus projection={later} />);
-    expect(container.textContent).toBe("");
-  });
-
   it("in the banner, when a send is refused", async () => {
     invoke.mockImplementation(async (command: string) => (command === "session_submit" ? { requestId: "r", outcome: { outcome: "rejected", error: limitError() } } : null));
     render(<ErrorBanner />);
