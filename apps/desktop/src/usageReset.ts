@@ -115,7 +115,11 @@ export function resumeStep(entry: UsageResume, view: ResumeView | null, now: num
     if (p.quotaFailure) return { kind: "rearm", entry: { armed: true, starts: p.foregroundStarts, ...(entry.firedForReset !== undefined ? { firedForReset: entry.firedForReset } : {}), ...(entry.by ? { by: entry.by } : {}) } };
     return { kind: "stop" };
   }
-  if (p.foregroundStarts !== entry.starts || ACTIVE.has(p.foreground) || view.sending || p.queue.sending) return { kind: "stop" };
+  if (p.foregroundStarts !== entry.starts || view.sending || p.queue.sending) return { kind: "stop" };
+  // The turn that ran into the limit can still be finishing when the limit
+  // is reported (and when autopilot ticks the card): wait for it to settle.
+  // Another turn starting changes the count above, and cancels instead.
+  if (ACTIVE.has(p.foreground)) return { kind: "wait", fireAt: null };
   if (!p.quotaFailure) return { kind: "stop" };
   const reset = quotaResetAt(p.quota);
   if (reset === null) {

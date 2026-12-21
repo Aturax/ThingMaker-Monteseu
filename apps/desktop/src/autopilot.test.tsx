@@ -200,3 +200,21 @@ describe("what left the conversation", () => {
     expect(panel.indexOf("<ConfigPickers")).toBeGreaterThan(rocket);
   });
 });
+
+describe("a limit reported while its turn is still finishing", () => {
+  it("stays ticked, and continues after the reset once the turn has stopped", async () => {
+    useStore.setState({ autopilot: { a1: true } } as never);
+    start();
+    // The turn this run saw start reports the limit before it settles.
+    const current = useStore.getState().sessions.s1!;
+    const running = { ...current.projection, foreground: "running" as const, quotaFailure: true, foregroundStarts: 1, quota: spent(NOW) };
+    act(() => useStore.setState({ sessions: { s1: { ...current, projection: running, liveTurnAt: NOW - 60_000 } } }));
+    expect(useStore.getState().usageResume.s1).toMatchObject({ armed: true, by: "autopilot" });
+    // Then it settles as failed.
+    const settled = { ...useStore.getState().sessions.s1!.projection, foreground: "failed" as const };
+    act(() => useStore.setState({ sessions: { s1: { ...useStore.getState().sessions.s1!, projection: settled } } }));
+    expect(useStore.getState().usageResume.s1?.armed).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(RESET + RESET_MARGIN_MS - NOW + 1_000); });
+    expect(submits()).toHaveLength(1);
+  });
+});
