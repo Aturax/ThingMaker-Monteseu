@@ -3,6 +3,8 @@ import { IS_REMOTE } from "./remote/mode";
 import { ConnectionBanner } from "./remote/ConnectionBanner";
 import { useStore } from "./store";
 import { startUsageResume } from "./usageReset";
+import { startAutopilot } from "./autopilot";
+import { api } from "./ipc";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { TopBar } from "./components/TopBar";
 import { Sidebar } from "./components/Sidebar";
@@ -114,6 +116,8 @@ export function App() {
   // "Continue after usage reset" is timed here, for every session, whatever
   // panel is open. The phone leaves it to the computer.
   useEffect(() => (IS_REMOTE ? undefined : startUsageResume(useStore)), []);
+  // Autopilot ticks new limit cards and keeps helpers waiting limits out.
+  useEffect(() => (IS_REMOTE ? undefined : startAutopilot(useStore, api.delegationWaitOutLimits)), []);
 
   // On the phone, a crew widget on the home screen opens the app on a
   // session (CrewWidgets.kt), or on Home. The session may not have arrived

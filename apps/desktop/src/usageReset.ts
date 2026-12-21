@@ -81,6 +81,9 @@ export type UsageResume = {
   firedForReset?: number;
   /** Why it stopped by itself, shown until it is turned on again. */
   problem?: string;
+  /** Ticked by the session's autopilot rather than by hand: turning
+   *  autopilot off takes it away. */
+  by?: "autopilot";
 };
 
 /** What the scheduler needs to know about a session. */
@@ -109,7 +112,7 @@ export function resumeStep(entry: UsageResume, view: ResumeView | null, now: num
     if (p.foregroundStarts > entry.awaiting) return { kind: "stop" };
     if (ACTIVE.has(p.foreground)) return { kind: "wait", fireAt: null };
     // The continue ran. Hit the limit again: wait for the next reset.
-    if (p.quotaFailure) return { kind: "rearm", entry: { armed: true, starts: p.foregroundStarts, ...(entry.firedForReset !== undefined ? { firedForReset: entry.firedForReset } : {}) } };
+    if (p.quotaFailure) return { kind: "rearm", entry: { armed: true, starts: p.foregroundStarts, ...(entry.firedForReset !== undefined ? { firedForReset: entry.firedForReset } : {}), ...(entry.by ? { by: entry.by } : {}) } };
     return { kind: "stop" };
   }
   if (p.foregroundStarts !== entry.starts || ACTIVE.has(p.foreground) || view.sending || p.queue.sending) return { kind: "stop" };

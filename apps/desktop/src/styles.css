@@ -3019,18 +3019,15 @@ body.resizing-sidebar * {
   flex: 1;
 }
 
-/* With the environment blurb gone this row carries only the stop control and
-   any transient submission or steer status, so it hugs the right edge under
-   the send button instead of floating alone on the left. */
-.composer-meta {
-  justify-content: flex-end;
-  gap: 12px;
-  padding: 0 8px;
+/* Autopilot for usage limits, beside the context ring: muted like the other
+   tools while off, in the accent tint while on. */
+.autopilot-button.autopilot-on {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
-/* Nothing to report: the row takes no height at all. */
-.composer-meta:empty {
-  display: none;
+.autopilot-button.autopilot-on:hover {
+  color: var(--accent);
 }
 
 .send-button {
@@ -5008,12 +5005,6 @@ body.resizing-sidebar * {
 
 .file-name {
   flex: none;
-}
-
-.work-foot {
-  margin: 0;
-  padding: 6px 10px;
-  border-top: 1px solid var(--border);
 }
 
 .work-command {
@@ -7914,7 +7905,6 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   html[data-platform="android"] .transcript { padding-left: 10px; padding-right: 10px; }
   html[data-platform="android"] .composer { padding: 8px 10px; }
   html[data-platform="android"] .composer-row { flex-wrap: wrap; }
-  html[data-platform="android"] .composer-meta { font-size: 10px; }
   html[data-platform="android"] .textarea { font-size: 16px; }
   html[data-platform="android"] .columns { grid-template-columns: 1fr; }
   html[data-platform="android"] .terminal-pane { min-height: 0; overflow: auto; }
@@ -10498,29 +10488,6 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   margin: 4px 0 0;
   padding-left: 18px;
   overflow-wrap: anywhere;
-}
-
-/* Code changes: one line until it is opened, by clicking anywhere on it. */
-.work-card-foldable .work-head {
-  cursor: pointer;
-  user-select: none;
-  transition: background 120ms ease;
-}
-
-.work-card-foldable .work-head:hover {
-  background: var(--panel-3);
-}
-
-.work-card-foldable:not(.work-card-open) .work-head {
-  border-bottom: none;
-}
-
-.work-fold {
-  color: var(--muted);
-}
-
-.work-card-foldable .work-head:hover .work-fold {
-  color: var(--text);
 }
 
 /* ---------------------------------------------------------------------------

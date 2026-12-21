@@ -471,6 +471,7 @@ pub fn run() {
             commands::delegation::delegation_job_retry,
             commands::delegation::delegation_retry_policy_get,
             commands::delegation::delegation_retry_policy_set,
+            commands::delegation::delegation_wait_out_limits,
             commands::suggestions::reply_suggest,
             commands::voice::voice_status,
             commands::voice::voice_permission,

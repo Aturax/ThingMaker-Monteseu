@@ -105,6 +105,10 @@ struct Limit {
     resets_at_unix_ms: Option<u64>,
     /// The capability it is a limit on (`image`), when it is not the account.
     capability: Option<&'static str>,
+    /// A usage limit (the account's or a capability's), as against a
+    /// temporary error: the only kind an orchestrator on autopilot waits out
+    /// for as long as it takes.
+    quota: bool,
 }
 
 /// A wait the job is about to go through.
@@ -375,6 +379,9 @@ struct State {
     quotas: QuotaBook,
     serial: u64,
     retry: RetryPolicy,
+    /// Orchestrators on autopilot: their jobs wait out a usage limit until
+    /// it resets, past the policy's patience and its number of tries.
+    patient: std::collections::HashSet<String>,
 }
 
 struct Inner {
@@ -697,15 +704,16 @@ impl Delegation {
                     Err(error) => {
                         // Only limits in the way: the job is queued to wait
                         // them out rather than refused.
-                        let open = route(&combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], now).ok().filter(|_| state.retry.enabled);
+                        let patient = state.patient.contains(session);
+                        let open = route(&combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], now).ok().filter(|_| state.retry.enabled || patient);
                         let Some(open) = open else { return Err(error) };
                         let resets = state.quotas.available_again_ms(open.slot.provider, now).or_else(|| {
                             args.capability.as_deref().and_then(|capability| state.quotas.capability_blocked(open.slot.provider, capability, now))
                         });
-                        let limit = Limit { reason: error, resets_at_unix_ms: resets, capability: None };
+                        let limit = Limit { reason: error, resets_at_unix_ms: resets, capability: None, quota: true };
                         // Planned now, so the caller hears of a wait that is
                         // longer than the policy allows before a job exists.
-                        let retry_at = plan_wait(&state.retry, 1, &limit, now, now)?;
+                        let retry_at = plan_wait(&state.retry, 1, &limit, now, now, patient)?;
                         queued = Some((Wait { limit, partial: None }, retry_at));
                         (open, None)
                     }
@@ -849,7 +857,7 @@ impl Delegation {
                                     args.capability.as_deref().and_then(|capability| state.quotas.capability_blocked(spec.slot.provider, capability, now))
                                 })
                             };
-                            wait = Some(Wait { limit: Limit { reason, resets_at_unix_ms: resets, capability: None }, partial: None });
+                            wait = Some(Wait { limit: Limit { reason, resets_at_unix_ms: resets, capability: None, quota: true }, partial: None });
                             continue;
                         }
                         None => {
@@ -932,7 +940,7 @@ impl Delegation {
                         let until = limit.resets_at_unix_ms.unwrap_or_else(|| now_unix_ms() + policy.delay(attempt + 1).as_millis() as u64);
                         self.state().quotas.block_capability(spec.slot.provider, capability, until);
                     }
-                    if !policy.enabled {
+                    if !policy.enabled && !self.waits_out_limits(&job_id) {
                         self.finish(&job_id, JobStatus::Failed, Some(text), Some(limit.reason));
                         return;
                     }
@@ -986,7 +994,8 @@ impl Delegation {
                         // limit out instead.
                         excluded.retain(|provider| *provider != spec.slot.provider);
                     }
-                    if (rate_limited || transient) && self.state().retry.enabled {
+                    let patient = rate_limited && self.waits_out_limits(&job_id);
+                    if (rate_limited || transient) && (self.state().retry.enabled || patient) {
                         let resets = if rate_limited { self.state().quotas.available_again_ms(spec.slot.provider, now_unix_ms()) } else { None };
                         let reason = if rate_limited {
                             format!("{} is out of quota", spec.slot.provider.label())
@@ -995,7 +1004,7 @@ impl Delegation {
                         };
                         actor = Some(worker);
                         next_prompt = if produced { resume_prompt(&reason) } else { prompt.clone() };
-                        wait = Some(Wait { limit: Limit { reason, resets_at_unix_ms: resets, capability: None }, partial: None });
+                        wait = Some(Wait { limit: Limit { reason, resets_at_unix_ms: resets, capability: None, quota: rate_limited }, partial: None });
                         continue;
                     }
                     self.finish(&job_id, JobStatus::Failed, None, Some(error));
@@ -1013,13 +1022,17 @@ impl Delegation {
             let started = state.jobs.get(job_id).map(|record| record.view.started_at_unix_ms).unwrap_or_else(now_unix_ms);
             (state.retry, started)
         };
-        if !policy.enabled {
+        let patient = limit.quota && self.waits_out_limits(job_id);
+        // Whether the policy alone would have stopped here: the wait then
+        // lasts only while the orchestrator stays on autopilot.
+        let beyond_policy = !policy.enabled || attempt > policy.max_attempts || plan_wait(&policy, attempt, limit, started, now_unix_ms(), false).is_err();
+        if !policy.enabled && !patient {
             return Err(Stop::GiveUp(format!("{}; waiting and retrying is turned off", limit.reason)));
         }
-        if attempt > policy.max_attempts {
+        if attempt > policy.max_attempts && !patient {
             return Err(Stop::GiveUp(format!("{}; gave up after {} retries", limit.reason, policy.max_attempts)));
         }
-        let retry_at = plan_wait(&policy, attempt, limit, started, now_unix_ms()).map_err(Stop::GiveUp)?;
+        let retry_at = plan_wait(&policy, attempt, limit, started, now_unix_ms(), patient).map_err(Stop::GiveUp)?;
         self.update(job_id, |record| {
             if record.view.status == JobStatus::Cancelled {
                 return;
@@ -1040,6 +1053,9 @@ impl Delegation {
             };
             if status == JobStatus::Cancelled {
                 return Err(Stop::Cancelled);
+            }
+            if beyond_policy && !self.waits_out_limits(job_id) {
+                return Err(Stop::GiveUp(format!("{}; stopped waiting when autopilot was turned off", limit.reason)));
             }
             let now = now_unix_ms();
             if now >= due {
@@ -1073,6 +1089,25 @@ impl Delegation {
 
     pub fn set_retry_policy(&self, policy: RetryPolicy) {
         self.state().retry = policy;
+    }
+
+    /// Autopilot for one orchestrator's helpers: while on, a job stopped by a
+    /// usage limit waits until that provider resets and carries on, however
+    /// long that is. Turning it off ends the waits that only it allowed.
+    pub fn set_wait_out_limits(&self, orchestrator: &str, on: bool) {
+        // A waiting job reads this every second.
+        let mut state = self.state();
+        if on {
+            state.patient.insert(orchestrator.to_string());
+        } else {
+            state.patient.remove(orchestrator);
+        }
+    }
+
+    /// Whether this job's orchestrator is on autopilot.
+    fn waits_out_limits(&self, job_id: &str) -> bool {
+        let state = self.state();
+        state.jobs.get(job_id).is_some_and(|record| state.patient.contains(&record.view.orchestrator))
     }
 
     /// How long an idle worker stays open (tests shorten it).
@@ -1439,15 +1474,19 @@ fn image_outcome(output: Option<&serde_json::Value>) -> Option<ImageOutcome> {
         return None;
     }
     let resets = failure.get("resetsAt").and_then(serde_json::Value::as_u64).map(|seconds| seconds.saturating_mul(1000));
-    Some(ImageOutcome::Limited(Limit { reason: "Codex's image generation limit is spent".into(), resets_at_unix_ms: resets, capability: Some("image") }))
+    Some(ImageOutcome::Limited(Limit { reason: "Codex's image generation limit is spent".into(), resets_at_unix_ms: resets, capability: Some("image"), quota: true }))
 }
 
 /// When to try again: the provider's reset (with a minute's margin) when it
 /// names one within the policy's patience, else the policy's delay for this
 /// attempt. An error when the reset is further off than that, or the job has
 /// already waited as long as the policy allows.
-fn plan_wait(policy: &RetryPolicy, attempt: u32, limit: &Limit, started_unix_ms: u64, now_unix_ms: u64) -> Result<u64, String> {
-    let deadline = started_unix_ms.saturating_add(policy.max_wait_secs.saturating_mul(1000));
+///
+/// An orchestrator on autopilot (`patient`) waits out a usage limit for as
+/// long as the provider says, with no deadline.
+fn plan_wait(policy: &RetryPolicy, attempt: u32, limit: &Limit, started_unix_ms: u64, now_unix_ms: u64, patient: bool) -> Result<u64, String> {
+    let patient = patient && limit.quota;
+    let deadline = if patient { u64::MAX } else { started_unix_ms.saturating_add(policy.max_wait_secs.saturating_mul(1000)) };
     if now_unix_ms >= deadline {
         return Err(format!("{}; gave up after waiting {} min", limit.reason, policy.max_wait_secs / 60));
     }
