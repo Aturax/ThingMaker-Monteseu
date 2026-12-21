@@ -56,6 +56,20 @@ describe("accounts in Providers", () => {
     expect(useStore.getState().accounts.claude?.find((account) => account.id === "acct-1")?.active).toBe(true);
   });
 
+  it("says on the active account when usage is back, only while a window is spent", async () => {
+    const fetchedAtUnixMs = Date.now();
+    const spent = { usedPercent: 100, windowSeconds: 18_000, resetAfterSeconds: 2 * 3600 + 44 * 60 };
+    const fresh = { usedPercent: 30, windowSeconds: 604_800, resetAfterSeconds: 3 * 86_400 };
+    useStore.setState({ usage: { claude: { provider: "claude", primary: spent, secondary: fresh, limitReached: true, fetchedAtUnixMs } } } as never);
+    const { container } = render(<ProviderAccounts provider="claude" />);
+    const back = await screen.findByText(/^Usage back in 2h 44m, at /);
+    expect(back.classList.contains("chip-warn-text")).toBe(true);
+    expect(container.querySelector(".provider-account.on")?.contains(back)).toBe(true);
+    expect(container.querySelectorAll(".usage-back")).toHaveLength(1);
+    useStore.setState({ usage: { claude: { provider: "claude", primary: { ...spent, usedPercent: 40 }, secondary: fresh, limitReached: false, fetchedAtUnixMs } } } as never);
+    await waitFor(() => expect(screen.queryByText(/Usage back in/)).toBeNull());
+  });
+
   it("adds an account and starts its own sign-in", async () => {
     vi.mocked(api.accountAdd).mockResolvedValue({ id: "acct-2", provider: "claude", label: "Work 2", isDefault: false, active: false });
     vi.mocked(api.providerLoginStart).mockResolvedValue({ runId: "r1" });

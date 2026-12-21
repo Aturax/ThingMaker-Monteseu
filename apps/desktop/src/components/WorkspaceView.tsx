@@ -136,6 +136,11 @@ export function WorkspaceView({ workspaceId }: { workspaceId: string }) {
               <button className="context-item" onClick={act(() => void api.revealInFinder(root).catch(setError))} role="menuitem" type="button">
                 {t("Open folder")}
               </button>
+              {!IS_REMOTE && (
+                <button className="context-item" onClick={act(() => void api.openInTerminal(root).catch(setError))} role="menuitem" type="button">
+                  {t("Open in terminal")}
+                </button>
+              )}
               <button className="context-item" onClick={act(() => void navigator.clipboard?.writeText(root).catch(() => undefined))} role="menuitem" type="button">
                 {t("Copy path")}
               </button>

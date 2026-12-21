@@ -2267,6 +2267,7 @@ export const COMMANDS = {
   delegationWaitOutLimits: "delegation_wait_out_limits",
   workspacePick: "workspace_pick",
   revealInFinder: "reveal_in_finder",
+  openInTerminal: "open_in_terminal",
   replySuggest: "reply_suggest",
   voiceStatus: "voice_status",
   voicePermission: "voice_permission",

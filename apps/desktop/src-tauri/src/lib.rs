@@ -242,6 +242,7 @@ pub fn run() {
             commands::workspace::workspace_remove,
             commands::workspace::workspace_pick,
             commands::workspace::reveal_in_finder,
+            commands::workspace::open_in_terminal,
             commands::workspace::reveal_path,
             commands::workspace::quick_look,
             commands::wipe::workspace_wipe_sessions,

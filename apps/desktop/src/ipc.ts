@@ -544,6 +544,7 @@ export const api = {
   delegationWaitOutLimits: (handle: SessionHandle, on: boolean) => call<void>(COMMANDS.delegationWaitOutLimits, { request: { handle, on } }),
   workspacePick: () => call<string | null>(COMMANDS.workspacePick),
   revealInFinder: (path: string) => call<void>(COMMANDS.revealInFinder, { path }),
+  openInTerminal: (path: string) => call<void>(COMMANDS.openInTerminal, { path }),
   revealPath: (path: string) => call<void>(COMMANDS.revealPath, { path }),
   quickLook: (path: string) => call<void>(COMMANDS.quickLook, { path }),
   remoteStatus: () => call<RemoteStatus>(COMMANDS.remoteStatus),
