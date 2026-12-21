@@ -276,7 +276,7 @@ function SessionRow({
 
 /** Right-click (or the ⋯ action) menu for one session row. */
 /** A project's right-click menu. */
-function ProjectMenu({ workspaceId, at, trigger, onClose, onWipe, onRemove, onRenameFolder, onMoveUp, onMoveDown, newestFirst, togglePlacement }: {
+function ProjectMenu({ workspaceId, at, trigger, onClose, onWipe, onRemove, onRenameFolder, onMoveUp, onMoveDown, newestFirst, togglePlacement, archivedCount }: {
   workspaceId: string;
   at: { x: number; y: number };
   trigger: HTMLButtonElement | null;
@@ -288,9 +288,12 @@ function ProjectMenu({ workspaceId, at, trigger, onClose, onWipe, onRemove, onRe
   onMoveDown: (() => void) | undefined;
   newestFirst: boolean;
   togglePlacement: () => void;
+  archivedCount: number;
 }) {
   const root = useStore((s) => s.workspaces.find((workspace) => workspace.id === workspaceId)?.canonicalRoot);
   const setError = useStore((s) => s.setError);
+  const archivedShown = useStore((s) => s.expandedArchives[workspaceId] ?? false);
+  const toggleArchiveList = useStore((s) => s.toggleArchiveList);
   const menu = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const element = menu.current;
@@ -335,9 +338,24 @@ function ProjectMenu({ workspaceId, at, trigger, onClose, onWipe, onRemove, onRe
       <button aria-checked={newestFirst} className="context-item" onClick={act(togglePlacement)} role="menuitemcheckbox" type="button">
         {newestFirst && "✓ "}{t("New sessions at the top")}
       </button>
+      <button
+        className="context-item"
+        disabled={archivedCount === 0 && !archivedShown}
+        onClick={act(() => toggleArchiveList(workspaceId))}
+        role="menuitem"
+        title={archivedCount === 0 ? t("No archived sessions") : undefined}
+        type="button"
+      >
+        {archivedShown ? t("Hide archived") : archivedCount > 0 ? t("Show archived ({count})", { count: archivedCount }) : t("Show archived")}
+      </button>
       {root && (
         <button className="context-item" onClick={act(() => void api.revealInFinder(root).catch(setError))} role="menuitem" type="button">
           {t("Open folder")}
+        </button>
+      )}
+      {root && !IS_REMOTE && (
+        <button className="context-item" onClick={act(() => void api.openInTerminal(root).catch(setError))} role="menuitem" type="button">
+          {t("Open in terminal")}
         </button>
       )}
       <button className="context-item" onClick={act(onRenameFolder)} role="menuitem" title={t("Rename the folder on disk; sessions and settings follow it")} type="button">
@@ -667,7 +685,6 @@ export function Sidebar() {
   const addWorkspaceByPicker = useStore((s) => s.addWorkspaceByPicker);
   const records = useStore((s) => s.records);
   const expandedArchives = useStore((s) => s.expandedArchives);
-  const toggleArchiveList = useStore((s) => s.toggleArchiveList);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   const setView = useStore((s) => s.setView);
   const loadProviders = useStore((s) => s.loadProviders);
@@ -1142,16 +1159,14 @@ export function Sidebar() {
                   {unpinned.length === 0 && pinnedRows.length === 0 && archivedRows.length === 0 && (
                     <li className="small muted sidebar-note">{trusted ? t("No sessions yet.") : t("Select the workspace to open it.")}</li>
                   )}
+                  {unpinned.length === 0 && pinnedRows.length === 0 && archivedRows.length > 0 && !archiveExpanded && (
+                    <li className="small muted sidebar-note">
+                      {archivedRows.length === 1 ? t("Its only session is archived.") : t("All {count} sessions are archived.", { count: archivedRows.length })}
+                    </li>
+                  )}
                   {unpinned.length === 0 && pinnedRows.length > 0 && (
                     <li className="small muted sidebar-note">
                       {pinnedRows.length === 1 ? t("Its only session is pinned above.") : t("All {count} sessions are pinned above.", { count: pinnedRows.length })}
-                    </li>
-                  )}
-                  {archivedRows.length > 0 && (
-                    <li>
-                      <button className="disclosure" aria-expanded={archiveExpanded} onClick={() => toggleArchiveList(workspace.id)} type="button">
-                        <IconChevron open={archiveExpanded} size={12} /> {t("Archived ({count})", { count: archivedRows.length })}
-                      </button>
                     </li>
                   )}
                   {archiveExpanded &&
@@ -1249,6 +1264,7 @@ export function Sidebar() {
 
       {projectMenu && projectMenuIndex >= 0 && (
         <ProjectMenu
+          archivedCount={projectGroups[projectMenuIndex]?.archivedRows.length ?? 0}
           at={projectMenu.at}
           newestFirst={newestFirstByProject[projectMenu.id] ?? newestFirstByDefault}
           togglePlacement={() => {

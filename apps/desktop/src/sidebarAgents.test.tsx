@@ -22,6 +22,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: async () => () => undefined }) }));
 
+import { invoke } from "@tauri-apps/api/core";
 import { Sidebar } from "./components/Sidebar";
 import { useStore } from "./store";
 import type { SessionRecord, WorkspaceRecord } from "@thingmaker/contracts";
@@ -106,7 +107,7 @@ describe("the session list comes from the desktop's own records", () => {
     expect(screen.queryByText("New Session…")).toBeNull();
   });
 
-  it("toggles archived sessions independently for each project", () => {
+  it("hides archived sessions until the folder menu shows them, for each project on its own", () => {
     const first = record({ agentSessionId: "first", autoTitle: "First archive", archiveState: "archived" });
     const second = record({ agentSessionId: "second", workspaceId: "w2", autoTitle: "Second archive", archiveState: "archived" });
     seed([first]);
@@ -115,16 +116,31 @@ describe("the session list comes from the desktop's own records", () => {
       records: { w1: [first], w2: [second] },
     });
     render(<Sidebar />);
-    const [a, b] = screen.getAllByRole("button", { name: "Archived (1)" });
-    fireEvent.click(a!);
+    const toggle = (project: string, name: RegExp) => {
+      fireEvent.contextMenu(screen.getByText(project));
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+    };
+    expect(screen.queryByRole("button", { name: /Archived/ })).toBeNull();
+    expect(screen.queryByText("First archive")).toBeNull();
+    expect(screen.getAllByText("Its only session is archived.")).toHaveLength(2);
+    toggle("P3", /^Show archived \(1\)$/);
     expect(screen.getByText("First archive")).toBeTruthy();
     expect(screen.queryByText("Second archive")).toBeNull();
-    fireEvent.click(b!);
+    toggle("P4", /^Show archived \(1\)$/);
     expect(screen.getByText("First archive")).toBeTruthy();
     expect(screen.getByText("Second archive")).toBeTruthy();
-    fireEvent.click(a!);
+    toggle("P3", /^Hide archived$/);
     expect(screen.queryByText("First archive")).toBeNull();
     expect(screen.getByText("Second archive")).toBeTruthy();
+  });
+
+  it("opens a terminal in the project folder from its menu", async () => {
+    seed([record({ agentSessionId: "one", autoTitle: "One" })]);
+    render(<Sidebar />);
+    fireEvent.contextMenu(screen.getByText("P3"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in terminal" }));
+    await act(async () => undefined);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("open_in_terminal", { path: workspace.canonicalRoot });
   });
 
   it("leaves a tombstoned row out", () => {
