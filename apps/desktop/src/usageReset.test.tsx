@@ -110,6 +110,26 @@ describe("continue after usage reset", () => {
     expect(useStore.getState().usageResume.s1).toBeUndefined();
   });
 
+  it("waits for the turn that hit the limit to finish, rather than cancelling", async () => {
+    // The limit is reported while its turn is still finishing.
+    act(() => setProjection((p) => { p.foreground = "running"; }));
+    act(() => useStore.getState().setUsageResume("s1", true));
+    expect(useStore.getState().usageResume.s1?.armed).toBe(true);
+    act(() => setProjection((p) => { p.foreground = "failed"; }));
+    expect(useStore.getState().usageResume.s1?.armed).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(RESET + RESET_MARGIN_MS - NOW + 1_000); });
+    expect(submits()).toHaveLength(1);
+  });
+
+  it("still cancels when another turn starts while it waits", async () => {
+    act(() => setProjection((p) => { p.foreground = "running"; }));
+    act(() => useStore.getState().setUsageResume("s1", true));
+    act(() => setProjection((p) => { p.foregroundStarts = 2; }));
+    expect(useStore.getState().usageResume.s1).toBeUndefined();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3 * 60 * MINUTE); });
+    expect(submits()).toHaveLength(0);
+  });
+
   it("turning it off cancels it", async () => {
     act(() => useStore.getState().setUsageResume("s1", true));
     await act(async () => { await vi.advanceTimersByTimeAsync(30 * MINUTE); });

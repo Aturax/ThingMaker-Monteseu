@@ -543,8 +543,11 @@ export const api = {
   delegationJobRetry: (handle: SessionHandle, jobId: string) => call<JobView>(COMMANDS.delegationJobRetry, { request: { handle, jobId } }),
   delegationRetryPolicyGet: () => call<JobRetryPolicy>(COMMANDS.delegationRetryPolicyGet),
   delegationRetryPolicySet: (policy: JobRetryPolicy) => call<JobRetryPolicy>(COMMANDS.delegationRetryPolicySet, { policy }),
+  /** Autopilot for a session's helpers: their jobs wait out usage limits. */
+  delegationWaitOutLimits: (handle: SessionHandle, on: boolean) => call<void>(COMMANDS.delegationWaitOutLimits, { request: { handle, on } }),
   workspacePick: () => call<string | null>(COMMANDS.workspacePick),
   revealInFinder: (path: string) => call<void>(COMMANDS.revealInFinder, { path }),
+  openInTerminal: (path: string) => call<void>(COMMANDS.openInTerminal, { path }),
   revealPath: (path: string) => call<void>(COMMANDS.revealPath, { path }),
   quickLook: (path: string) => call<void>(COMMANDS.quickLook, { path }),
   remoteStatus: () => call<RemoteStatus>(COMMANDS.remoteStatus),

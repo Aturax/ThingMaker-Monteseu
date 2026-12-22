@@ -284,7 +284,12 @@ pub fn execution_profiles() -> Vec<ProfileInfo> {
 /// workspace Code knows are opened; anything else is refused.
 #[tauri::command]
 pub fn reveal_in_finder(path: String, state: State<'_, AppState>) -> CommandResult<()> {
-    let resolved = std::fs::canonicalize(&path).map_err(|error| DesktopError::io(format!("{path}: {error}")))?;
+    show_in_file_manager(&inside_workspace(&path, &state)?)
+}
+
+/// A path resolved and required to lie inside a workspace ThingMaker knows.
+fn inside_workspace(path: &str, state: &AppState) -> CommandResult<std::path::PathBuf> {
+    let resolved = std::fs::canonicalize(path).map_err(|error| DesktopError::io(format!("{path}: {error}")))?;
     let known = state
         .with_storage(|storage| storage.workspace_list())
         .map_err(storage_error)?
@@ -293,7 +298,35 @@ pub fn reveal_in_finder(path: String, state: State<'_, AppState>) -> CommandResu
     if !known {
         return Err(DesktopError::untrusted("only folders inside a workspace are opened"));
     }
-    show_in_file_manager(&resolved)
+    Ok(resolved)
+}
+
+/// Opens the system terminal in a workspace folder: Terminal on macOS,
+/// Windows Terminal (else a Command Prompt) on Windows, the desktop's
+/// default terminal on Linux. Only folders inside a known workspace open.
+#[tauri::command]
+pub fn open_in_terminal(path: String, state: State<'_, AppState>) -> CommandResult<()> {
+    let folder = inside_workspace(&path, &state)?;
+    if !folder.is_dir() {
+        return Err(DesktopError::unsupported("only folders open in a terminal"));
+    }
+    let spawned = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg("-a").arg("Terminal").arg(&folder).spawn()
+    } else if cfg!(windows) {
+        std::process::Command::new("wt.exe")
+            .arg("-d")
+            .arg(&folder)
+            .spawn()
+            .or_else(|_| {
+                std::process::Command::new("cmd.exe")
+                    .args(["/C", "start", "", "cmd.exe", "/K"])
+                    .current_dir(&folder)
+                    .spawn()
+            })
+    } else {
+        std::process::Command::new("x-terminal-emulator").current_dir(&folder).spawn()
+    };
+    spawned.map(|_| ()).map_err(|error| DesktopError::io(format!("could not open a terminal: {error}")))
 }
 
 /// `~` and `~/…` name the home folder, the way agents write paths in prose.

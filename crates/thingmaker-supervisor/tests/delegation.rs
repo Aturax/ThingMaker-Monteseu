@@ -379,6 +379,70 @@ async fn quota_fallback_rotates_only_when_the_refused_turn_did_no_work() {
     }
 }
 
+/// Waits for a job to be parked on a limit.
+async fn parked_job(delegation: &Delegation, id: &str) -> JobView {
+    for _ in 0..200 {
+        let job = delegation.jobs("lead").into_iter().find(|job| job.id == id).unwrap();
+        if job.status == JobStatus::Waiting || job.finished_at_unix_ms.is_some() {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the job neither waited nor ended");
+}
+
+#[tokio::test]
+async fn quota_fallback_on_autopilot_tries_the_accounts_first_and_then_waits_for_any_of_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut launcher = fallback_launcher();
+    launcher.primary_flags.push("--limit".into());
+    let launcher = Arc::new(launcher);
+    let delegation = Delegation::new(launcher.clone(), |_| {});
+    delegation.set_retry_policy(RetryPolicy { enabled: false, ..RetryPolicy::default() });
+    let mut team = fallback_team(Provider::Claude, "sonnet");
+    team.workers[0].account_id = Some("other".into());
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), team);
+    delegation.set_wait_out_limits("lead", true);
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    delegation.with_quotas(|book| {
+        for id in ["other", "backup"] {
+            book.record_refusal(&AccountKey::new(Provider::Claude, id), Some("sonnet"), "quota".into(), Some(now + 3_600_000), now).unwrap();
+        }
+    });
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let parked = parked_job(&delegation, &job.id).await;
+    assert_eq!(parked.status, JobStatus::Waiting, "{parked:?}");
+    assert_eq!(launcher.launched.lock().unwrap().iter().map(|spec| spec.account.id.clone()).collect::<Vec<_>>(), ["default"], "the free account was tried before waiting");
+    // The account it began on is back: it counts again after the wait.
+    delegation.with_quotas(|book| book.reset_cooldowns(thingmaker_supervisor::delegation::combo::CooldownScope { provider: Some(Provider::Claude), account_id: Some("other".into()), ..Default::default() }, thingmaker_supervisor::delegation::jobs::now_unix_ms()).unwrap());
+    delegation.retry_now("lead", &job.id).unwrap();
+    let job = finished_job(&delegation, &job.id).await;
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    assert_eq!(launcher.launched.lock().unwrap().last().unwrap().account.id, "other");
+    delegation.release("lead").await;
+}
+
+#[tokio::test]
+async fn quota_fallback_on_autopilot_keeps_a_worker_that_had_begun_and_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut launcher = fallback_launcher();
+    launcher.primary_flags.push("--tool-then-limit".into());
+    let launcher = Arc::new(launcher);
+    let delegation = Delegation::new(launcher.clone(), |_| {});
+    delegation.set_retry_policy(RetryPolicy { enabled: false, ..RetryPolicy::default() });
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), fallback_team(Provider::Claude, "sonnet"));
+    delegation.set_wait_out_limits("lead", true);
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let parked = parked_job(&delegation, &job.id).await;
+    assert_eq!(parked.status, JobStatus::Waiting, "{parked:?}");
+    assert!(parked.fallback.is_none());
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1, "work that may have been done is not sent to another account");
+    delegation.set_wait_out_limits("lead", false);
+    let job = finished_job(&delegation, &job.id).await;
+    assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+    delegation.release("lead").await;
+}
+
 #[tokio::test]
 async fn quota_fallback_off_keeps_the_existing_reroute_to_another_worker() {
     let (delegation, launcher, _) = service(&["--limit"]).expect("Python for the mock ACP peers");
@@ -476,7 +540,8 @@ async fn an_orchestrator_delegates_over_mcp_and_awaits_the_report() {
 
     let workers = client.call("list_workers", json!({}));
     assert_eq!(workers["structuredContent"]["workers"][0]["name"], "luna");
-    assert_eq!(workers["structuredContent"]["workers"][0]["availability"], "available");
+    // The mock host reads no quota, and that is said rather than guessed.
+    assert!(workers["structuredContent"]["workers"][0]["availability"].as_str().unwrap().starts_with("quota unknown"), "{workers}");
 
     // By capability: only luna makes images.
     let started = client.call("delegate", json!({"task": "Draw the icon into assets/icon.png", "capability": "image", "files": ["assets/"]}));
@@ -738,6 +803,52 @@ async fn past_the_last_retry_the_job_fails_and_keeps_what_the_worker_said() {
         Ok(view) => assert_eq!(view.status, JobStatus::Waiting, "{view:?}"),
         Err(error) => panic!("expected a queued job, got {error}"),
     }
+    delegation.release("cx-o").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_autopilot_a_helper_waits_out_a_limit_the_policy_would_give_up_on() {
+    let Some((delegation, launcher, _)) = service(&["--image-limit-once"]) else { return };
+    // No retries at all: without autopilot this job would fail at the limit.
+    delegation.set_retry_policy(RetryPolicy { max_attempts: 0, ..quick_retries() });
+    let dir = tempfile::tempdir().unwrap();
+    delegation.register("cx-o", Provider::Claude, dir.path().to_path_buf(), team());
+    delegation.set_wait_out_limits("cx-o", true);
+    let job = delegation.delegate("cx-o", image_task()).unwrap();
+    let done = delegation.await_jobs("cx-o", std::slice::from_ref(&job.id), Duration::from_secs(30), false).await.unwrap();
+    assert_eq!(done[0].status, JobStatus::Succeeded, "{:?}", done[0]);
+    assert_eq!(done[0].attempts, 1);
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1, "the same helper carried on");
+    delegation.release("cx-o").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_autopilot_off_ends_a_wait_only_it_allowed() {
+    let Some((delegation, launcher, _)) = service(&[]) else { return };
+    // The reset is further off than the policy waits.
+    delegation.set_retry_policy(RetryPolicy { max_wait_secs: 1, ..quick_retries() });
+    let dir = tempfile::tempdir().unwrap();
+    delegation.register("cx-o", Provider::Claude, dir.path().to_path_buf(), team());
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    delegation.note_account_quota(AccountKey::new(Provider::Codex, "default"), thingmaker_supervisor::agents::events::QuotaSnapshot {
+        provider: Provider::Codex,
+        status: thingmaker_supervisor::agents::events::QuotaStatus::Rejected,
+        windows: vec![thingmaker_supervisor::agents::events::QuotaWindow { kind: "primary".into(), used_percent: Some(100.0), window_minutes: Some(300), resets_at: Some(now / 1000 + 3600) }],
+        plan: None,
+        observed_at_unix_ms: now,
+    });
+    assert!(delegation.delegate("cx-o", image_task()).is_err(), "without autopilot the wait is refused up front");
+    delegation.set_wait_out_limits("cx-o", true);
+    let job = delegation.delegate("cx-o", image_task()).unwrap();
+    assert_eq!(job.status, JobStatus::Waiting, "{job:?}");
+    assert!(job.retry_at_unix_ms.unwrap() >= now + 3_600_000, "it waits for the reset itself");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(delegation.jobs("cx-o")[0].status, JobStatus::Waiting, "still waiting past the policy's patience");
+    delegation.set_wait_out_limits("cx-o", false);
+    let done = delegation.await_jobs("cx-o", std::slice::from_ref(&job.id), Duration::from_secs(10), false).await.unwrap();
+    assert_eq!(done[0].status, JobStatus::Failed, "{:?}", done[0]);
+    assert!(done[0].error.as_deref().unwrap().contains("autopilot was turned off"), "{:?}", done[0].error);
+    assert!(launcher.launched.lock().unwrap().is_empty());
     delegation.release("cx-o").await;
 }
 

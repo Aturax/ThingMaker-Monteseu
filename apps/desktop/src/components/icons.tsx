@@ -80,6 +80,24 @@ export const IconAt = (p: IconProps) => (
     <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94" />
   </Svg>
 );
+/** Autopilot off: a rocket on its launch pad. */
+export const IconRocket = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 2.5c3 2.6 4.5 6 4.5 10l-1.8 3h-5.4l-1.8-3c0-4 1.5-7.4 4.5-10z" />
+    <circle cx="12" cy="9" r="1.8" />
+    <path d="M7.6 12.5 5 15.2v3l3-1.6M16.4 12.5l2.6 2.7v3l-3-1.6" />
+    <path d="M8.5 21h7" />
+  </Svg>
+);
+/** Autopilot on: the same rocket with its engine lit, off the pad. */
+export const IconRocketLit = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 2.5c3 2.6 4.5 6 4.5 10l-1.8 3h-5.4l-1.8-3c0-4 1.5-7.4 4.5-10z" />
+    <circle cx="12" cy="9" r="1.8" />
+    <path d="M7.6 12.5 5 15.2v3l3-1.6M16.4 12.5l2.6 2.7v3l-3-1.6" />
+    <path d="M10.3 17.5 12 21.8l1.7-4.3" />
+  </Svg>
+);
 export const IconSquare = (p: IconProps) => (
   <Svg {...p}>
     <rect height="12" rx="2" width="12" x="6" y="6" />

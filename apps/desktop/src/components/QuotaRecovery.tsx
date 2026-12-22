@@ -5,6 +5,7 @@ import { IS_REMOTE } from "../remote/mode";
 import { t } from "../i18n";
 import { accountName } from "./ProviderAccounts";
 import { quotaResetAt, resetCountdown } from "../usageReset";
+import { ErrorText } from "./ErrorText";
 
 /** An explicit escape from an exhausted subscription, scoped to this session. */
 export function QuotaRecovery({ sessionId }: { sessionId: string }) {
@@ -104,7 +105,7 @@ export function QuotaRecovery({ sessionId }: { sessionId: string }) {
           </p>
         </div>
       )}
-      {resume?.problem && !resume.armed && <p className="small" role="alert">{resume.problem}</p>}
+      {resume?.problem && !resume.armed && <p className="small" role="alert"><ErrorText message={resume.problem} /></p>}
       <button aria-expanded={open} className="button button-small" disabled={working} onClick={() => setOpen(!open)} type="button">
         {t("Continue with another account or provider")}
       </button>
@@ -123,7 +124,7 @@ export function QuotaRecovery({ sessionId }: { sessionId: string }) {
           <button className="button button-primary button-small" disabled={!target || working || active} onClick={() => void choose()} type="button">
             {working ? t("Preparing continuation…") : t("Prepare continuation")}
           </button>
-          {problem && <p className="small" role="alert">{problem}</p>}
+          {problem && <p className="small" role="alert"><ErrorText message={problem} /></p>}
         </div>
       )}
     </section>

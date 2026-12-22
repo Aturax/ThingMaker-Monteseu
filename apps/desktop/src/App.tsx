@@ -4,6 +4,9 @@ import { usePublishAccountQuotas } from "./remote/accountQuotaShare";
 import { ConnectionBanner } from "./remote/ConnectionBanner";
 import { useStore } from "./store";
 import { startUsageResume } from "./usageReset";
+import { startAutopilot } from "./autopilot";
+import { api } from "./ipc";
+import { ErrorBanner } from "./components/ErrorBanner";
 import { TopBar } from "./components/TopBar";
 import { Sidebar } from "./components/Sidebar";
 import { WorkspaceView } from "./components/WorkspaceView";
@@ -91,26 +94,8 @@ function WelcomeCard() {
   );
 }
 
-/** What an error says about trying again, in words. */
-function retryLabel(retry: string): string {
-  switch (retry) {
-    case "never":
-      return t("trying again will not help");
-    case "read_only":
-      return t("safe to try again");
-    case "after_reconcile":
-      return t("try again once reconnected");
-    case "user_action":
-      return t("check before trying again");
-    default:
-      return retry;
-  }
-}
-
 export function App() {
   const bootstrap = useStore((s) => s.bootstrap);
-  const error = useStore((s) => s.error);
-  const clearError = useStore((s) => s.clearError);
   const busy = useStore((s) => s.busy);
   const view = useStore((s) => s.view);
   const announcement = useStore((s) => s.announcement);
@@ -129,10 +114,12 @@ export function App() {
   }, [bootstrap]);
   // The desktop widget and a paired phone follow the crew from here.
   useCrewPublisher(!IS_REMOTE);
-  usePublishAccountQuotas();
-  // "Continue after usage reset" is timed here, for every session, whatever
-  // panel is open. The phone leaves it to the computer.
-  useEffect(() => (IS_REMOTE ? undefined : startUsageResume(useStore)), []);
+  usePublishAccountQuotas();
+  // "Continue after usage reset" is timed here, for every session, whatever
+  // panel is open. The phone leaves it to the computer.
+  useEffect(() => (IS_REMOTE ? undefined : startUsageResume(useStore)), []);
+  // Autopilot ticks new limit cards and keeps helpers waiting limits out.
+  useEffect(() => (IS_REMOTE ? undefined : startAutopilot(useStore, api.delegationWaitOutLimits)), []);
 
   // On the phone, a crew widget on the home screen opens the app on a
   // session (CrewWidgets.kt), or on Home. The session may not have arrived
@@ -220,15 +207,7 @@ export function App() {
               <ZoomIndicator />
             </div>
           )}
-          {error && (
-            <div className="banner banner-error" role="alert">
-              <strong>{error.code}</strong> {error.message}
-              <span className="muted"> ({retryLabel(error.retry)})</span>{" "}
-              <button className="link" onClick={clearError} type="button">
-                {t("dismiss")}
-              </button>
-            </div>
-          )}
+          <ErrorBanner />
           {busy && (
             <div className="banner banner-busy" role="status">
               {busy}…

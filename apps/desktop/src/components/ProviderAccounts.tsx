@@ -9,6 +9,7 @@ import { type AccountView, type Provider } from "@thingmaker/contracts";
 import { api } from "../ipc";
 import { useStore } from "../store";
 import { t } from "../i18n";
+import { UsageBack } from "./UsageBack";
 
 /** What an account is called: its name, else (the default) "Main account". */
 export function accountName(account: AccountView): string {
@@ -78,6 +79,7 @@ export function ProviderAccounts({ provider }: { provider: Provider }) {
                     <span className="small muted" title={account.auth?.problem ?? undefined}>
                       {signedIn ? [account.auth?.account, account.auth?.plan].filter(Boolean).join(" · ") || t("Signed in") : account.auth?.problem ? t("Could not be asked") : t("Not signed in")}
                     </span>
+                    {account.active && signedIn && <UsageBack provider={provider} />}
                     {account.conflicts?.map((file) => <span className="small" key={file}>{t("Kept the main settings. Your other copy is at {file}.", { file })}</span>)}
                   </span>
                 )}
