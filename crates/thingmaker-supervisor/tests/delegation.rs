@@ -234,7 +234,8 @@ async fn an_orchestrator_delegates_over_mcp_and_awaits_the_report() {
 
     let workers = client.call("list_workers", json!({}));
     assert_eq!(workers["structuredContent"]["workers"][0]["name"], "luna");
-    assert_eq!(workers["structuredContent"]["workers"][0]["availability"], "available");
+    // The mock host reads no quota, and that is said rather than guessed.
+    assert!(workers["structuredContent"]["workers"][0]["availability"].as_str().unwrap().starts_with("quota unknown"), "{workers}");
 
     // By capability: only luna makes images.
     let started = client.call("delegate", json!({"task": "Draw the icon into assets/icon.png", "capability": "image", "files": ["assets/"]}));
@@ -496,6 +497,52 @@ async fn past_the_last_retry_the_job_fails_and_keeps_what_the_worker_said() {
         Ok(view) => assert_eq!(view.status, JobStatus::Waiting, "{view:?}"),
         Err(error) => panic!("expected a queued job, got {error}"),
     }
+    delegation.release("cx-o").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_autopilot_a_helper_waits_out_a_limit_the_policy_would_give_up_on() {
+    let Some((delegation, launcher, _)) = service(&["--image-limit-once"]) else { return };
+    // No retries at all: without autopilot this job would fail at the limit.
+    delegation.set_retry_policy(RetryPolicy { max_attempts: 0, ..quick_retries() });
+    let dir = tempfile::tempdir().unwrap();
+    delegation.register("cx-o", Provider::Claude, dir.path().to_path_buf(), team());
+    delegation.set_wait_out_limits("cx-o", true);
+    let job = delegation.delegate("cx-o", image_task()).unwrap();
+    let done = delegation.await_jobs("cx-o", std::slice::from_ref(&job.id), Duration::from_secs(30), false).await.unwrap();
+    assert_eq!(done[0].status, JobStatus::Succeeded, "{:?}", done[0]);
+    assert_eq!(done[0].attempts, 1);
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1, "the same helper carried on");
+    delegation.release("cx-o").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_autopilot_off_ends_a_wait_only_it_allowed() {
+    let Some((delegation, launcher, _)) = service(&[]) else { return };
+    // The reset is further off than the policy waits.
+    delegation.set_retry_policy(RetryPolicy { max_wait_secs: 1, ..quick_retries() });
+    let dir = tempfile::tempdir().unwrap();
+    delegation.register("cx-o", Provider::Claude, dir.path().to_path_buf(), team());
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    delegation.note_account_quota(AccountKey::new(Provider::Codex, "default"), thingmaker_supervisor::agents::events::QuotaSnapshot {
+        provider: Provider::Codex,
+        status: thingmaker_supervisor::agents::events::QuotaStatus::Rejected,
+        windows: vec![thingmaker_supervisor::agents::events::QuotaWindow { kind: "primary".into(), used_percent: Some(100.0), window_minutes: Some(300), resets_at: Some(now / 1000 + 3600) }],
+        plan: None,
+        observed_at_unix_ms: now,
+    });
+    assert!(delegation.delegate("cx-o", image_task()).is_err(), "without autopilot the wait is refused up front");
+    delegation.set_wait_out_limits("cx-o", true);
+    let job = delegation.delegate("cx-o", image_task()).unwrap();
+    assert_eq!(job.status, JobStatus::Waiting, "{job:?}");
+    assert!(job.retry_at_unix_ms.unwrap() >= now + 3_600_000, "it waits for the reset itself");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(delegation.jobs("cx-o")[0].status, JobStatus::Waiting, "still waiting past the policy's patience");
+    delegation.set_wait_out_limits("cx-o", false);
+    let done = delegation.await_jobs("cx-o", std::slice::from_ref(&job.id), Duration::from_secs(10), false).await.unwrap();
+    assert_eq!(done[0].status, JobStatus::Failed, "{:?}", done[0]);
+    assert!(done[0].error.as_deref().unwrap().contains("autopilot was turned off"), "{:?}", done[0].error);
+    assert!(launcher.launched.lock().unwrap().is_empty());
     delegation.release("cx-o").await;
 }
 

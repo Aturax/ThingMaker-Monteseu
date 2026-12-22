@@ -20,8 +20,8 @@ import { LocalModelsCard } from "./LocalModelsCard";
 import { IS_REMOTE } from "../remote/mode";
 import { ProviderAccounts } from "./ProviderAccounts";
 import { TerminalPane } from "./TerminalPane";
-import { UsageMeter, resetTime, untilText } from "./UsageMeter";
-import { windowName } from "./UsageLine";
+import { UsageMeter } from "./UsageMeter";
+import { UsageBack } from "./UsageBack";
 import { IconDots, IconRefresh } from "./icons";
 
 /** What a provider signs in with, for someone who has not yet. */
@@ -66,6 +66,7 @@ function Help({ open, onToggle, label }: { open: boolean; onToggle: () => void; 
 
 function Meters({ provider }: { provider: Provider }) {
   const usage = useStore((s) => s.usage[provider]);
+  const hasAccountCards = useStore((s) => ACCOUNT_PROVIDERS.includes(provider) && (s.accounts[provider]?.length ?? 0) > 1);
   if (!usage) return null;
   const windows = (usage.windows ?? [usage.primary, usage.secondary]).filter((window): window is NonNullable<typeof window> => !!window);
   return (
@@ -74,37 +75,8 @@ function Meters({ provider }: { provider: Provider }) {
         <UsageMeter key={index} usage={window} fetchedAtUnixMs={usage.fetchedAtUnixMs} />
       ))}
       {usage.limitReached && <span className="chip-warn-text">{t("limit reached")}</span>}
-    </>
-  );
-}
-
-/**
- * The windows that are used up, and when each refills: shown in a provider's
- * details so a spent account says when it can work again.
- */
-function SpentWindows({ provider }: { provider: Provider }) {
-  const usage = useStore((s) => s.usage[provider]);
-  if (!usage) return null;
-  const windows = (usage.windows ?? [usage.primary, usage.secondary]).filter((window): window is NonNullable<typeof window> => !!window);
-  const now = Date.now();
-  const spent = windows
-    .filter((window) => Math.round(window.usedPercent) >= 100)
-    .map((window) => ({ window, at: resetTime(window, usage.fetchedAtUnixMs) }))
-    .filter((entry): entry is { window: (typeof windows)[number]; at: number } => entry.at !== null && entry.at > now);
-  return (
-    <>
-      {spent.map(({ window, at }, index) => (
-        <Fragment key={index}>
-          <dt>{index === 0 ? t("Usage back in") : ""}</dt>
-          <dd>
-            {t("{when} · {window} window, at {time}", {
-              when: untilText(at - now),
-              window: window.label ?? windowName(window.windowSeconds),
-              time: new Date(at).toLocaleString(undefined, { weekday: at - now > 86_400_000 ? "short" : undefined, hour: "2-digit", minute: "2-digit" }),
-            })}
-          </dd>
-        </Fragment>
-      ))}
+      {/* With account cards below, the active card says when usage is back. */}
+      {!hasAccountCards && <UsageBack className="" provider={provider} />}
     </>
   );
 }
@@ -326,7 +298,6 @@ function ProviderRow({ info }: { info: ProviderInfo }) {
                   <dd>{auth.problem}</dd>
                 </>
               )}
-              <SpentWindows provider={provider} />
               {versionText && (
                 <>
                   <dt>{t("Version")}</dt>

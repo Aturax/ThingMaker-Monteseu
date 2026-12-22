@@ -15,5 +15,5 @@ export function sessionUsesActiveAccount(snapshot: Pick<Snapshot, "provider" | "
 /** Recognise explicit exhaustion, not generic throttling or transport errors. */
 export function isQuotaExhaustion(message: string | null | undefined): boolean {
   if (!message) return false;
-  return /usage[_ ]?limit[_ ]?exceeded|insufficient[_ ]quota|(?:quota|credits?|usage limit).{0,40}(?:exhausted|exceeded|reached|depleted|spent|used up)|(?:out of|exceeded|reached|hit your).{0,40}(?:quota|credits?|usage limit)|you(?:['’]ve| have) hit your limit/i.test(message);
+  return /usage[_ ]?limit[_ ]?exceeded|insufficient[_ ]quota|(?:quota|credits?|usage limit).{0,40}(?:exhausted|exceeded|reached|depleted|spent|used up)|(?:out of|exceeded|reached|hit your).{0,40}(?:quota|credits?|usage limit)|you(?:['’]ve| have) hit your (?![\w -]*\brate\b)[\w -]{0,24}limit/i.test(message);
 }

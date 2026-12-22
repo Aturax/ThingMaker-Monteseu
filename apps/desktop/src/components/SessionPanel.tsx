@@ -43,12 +43,13 @@ import { Markdown, type PathHandler } from "../markdown";
 import { copiesItself, forkPointAt, splitNestedReports } from "../fork";
 import { isLocalChat } from "../localModels";
 import { ContextRing } from "./ContextRing";
+import { AutopilotButton } from "./AutopilotButton";
 import { LocalBadge, PendingLocalResources } from "./LocalBadge";
 import { NestedBanner, NestedReportsCard, NestedReportsStrip } from "./NestedSessions";
 import type { Card } from "../projection";
 import { assignImages, keyOf, type ImageRef } from "../transcriptImages";
 import { detectTestRun, editedFilesIn, shellResultsOf } from "../toolSummary";
-import { CodeChangesCard, EditedFilesList, TestsCard } from "./ChangeCards";
+import { EditedFilesList, TestsCard } from "./ChangeCards";
 import { PlanBar, PlanCard, planText } from "./PlanChecklist";
 import { QueueStrip } from "./QueueStrip";
 import { ProviderMark } from "./ProviderMark";
@@ -454,7 +455,12 @@ function CardBody({ card, sessionId }: { card: Card; sessionId: string }) {
     case "diagnostic":
       return <div className="line line-diagnostic">{card.text}</div>;
     case "turn":
-      return <div className="line line-turn">{card.text}</div>;
+      return card.detail ? (
+        <details className="line line-turn line-details">
+          <summary>{card.text}</summary>
+          <pre className="text small">{card.detail}</pre>
+        </details>
+      ) : <div className="line line-turn">{card.text}</div>;
     case "compaction":
       return <div className="line line-turn">{card.text}</div>;
     default:
@@ -1033,8 +1039,6 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
   const sendKey = uiPrefs.enterSends ? "Enter" : "Shift+Enter";
   const hasInput = !!draft.trim() || attachments.length > 0 || mentions.length > 0;
   const canSend = !inFlightRequestId && !fileDrop.uploading && projection.attachment === "attached" && projection.process !== "exited";
-  // Only a submission that went wrong is worth a line under the prompt.
-  const lastSubmission = [...projection.submissions.entries()].filter(([, entry]) => entry.state === "rejected" || entry.state === "outcome_unknown").at(-1);
   const mediaOk = { image: projection.capabilities?.promptImage ?? false, audio: projection.capabilities?.promptAudio ?? false };
   const windowStart = Math.max(0, filteredCards.length - visible);
   hiddenAboveRef.current = windowStart;
@@ -1262,9 +1266,6 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
               </Fragment>
             ))}
             <PendingPrompt sessionId={sessionId} />
-            {/* What this session has changed on disk, at the end of the
-                reading order so it is the last thing before the composer. */}
-            {projection.cards.length > 0 && <CodeChangesCard refreshKey={projection.cards.length} sessionId={sessionId} workspaceId={session.workspaceId} />}
             {observedImages.length > 0 && (
               // Most of these already appear inline where the agent produced
               // them, so this catch-all stays folded: it is a backstop for
@@ -1428,6 +1429,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
             <IconPaperclip />
           </button>
           <ContextRing sessionId={sessionId} />
+          {!IS_REMOTE && !localChat && !isWorker && session.snapshot.provider !== "local" && <AutopilotButton sessionId={sessionId} />}
           <ConfigPickers configOptions={configOptions} disabled={projection.process === "exited" || busy !== null} sessionId={sessionId} />
           {!configOptions && <span className="chip small">{t("the account's default model")}</span>}
           {!localChat && !quick && <TeamChip disabled={projection.process === "exited"} sessionId={sessionId} />}
@@ -1470,19 +1472,6 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
             </button>
           )}
         </div>
-        </div>
-        <div className="row wrap composer-meta">
-          {lastSubmission && (
-            <span className="small muted">
-              {t("last submission {id}: {state}", { id: String(lastSubmission[0]).slice(0, 8), state: String(lastSubmission[1].state).replace("_", " ") })}
-              {lastSubmission[1].message ? ` (${lastSubmission[1].message})` : ""}
-            </span>
-          )}
-          {[...projection.steers.entries()].slice(-1).map(([id, state]) => (
-            <span className="small muted" key={id}>
-              {t("steer {id}: {state}", { id, state: state.replace("_", " ") })}
-            </span>
-          ))}
         </div>
         </>
         )}

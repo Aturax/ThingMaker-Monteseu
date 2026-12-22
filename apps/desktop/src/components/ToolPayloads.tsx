@@ -1,10 +1,14 @@
 import { useMemo } from "react";
 import type { ToolPatch } from "@thingmaker/contracts";
 import { t } from "../i18n";
-import { toolImages } from "../toolImages";
-import { BlockImage, imageSource } from "./InlineImage";
+import { toolImages, viewedPictures } from "../toolImages";
+import { BlockImage, imageSource, InlineImage } from "./InlineImage";
 
-/** Shared desktop/Android tool detail: encoded image blocks become pictures. */
+/**
+ * Shared desktop/Android tool detail: encoded image blocks become pictures,
+ * and a tool that viewed a picture without returning it (Codex's View image)
+ * shows the file it names under its input.
+ */
 export function ToolPayloads({ patch, workspaceId }: { patch: ToolPatch; workspaceId: string }) {
   const sections = useMemo(() => {
     const seen = new Set<string>();
@@ -21,13 +25,21 @@ export function ToolPayloads({ patch, workspaceId }: { patch: ToolPatch; workspa
         }) };
       });
   }, [patch.rawInput, patch.rawOutput, patch.content]);
-  return <>{sections.map(({ label, detail, images }) => (
+  // Only when the result brought no picture of its own, so a read that
+  // returns the image still shows it once.
+  const viewed = useMemo(() => (sections.some((section) => section.images.length > 0) ? [] : viewedPictures(patch)), [sections, patch]);
+  return <>{sections.map(({ label, detail, images }, index) => (
     <section className="tool-payload" key={label}>
       <h4>{label}</h4>
       <pre className="text">{JSON.stringify(detail, null, 2)}</pre>
-      <div className="tool-images">{images.map((image, index) => (
-        <BlockImage data={image.data} full={image.full} key={index} mimeType={image.mimeType} uri={image.uri} workspaceId={workspaceId} />
-      ))}</div>
+      <div className="tool-images">
+        {images.map((image, imageIndex) => (
+          <BlockImage data={image.data} full={image.full} key={imageIndex} mimeType={image.mimeType} uri={image.uri} workspaceId={workspaceId} />
+        ))}
+        {index === 0 && viewed.map((path) => (path.startsWith("/") || path.startsWith("~/")
+          ? <InlineImage key={path} local={path} relative={path.split("/").pop() ?? path} workspaceId={workspaceId} />
+          : <InlineImage key={path} relative={path.replace(/^\.\//, "")} workspaceId={workspaceId} />))}
+      </div>
     </section>
   ))}</>;
 }

@@ -1,30 +1,19 @@
 /**
  * Transcript cards that summarise work the session did (CTX/GIT surfaces).
  *
- * Both cards report facts from a source that is named on the card itself: the
- * code-changes card reads the review diff for the workspace, and the tests
- * card reads the tool call's own shell result. Neither is derived from the
- * model's prose, and a count is only shown when a runner printed one (with the
- * matched line available on hover), so nothing here can claim a result that
- * did not happen.
+ * Each reports facts from a source named on the card itself: the edited
+ * files come from the tool calls, and the tests card reads the tool call's
+ * own shell result. Neither is derived from the model's prose, and a count is
+ * only shown when a runner printed one (with the matched line available on
+ * hover), so nothing here can claim a result that did not happen.
+ *
+ * What a session changed on disk is not a transcript card: the diff is in the
+ * Changes view, reached from the session header and the Views menu.
  */
-import { useEffect, useState } from "react";
-import type { DiffReport } from "@thingmaker/contracts";
+import { useState } from "react";
 import { t } from "../i18n";
-import { api } from "../ipc";
-import { useStore } from "../store";
 import type { EditedFile, TestRun } from "../toolSummary";
-import { IconAlertCircle, IconCheckCircle, IconChevron, IconCode } from "./icons";
-
-function signedCounts(additions: number, deletions: number) {
-  return (
-    <>
-      {additions > 0 && <span className="diff-add">+{additions}</span>}
-      {deletions > 0 && <span className="diff-del">−{deletions}</span>}
-      {additions === 0 && deletions === 0 && <span className="muted">{t("no line changes")}</span>}
-    </>
-  );
-}
+import { IconAlertCircle, IconCheckCircle } from "./icons";
 
 const KIND_MARK: Record<string, string> = { added: "A", modified: "M", deleted: "D", renamed: "R", mode_changed: "T" };
 
@@ -61,101 +50,6 @@ function FilePath({ path, title }: { path: string; title?: string }) {
       {directory && <span className="file-dir">{directory}</span>}
       <span className="file-name">{name}</span>
     </span>
-  );
-}
-
-/** How many file rows to show before collapsing the tail into a count. */
-
-/**
- * Files the session's latest prompt has changed, against a snapshot of the
- * tree taken as that prompt was sent, with the real per-file line counts.
- * Before the first prompt there is no snapshot, and with nothing changed
- * there are no files, so the card stays away in both cases.
- */
-export function CodeChangesCard({ workspaceId, sessionId, refreshKey }: { workspaceId: string; sessionId: string; refreshKey: number }) {
-  const [report, setReport] = useState<DiffReport | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .reviewDiff(workspaceId, "turn", sessionId)
-      .then((response) => {
-        if (cancelled) return;
-        setReport(response.report);
-        setFailed(false);
-      })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [workspaceId, sessionId, refreshKey]);
-
-  // Nothing to say yet, nothing changed, or no review surface here: stay out
-  // of the transcript rather than showing an empty card.
-  if (failed || !report || report.files.length === 0) return null;
-
-  const additions = report.files.reduce((sum, file) => sum + file.additions, 0);
-  const deletions = report.files.reduce((sum, file) => sum + file.deletions, 0);
-
-  // Folded to its one line by default: the whole line opens it.
-  return (
-    <section className={`card work-card work-card-foldable ${expanded ? "work-card-open" : ""}`}>
-      <header className="work-head" onClick={() => setExpanded(!expanded)}>
-        <span className="work-glyph">
-          <IconCode size={14} />
-        </span>
-        <span className="work-title">{t("Code changes")}</span>
-        <span className="work-meta">
-          {report.files.length === 1 ? t("{n} file changed", { n: report.files.length }) : t("{n} files changed", { n: report.files.length })}
-        </span>
-        <span className="work-counts">{signedCounts(additions, deletions)}</span>
-        <button
-          className="button button-small"
-          onClick={(event) => {
-            event.stopPropagation();
-            useStore.setState({ sessionTab: "changes", changesFocus: "turn" });
-          }}
-          type="button"
-        >
-          {t("View diff")}
-        </button>
-        <button
-          aria-expanded={expanded}
-          aria-label={expanded ? t("Hide the changed files") : t("Show the changed files")}
-          className="icon-button icon-button-xs work-fold"
-          onClick={(event) => {
-            event.stopPropagation();
-            setExpanded(!expanded);
-          }}
-          type="button"
-        >
-          <IconChevron open={expanded} size={14} />
-        </button>
-      </header>
-      {expanded && (
-      <>
-      <ul className="work-files">
-        {report.files.map((file) => (
-          <li key={file.path}>
-            <span className={`file-kind kind-${file.kind}`} title={kindWord(file.kind)}>
-              {KIND_MARK[file.kind] ?? "?"}
-            </span>
-            <FilePath path={file.path} {...(file.renamedFrom ? { title: t("{path} (renamed from {from})", { path: file.path, from: file.renamedFrom }) } : {})} />
-            <span className="work-counts">{file.binary ? <span className="muted">{t("binary")}</span> : signedCounts(file.additions, file.deletions)}</span>
-          </li>
-        ))}
-      </ul>
-      <p className="work-foot small muted">
-        {t("Since the last prompt was sent")}
-        {report.truncated ? ` · ${t("truncated by the diff limits")}` : ""}
-      </p>
-      </>
-      )}
-    </section>
   );
 }
 
