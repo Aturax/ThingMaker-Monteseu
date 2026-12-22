@@ -1,10 +1,11 @@
 # Aturax build: continuidad
 
-Archivo vivo. Cada sesión lo lee al empezar y lo actualiza al terminar un paso (marca la casilla, anota fecha y commit). Última actualización: **2026-12-15**.
+Archivo vivo. Cada sesión lo lee al empezar y lo actualiza al terminar un paso (marca la casilla, anota fecha y commit). Última actualización: **2026-12-22**.
 
 ## Estado actual
 
-- Rama de trabajo: `build/aturax-2.7` = tu rama anterior + fusión con upstream **v2.7.0** (commit `eef9e6e`). Instalada en `D:\ThingMaker` (exe del 15-dic 21:18) y arrancando bien.
+- **Rama de trabajo desde el 2026-12-22: `build/aturax-2.8`** = `build/aturax-2.7` + upstream **v2.8.2** (`ffe6e3d`). Subida a `origin`, pendiente de instalar. El esquema sigue en 28 (upstream en 26).
+- Rama anterior: `build/aturax-2.7` = tu rama anterior + fusión con upstream **v2.7.0** (commit `eef9e6e`). Instalada en `D:\ThingMaker` (exe del 15-dic 21:18) y arrancando bien.
 - Copia de seguridad de la rama anterior: `build/aturax-next` (no tocar). Otras copias: `backup/*`, `build/aturax`.
 - Base de datos en **schema 28** (migraciones 27 y 28 son del quota fallback). Upstream oficial soporta hasta 26: **cualquier build oficial no abre esta base de datos** (panic al arrancar, exit `0xc0000409`). Origen del problema del 15-dic: el updater automático instaló la 2.7.0 oficial.
 - (Resuelto en 1.1) fix de reanudación de sesiones antiguas (`commands/session.rs`, `storage/migrations.rs`, `storage/workspaces.rs`; NULL = desconocido y reanudable). Parche de respaldo en el scratchpad de la sesión del 15-dic. También sin seguimiento: `docs/big-thing/BRIEF.md`, `docs/plans/gemini-member-resources*`.
@@ -54,7 +55,7 @@ Marca cada paso al terminarlo, con fecha y commit.
 ### Fase 3: estabilizar el quota fallback
 - [x] 3.1 (2026-12-15) `acp/errors.rs` (`map_rpc`, la negativa tipada) ahora saca el reset de `limit_error::reset_at_unix_ms`, que usa las mismas ventanas que la cuenta atrás de upstream: la más tardía de las llenas, si no la más temprana. Antes leía `resetsAt` solo como entero y un ISO caía al texto. Test nuevo `the_typed_refusal_reads_the_full_window_not_the_later_one`. Verificado: `cargo check -p thingmaker-supervisor --lib --tests` compila; los tests de Rust NO se han ejecutado (sin `link.exe` en la sesión).
 - [x] 3.2 (2026-12-15) **Corrección de una valoración anterior**: dije que los tests de integración del fallback no estaban; sí están. `tests/delegation.rs` tiene `quota_fallback_parallel_start_refusals_share_one_cooldown_and_each_open_a_fresh_worker`, `..._revalidates_the_substitute_before_launch`, `..._skips_cooled_accounts_and_returns_to_primary_after_expiry`, `..._gemini_checks_only_the_requested_model_pool`, `..._exhaustion_names_the_earliest_reset`, `..._rotates_only_when_the_refused_turn_did_no_work` y `..._off_keeps_the_existing_reroute_to_another_worker`; `combo.rs` cubre precedencia, resets manuales y persistencia con reapertura; `migrations.rs` cubre `can_resume_native` entre cuentas; `tests/bigthing.rs` y `claude_peer.rs` tienen casos propios. Los tests del resolver son 3 pero densos. No hay que escribir tests nuevos; falta **ejecutarlos** (ver "Pendiente de verificar"). `cargo check -p thingmaker-supervisor --lib --tests` compila todos los tests.
-- [ ] 3.3 Probar con cuentas reales (opt-in) y anotar resultados aquí.
+- [x] 3.3 (2026-12-22) Probado con las dos cuentas reales de Claude (`tests/real_quota_fallback.rs`, opt-in, Haiku): con la principal marcada como agotada en memoria, el trabajo corre en la segunda y el siguiente vuelve a la principal. **Sin probar:** una negativa real de una cuenta agotada de verdad, el chat y Big Thing con cuentas reales, y Codex/Gemini (solo hay una cuenta de cada).
 - [x] 3.4 (2026-12-15) Las ramas `feat/quota-fallback-phase-a` y `feat/phone-account-quotas` no se fusionan: su contenido ya vive en `build/aturax-2.7` con otros SHA (se compararon con `git cherry`; las que quedan sin equivalente son los 2 commits de #51, cuya versión en la build es un superconjunto). Se dejan como referencia; la fuente de verdad es la build. Los 2 conflictos con 2.7.0 solo importan si algún día se abren PR desde ellas.
 
 ### Fase 4: PR y upstream (según respuesta)
@@ -79,7 +80,7 @@ La app ya no se actualiza sola (paso 1.2). Cuando salga una versión nueva:
 
 ## Pendiente de verificar en la próxima build
 
-Desde una sesión de agente no se pueden ejecutar los tests de Rust ni compilar el crate de escritorio (falta `link.exe`). En **cada** build, desde el PowerShell externo y antes o después de instalar, lanzar:
+(Corregido el 2026-12-22: desde una sesión SÍ se pueden compilar y ejecutar los tests de Rust, también los del crate de escritorio, cargando antes `C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\VsDevCmd.bat` y poniendo un Python real en el PATH.) En **cada** build, desde el PowerShell externo y antes o después de instalar, lanzar:
 
 - `cargo test -p thingmaker-supervisor --lib --target x86_64-pc-windows-msvc`; usar el script `E:\Proyectosust-toolchainun-supervisor-tests.ps1` (evita el `NativeCommandError` de PowerShell 5.1) y pegar aquí el resultado.
 - Confirmar que el crate de escritorio compila: lo hace `build-thingmaker.ps1`, pero comprobar que no falla en `commands/update.rs` (paso 1.2).
@@ -94,6 +95,8 @@ Resultado del 2026-12-16 (script `E:\Proyectosust-toolchainun-supervisor-tests
 - Antes de borrar una rama o worktree, mirar si tiene `target/` con algo útil.
 
 ## Registro
+
+- 2026-12-22: fusionada upstream 2.8.2. Conflicto real solo en `delegation/jobs.rs`; `App.tsx` chocaba por CRLF y vuelve a LF. Autopilot + fallback: primero se prueban las demás cuentas, solo se espera si no queda ninguna; si el worker ya pudo hacer algo, espera en su misma conversación; tras la espera todas las cuentas vuelven a contar (2 tests nuevos). Resultados: `tsc` limpio, 982 tests de interfaz, escritorio 91 ok, supervisor (unitarios e integración) con 3 fallos, todos de Windows: `images_mcp::arguments_become...`, `ultrareview...git_lfs...` y `catalogs a_local_bare_repository...` (los dos últimos por CRLF). `an_orchestrator_delegates_over_mcp...` NO era un fallo de Windows: la aserción estaba desfasada por #51; corregida aquí y en el PR. #51 puesto al día con 2.8.2 (`246ee1c`); su CI depende de #56.
 
 - 2026-12-16: instalador compilado e instalado desde el PowerShell externo con `5b0e002` (`target/installed-build.txt`). `D:\ThingMaker	hingmaker-desktop.exe` con fecha 00:15; arranca (log `desktop state initialized`, schema 28 sin error). Con eso compila el crate de escritorio, incluido `update.rs` (1.2). Tests de Rust: 498 ok, 2 fallos conocidos. Pendiente: Fase 4 (respuesta de upstream a los PR) y Fase 5 (aparcado).
 
