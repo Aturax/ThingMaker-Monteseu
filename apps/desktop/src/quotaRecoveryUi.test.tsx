@@ -1,18 +1,25 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { NotificationSettings } from "@thingmaker/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), Channel: class { onmessage: unknown = null; } }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
+const platform = vi.hoisted(() => ({ remote: false }));
+vi.mock("./remote/mode", () => ({ get IS_REMOTE() { return platform.remote; } }));
 
 import { useStore } from "./store";
 import { applyEvent, emptyProjection } from "./projection";
 import { QuotaHopBadge } from "./components/SessionPanel";
 import { QuotaRecovery } from "./components/QuotaRecovery";
+import { api } from "./ipc";
+import { resumeStep } from "./usageReset";
 
 const prepare = vi.fn(async () => "next");
 const loadAccounts = vi.fn(async () => undefined);
 
 beforeEach(() => {
+  vi.restoreAllMocks();
+  platform.remote = false;
   prepare.mockReset().mockResolvedValue("next");
   loadAccounts.mockClear();
   const projection = emptyProjection();
@@ -22,6 +29,7 @@ beforeEach(() => {
     sessions: { s1: { handle: { id: "s1", attachmentGeneration: "1" }, snapshot: { provider: "codex" }, projection, inFlightRequestId: null } },
     providers: ["claude", "codex", "gemini"].map((provider) => ({ provider, resolved: { program: provider }, auth: { loggedIn: provider !== "claude" } })),
     accounts: {}, usage: {}, drafts: { s1: "My unsent draft" }, error: null,
+    settings: null, usageResume: {}, jobs: {}, odyssey: {},
     loadAccounts, prepareQuotaContinuation: prepare,
   } as never);
 });
@@ -33,6 +41,14 @@ function chooseGemini() {
 }
 
 describe("quota continuation choices", () => {
+  it.each(["off", "auto"] as const)("keeps the existing collapsed selector in %s", (quotaFallbackMode) => {
+    useStore.setState({ settings: { quotaFallbackMode } as NotificationSettings });
+    const load = vi.spyOn(api, "sessionQuotaTargets");
+    render(<QuotaRecovery sessionId="s1" />);
+    expect(screen.getByRole("button", { name: "Continue with another account or provider" })).toBeTruthy();
+    expect(load).not.toHaveBeenCalled();
+  });
+
   it("prepares only after an explicit choice and leaves the draft editable", async () => {
     render(<QuotaRecovery sessionId="s1" />);
     expect(prepare).not.toHaveBeenCalled();
@@ -88,6 +104,62 @@ describe("quota continuation choices", () => {
     expect(await screen.findByRole("alert")).toHaveProperty("textContent", "The continuation could not be prepared. Your original conversation is still available.");
     expect(useStore.getState().drafts.s1).toBe("My unsent draft");
   });
+});
+
+function enableAsk() {
+  const session = useStore.getState().sessions.s1!;
+  session.projection.quotaRefusalId = "15";
+  session.projection.quotaResetAt = Date.now() + 300_000;
+  useStore.setState({ settings: { quotaFallbackMode: "ask" } as NotificationSettings });
+  return session;
+}
+
+it.each([false, true])("shows the expanded account and model picker with retry proof %s", async (safe) => {
+  const session = enableAsk();
+  if (safe) {
+    session.projection.quotaRetrySafeRequestId = "refused";
+    session.lastSubmittedPrompt = { requestId: "refused", text: "Original", mentions: [], attachments: [], accepted: true, queued: false };
+  }
+  const load = vi.spyOn(api, "sessionQuotaTargets").mockResolvedValue([{
+    provider: "gemini", accountId: "work", label: "Work", usedPercent: 35, resetsAtUnixMs: 1800000000000,
+    disabledReason: null, suggestedModel: "pro", models: [
+      { id: "flash", name: "Flash", usedPercent: null, resetsAtUnixMs: null, disabledReason: null, needsCredits: false, efforts: [], inputImage: false, isDefault: true },
+      { id: "pro", name: "Pro", usedPercent: 35, resetsAtUnixMs: 1800000000000, disabledReason: null, needsCredits: false, efforts: ["low", "high"], inputImage: false, isDefault: false },
+    ],
+  }]);
+  render(<QuotaRecovery sessionId="s1" />);
+  const account = await screen.findByRole("combobox", { name: "Account" });
+  expect(load).toHaveBeenCalledWith(session.handle);
+  expect(screen.getByRole("option", { name: /Work.*35% used.*Resets/ })).toBeTruthy();
+  fireEvent.change(account, { target: { value: "0" } });
+  expect((screen.getByRole("combobox", { name: "Model" }) as HTMLSelectElement).value).toBe("pro");
+  fireEvent.change(screen.getByRole("combobox", { name: "Effort" }), { target: { value: "high" } });
+  expect(prepare).not.toHaveBeenCalled();
+  expect(screen.getByText(safe ? /before it did any work/ : /draft in a new session/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: safe ? "Switch and resend" : "Prepare continuation" }));
+  await waitFor(() => expect(prepare).toHaveBeenCalledWith("s1", {
+    provider: "gemini", accountId: "work", model: "pro", effort: "high", refusalId: "15",
+    ...(safe ? { retryRequestId: "refused" } : {}),
+  }));
+});
+
+it("arms the existing reset waiter from a typed reset and shows a read-only card on the phone", () => {
+  const session = enableAsk();
+  const load = vi.spyOn(api, "sessionQuotaTargets").mockResolvedValue([]);
+  const { unmount } = render(<QuotaRecovery sessionId="s1" />);
+  fireEvent.click(screen.getByRole("checkbox", { name: "Wait for the reset" }));
+  const state = useStore.getState();
+  const resetAt = session.projection.quotaResetAt!;
+  expect(resumeStep(state.usageResume.s1!, state.resumeView("s1"), resetAt + 60_000)).toEqual({ kind: "fire", resetAt });
+  expect(prepare).not.toHaveBeenCalled();
+  unmount();
+  platform.remote = true;
+  load.mockClear();
+  render(<QuotaRecovery sessionId="s1" />);
+  expect(screen.getByText("Choose what to do on the computer.")).toBeTruthy();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(load).not.toHaveBeenCalled();
 });
 
 it("projects a typed quota failure and renders the recorded account hop", () => {

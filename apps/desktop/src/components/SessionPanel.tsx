@@ -7,6 +7,7 @@ import { api } from "../ipc";
 import { ConfigPickers } from "./ConfigPickers";
 import { ContinuityNotice } from "./ContinuityNotice";
 import { QuotaRecovery } from "./QuotaRecovery";
+import { SessionQuotaChoices } from "./SessionQuotaChoices";
 import { accountName } from "./ProviderAccounts";
 import { useVoiceInput } from "./VoiceInput";
 import { PendingPrompt } from "./PendingPrompt";
@@ -1319,6 +1320,7 @@ export function SessionPanel({ sessionId }: { sessionId: string }) {
         {/* Between the transcript and the prompt, so anything still running
             stays visible however far the transcript has scrolled. */}
         <ActivityBar onOpenAgents={() => setTab("agents")} sessionId={sessionId} />
+        <SessionQuotaChoices sessionId={sessionId} />
         {projection.plan && <PlanBar active={active} key={projection.plan.content.id} plan={projection.plan.content} />}
         {quick && <TemporaryChatNote local={session.snapshot.provider === "local"} workspaceId={session.workspaceId} />}
         {/* The Big Thing view has no use for a prompt box: the run submits its

@@ -1,4 +1,5 @@
 import { t } from "../i18n";
+import { jobAttention } from "../team";
 import { useStore, sessionTitle, type AttentionKind } from "../store";
 
 /** Why a session wants a look, in words. */
@@ -27,14 +28,19 @@ export function AttentionBanner() {
   const isWorker = (session: NonNullable<(typeof sessions)[string]>) =>
     workerHandles.has(session.handle.id) ||
     !!(records[session.workspaceId] ?? []).find((record) => record.agentSessionId === session.snapshot.agentSessionId)?.parentSessionId;
-  const pending = sessionOrder.map((id) => sessions[id]).filter((s): s is NonNullable<typeof s> => !!s && s.attention !== "none" && !isWorker(s));
+  const pending = sessionOrder.flatMap((id) => {
+    const session = sessions[id];
+    if (!session || isWorker(session)) return [];
+    const attention = jobAttention(session.attention, jobs[id]);
+    return attention === "none" ? [] : [{ session, attention }];
+  });
   if (pending.length === 0) return null;
   return (
     <div className="banner banner-attention" role="status">
       <strong>{pending.length === 1 ? t("{n} session needs attention", { n: 1 }) : t("{n} sessions need attention", { n: pending.length })}:</strong>{" "}
-      {pending.map((session) => (
+      {pending.map(({ session, attention }) => (
         <button className="link" key={session.handle.id} onClick={() => selectSession(session.handle.id)} type="button">
-          {sessionTitle(session, records[session.workspaceId])} ({attentionWord(session.attention)})
+          {sessionTitle(session, records[session.workspaceId])} ({attentionWord(attention)})
         </button>
       ))}
     </div>

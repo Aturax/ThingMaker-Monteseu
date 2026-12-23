@@ -84,6 +84,10 @@ pub enum SessionEvent {
         provider: crate::agents::Provider,
         account_id: String,
     },
+    /// The provider explicitly refused this prompt before any observed work.
+    QuotaRetrySafe {
+        request_id: String,
+    },
     Diagnostic {
         text: String,
     },

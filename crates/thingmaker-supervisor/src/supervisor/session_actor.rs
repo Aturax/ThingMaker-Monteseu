@@ -47,7 +47,7 @@ use crate::{
     agents::{AgentLaunch, Provider, claude, codex},
     delegation::AccountKey,
     error::{DesktopError, ErrorCode, RateLimit},
-    quota_fallback::Wanted,
+    quota_fallback::{QuotaFallbackMode, Wanted},
     ids::{DecimalId, SessionHandle},
     security::EnvironmentProfile,
     transport::{ExitInfo, Incoming, RequestId, TransportError, jsonrpc, limits},
@@ -723,7 +723,7 @@ impl QuotaAttempt {
 enum QuotaResult {
     Unchanged,
     Retrying,
-    Failed { error: DesktopError, handoff: Option<AccountKey> },
+    Failed { error: DesktopError, handoff: Option<AccountKey>, retry_safe: bool },
 }
 
 struct PendingQuotaPrompt {
@@ -1860,14 +1860,17 @@ impl ActorState {
         error.rate_limit = Some(signal);
         let now = now_unix_ms();
         quota.record_refusal(&attempt.account, &attempt.wanted, &error, now);
-        let auto = attempt.can_retry(typed_refusal, self.reducer.foreground() == TurnPhase::Cancelling)
+        let retry_safe = attempt.can_retry(typed_refusal, self.reducer.foreground() == TurnPhase::Cancelling)
             && self.process == ProcessState::Ready && self.rotation_idle() && !self.stopping;
+        if quota.mode() == QuotaFallbackMode::Ask {
+            return QuotaResult::Failed { error, handoff: None, retry_safe };
+        }
         let wanted = attempt.wanted.clone();
         let current = attempt.account.clone();
         let tried = current.clone();
         let plan = quota.select(wanted, current, &[tried], now).await;
         match plan {
-            Ok(Some(switch)) if auto => {
+            Ok(Some(switch)) if retry_safe && quota.mode() == QuotaFallbackMode::Auto => {
                 self.submitted_prompts.remove(&attempt.id);
                 let reply = self.pending_submits.remove(&attempt.id).flatten();
                 let prompt = PendingQuotaPrompt {
@@ -1878,11 +1881,11 @@ impl ActorState {
                 QuotaResult::Retrying
             }
             Ok(Some(switch)) => QuotaResult::Failed {
-                error, handoff: Some(AccountKey::new(switch.target.provider, &switch.target.account_id)),
+                error, handoff: Some(AccountKey::new(switch.target.provider, &switch.target.account_id)), retry_safe: false,
             },
             Err(exhausted) if error.code != ErrorCode::OutcomeUnknown =>
-                QuotaResult::Failed { error: exhausted, handoff: None },
-            _ => QuotaResult::Failed { error, handoff: None },
+                QuotaResult::Failed { error: exhausted, handoff: None, retry_safe: false },
+            _ => QuotaResult::Failed { error, handoff: None, retry_safe: false },
         }
     }
 
@@ -2025,7 +2028,7 @@ impl ActorState {
 
     fn quota_context(&self) -> Option<(ChatQuota, Wanted, AccountKey)> {
         let quota = self.config.chat_quota.as_ref()
-            .filter(|quota| quota.enabled() && quota.ordinary_chat(&self.expected_session_id))?;
+            .filter(|quota| quota.mode() != QuotaFallbackMode::Off && quota.ordinary_chat(&self.expected_session_id))?;
         let provider = self.launch.provider();
         let effort = ["effort", "reasoning_effort", "thought_level"].into_iter()
             .find_map(|option| self.current_config_value(option))
@@ -2064,7 +2067,7 @@ impl ActorState {
                 return;
             }
             let now = now_unix_ms();
-            if quota.needs_selection(&wanted, &current, now) && self.rotation_idle() {
+            if quota.mode() == QuotaFallbackMode::Auto && quota.needs_selection(&wanted, &current, now) && self.rotation_idle() {
                 let request_id = prompt.id.clone();
                 self.quota_pending = Some(prompt);
                 let internal = self.internal.clone();
@@ -2450,7 +2453,7 @@ impl ActorState {
                 if let Some(prompt) = self.quota_pending.take_if(|prompt| prompt.id == request_id) {
                     if self.stopping || self.process == ProcessState::Exited {
                         self.reject_quota_prompt(prompt, DesktopError::cancelled("Chat attachment closed during account selection"));
-                    } else if self.quota_context().is_none() {
+                    } else if self.quota_context().is_none_or(|(quota, _, _)| quota.mode() != QuotaFallbackMode::Auto) {
                         self.write_prompt(prompt, None);
                     } else if !self.rotation_idle() {
                         self.reject_quota_prompt(prompt, DesktopError::conflict("Chat activity changed during account selection"));
@@ -2648,8 +2651,11 @@ impl ActorState {
                     match self.handle_quota_result(attempt, &result).await {
                         QuotaResult::Unchanged => {}
                         QuotaResult::Retrying => return true,
-                        QuotaResult::Failed { error, handoff } => {
-                            self.finish_quota_failure(request_id, error);
+                        QuotaResult::Failed { error, handoff, retry_safe } => {
+                            self.finish_quota_failure(request_id.clone(), error);
+                            if retry_safe {
+                                self.emit(SessionEvent::QuotaRetrySafe { request_id });
+                            }
                             if let Some(handoff) = handoff {
                                 self.emit(SessionEvent::QuotaHandoff { provider: handoff.provider, account_id: handoff.id });
                             }

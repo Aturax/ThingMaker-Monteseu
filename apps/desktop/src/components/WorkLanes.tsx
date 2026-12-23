@@ -92,7 +92,9 @@ export function lanesFor(input: {
       task: match ? match.step.title : firstLine(job.task),
       number: match?.number ?? null,
       state: job.status === "waiting" ? "waiting" : job.status === "starting" ? "starting" : "working",
-      note: job.status === "waiting" ? (job.waitingReason ?? t("waiting out a limit")) : job.warm ? t("kept its context from an earlier job") : null,
+      note: job.status === "waiting"
+        ? job.pendingQuotaChoice ? t("Waiting for your choice") : job.waitingReason ?? t("waiting out a limit")
+        : job.warm ? t("kept its context from an earlier job") : null,
       startedAt: job.startedAtUnixMs,
       toolCalls: job.toolCalls,
       session: job.workerSession ?? null,

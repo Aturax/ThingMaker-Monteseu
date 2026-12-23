@@ -268,14 +268,8 @@ struct HostLauncher {
     app: AppHandle,
 }
 
-impl WorkerLauncher for HostLauncher {
-    fn quota_fallback_enabled(&self) -> bool {
-        self.app.state::<AppState>().with_storage(|storage| {
-            thingmaker_supervisor::quota_fallback::quota_fallback_enabled(storage).unwrap_or(false)
-        })
-    }
-
-    fn quota_candidates(&self, wanted: &thingmaker_supervisor::quota_fallback::Wanted) -> BoxFuture<Vec<thingmaker_supervisor::quota_fallback::Candidate>> {
+impl HostLauncher {
+    fn probe_quota_candidates(&self, wanted: &thingmaker_supervisor::quota_fallback::Wanted, only_selected: bool) -> BoxFuture<Vec<thingmaker_supervisor::quota_fallback::Candidate>> {
         use thingmaker_supervisor::{agents::accounts::{Account, DEFAULT_ACCOUNT, supports_accounts}, quota_fallback::Candidate};
 
         let app = self.app.clone();
@@ -288,6 +282,7 @@ impl WorkerLauncher for HostLauncher {
             let scratch = state.data_dir.join("provider-probe");
             let accounts = std::iter::once(Account { provider, id: DEFAULT_ACCOUNT.into(), label: String::new() })
                 .chain(state.accounts().into_iter().filter(|account| account.provider == provider))
+                .filter(|account| !only_selected || account.id == wanted.preferred_account)
                 .filter_map(|account| {
                     let folder = state.try_account_folder(provider, Some(&account.id)).ok()?;
                     Some((account, folder))
@@ -303,7 +298,7 @@ impl WorkerLauncher for HostLauncher {
                     if let Some(model) = wanted.model.as_deref() {
                         let offered = super::providers::account_models(resolved, scratch, folder.as_deref()).ok()?;
                         let ids: Vec<_> = offered.into_iter().filter(|entry| {
-                            !entry.needs_credits && wanted.effort.as_ref().is_none_or(|effort| entry.efforts.is_empty() || entry.efforts.contains(effort))
+                            !entry.needs_credits && wanted.effort.as_ref().is_none_or(|effort| (!only_selected && entry.efforts.is_empty()) || entry.efforts.contains(effort))
                         }).map(|entry| entry.id).collect();
                         let offered = if provider == Provider::Claude {
                             thingmaker_supervisor::agents::claude::launch::offered_model(model, &ids).is_some()
@@ -317,6 +312,59 @@ impl WorkerLauncher for HostLauncher {
                 probes.into_iter().filter_map(|probe| probe.join().ok().flatten()).collect()
             })).await.unwrap_or_default()
         })
+    }
+}
+
+impl WorkerLauncher for HostLauncher {
+    fn quota_fallback_mode(&self) -> thingmaker_supervisor::quota_fallback::QuotaFallbackMode {
+        self.app.state::<AppState>().with_storage(|storage| {
+            thingmaker_supervisor::quota_fallback::quota_fallback_mode(storage).unwrap_or_default()
+        })
+    }
+
+    fn quota_picker_accounts(&self) -> BoxFuture<Vec<thingmaker_supervisor::delegation::jobs::QuotaPickerAccount>> {
+        use thingmaker_supervisor::{agents::accounts::{Account, DEFAULT_ACCOUNT}, delegation::jobs::QuotaPickerAccount};
+        let app = self.app.clone();
+        Box::pin(async move {
+            let state = app.state::<AppState>();
+            let accounts: Vec<_> = [Provider::Claude, Provider::Codex, Provider::Gemini].into_iter()
+                .map(|provider| Account { provider, id: DEFAULT_ACCOUNT.into(), label: "Default".into() })
+                .chain(state.accounts()).collect();
+            let scratch = state.data_dir.join("provider-probe");
+            let probes: Vec<_> = accounts.into_iter().map(|account| {
+                let setup = state.resolve_provider(account.provider).and_then(|resolved| {
+                    let folder = state.try_account_folder(account.provider, Some(&account.id))?;
+                    Ok((resolved, folder))
+                });
+                (account, setup)
+            }).collect();
+            tauri::async_runtime::spawn_blocking(move || std::thread::scope(|scope| {
+                let scratch = &scratch;
+                let tasks: Vec<_> = probes.into_iter().map(|(account, setup)| scope.spawn(move || {
+                    let models = setup.and_then(|(resolved, folder)| {
+                        let auth = super::providers::auth_status(&resolved, folder.as_deref(), true);
+                        if !auth.subscription_confirmed() {
+                            return Err(DesktopError::not_ready("Sign in with a subscription to use this account."));
+                        }
+                        super::providers::account_models(&resolved, scratch, folder.as_deref())
+                    });
+                    let (models, disabled_reason) = match models {
+                        Ok(models) => (models, None),
+                        Err(error) => (Vec::new(), Some(error.message)),
+                    };
+                    QuotaPickerAccount { account: AccountKey::new(account.provider, account.id), label: account.label, models, disabled_reason }
+                })).collect();
+                tasks.into_iter().filter_map(|task| task.join().ok()).collect()
+            })).await.unwrap_or_default()
+        })
+    }
+
+    fn quota_candidates(&self, wanted: &thingmaker_supervisor::quota_fallback::Wanted) -> BoxFuture<Vec<thingmaker_supervisor::quota_fallback::Candidate>> {
+        self.probe_quota_candidates(wanted, false)
+    }
+
+    fn quota_switch_candidates(&self, wanted: &thingmaker_supervisor::quota_fallback::Wanted) -> BoxFuture<Vec<thingmaker_supervisor::quota_fallback::Candidate>> {
+        self.probe_quota_candidates(wanted, true)
     }
 
     fn account(&self, orchestrator: &str, slot: &thingmaker_supervisor::delegation::WorkerSlot) -> AccountKey {
@@ -641,6 +689,43 @@ pub struct JobRetryRequest {
 #[tauri::command]
 pub fn delegation_job_retry(request: JobRetryRequest, state: State<'_, AppState>) -> CommandResult<JobView> {
     delegation(&state)?.retry_now(&request.handle.id, &request.job_id).map_err(DesktopError::not_ready)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobQuotaChoiceRequest {
+    pub handle: SessionHandle,
+    pub job_id: String,
+    pub choice_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobQuotaResolveRequest {
+    #[serde(flatten)]
+    pub pending: JobQuotaChoiceRequest,
+    pub choice: thingmaker_supervisor::delegation::jobs::QuotaChoice,
+}
+
+#[tauri::command]
+pub async fn session_quota_targets(handle: SessionHandle, state: State<'_, AppState>) -> CommandResult<Vec<thingmaker_supervisor::delegation::jobs::QuotaTargetView>> {
+    let snapshot = super::session::actor_for(&state, &handle)?.snapshot().await?;
+    let source = AccountKey::new(snapshot.provider, snapshot.account_id.as_deref().unwrap_or("default"));
+    let model = snapshot.config_options.as_array().and_then(|options| options.iter()
+        .find(|option| option["id"] == "model")
+        .and_then(|option| option["currentValue"].as_str()));
+    Ok(delegation(&state)?.chat_quota_targets(&source, model).await)
+}
+
+#[tauri::command]
+pub async fn delegation_job_quota_targets(request: JobQuotaChoiceRequest, state: State<'_, AppState>) -> CommandResult<Vec<thingmaker_supervisor::delegation::jobs::QuotaTargetView>> {
+    delegation(&state)?.quota_targets(&request.handle.id, &request.job_id, &request.choice_id).await.map_err(DesktopError::not_ready)
+}
+
+#[tauri::command]
+pub async fn delegation_job_quota_resolve(request: JobQuotaResolveRequest, state: State<'_, AppState>) -> CommandResult<JobView> {
+    let pending = request.pending;
+    delegation(&state)?.resolve_quota_choice(&pending.handle.id, &pending.job_id, &pending.choice_id, request.choice).await.map_err(DesktopError::not_ready)
 }
 
 #[derive(Debug, Deserialize)]

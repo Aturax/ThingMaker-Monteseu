@@ -1,4 +1,16 @@
-import type { AccountView, Provider, Snapshot } from "@thingmaker/contracts";
+import type { AccountView, NotificationSettings, Provider, Snapshot } from "@thingmaker/contracts";
+import type { LiveSession } from "./store";
+
+export function asksAboutQuota(settings: NotificationSettings | null | undefined): boolean {
+  return settings?.quotaFallbackMode === "ask";
+}
+
+/** Only the actor can establish that a specific prompt did no work. */
+export function refusedPrompt(session: LiveSession) {
+  const id = session.projection.quotaRetrySafeRequestId;
+  const prompt = session.lastSubmittedPrompt;
+  return id && prompt?.requestId === id ? prompt : undefined;
+}
 
 /**
  * Whether provider-wide readings apply to the account this session runs on.

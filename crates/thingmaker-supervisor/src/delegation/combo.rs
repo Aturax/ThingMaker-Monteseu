@@ -281,7 +281,7 @@ impl CooldownKey {
 }
 
 impl CooldownPool {
-    fn for_model(account: &AccountKey, model: Option<&str>) -> Self {
+    pub(super) fn for_model(account: &AccountKey, model: Option<&str>) -> Self {
         match bucket_of(account.provider, model) {
             Some("3p-") => Self::ThirdParty,
             Some(_) => Self::Gemini,
@@ -308,8 +308,9 @@ impl QuotaBook {
         Ok(Self { cooldowns: cooldowns.into_iter().collect(), storage: Some(storage), ..Self::default() })
     }
 
-    pub(crate) fn routing_snapshot(&self) -> Self {
-        Self { latest: self.latest.clone(), blocked: self.blocked.clone(), ..Self::default() }
+    pub(crate) fn routing_snapshot(&self, include_cooldowns: bool) -> Self {
+        let cooldowns = if include_cooldowns { self.cooldowns.clone() } else { HashMap::new() };
+        Self { latest: self.latest.clone(), blocked: self.blocked.clone(), cooldowns, ..Self::default() }
     }
 
     /// An until at or before observation time stands for a free pool.
@@ -476,20 +477,26 @@ impl QuotaBook {
         full_window_reset(snapshot, Some(bucket), now_unix_ms)
     }
 
+    pub(super) fn reset_for(&self, account: &AccountKey, model: Option<&str>) -> Option<u64> {
+        let bucket = bucket_of(account.provider, model);
+        self.get(account)?.windows.iter()
+            .filter(|window| bucket.is_none_or(|prefix| window.kind.starts_with(prefix)))
+            .filter_map(|window| window.resets_at.map(|reset| reset.saturating_mul(1000)))
+            .filter(|reset| *reset > super::jobs::now_unix_ms())
+            .min()
+    }
+
     /// `pressure`, counting only the windows `model` draws on.
     pub fn pressure_for(&self, account: &AccountKey, model: Option<&str>) -> f64 {
+        self.usage_for(account, model).unwrap_or(0.0).max(0.0)
+    }
+
+    pub(super) fn usage_for(&self, account: &AccountKey, model: Option<&str>) -> Option<f64> {
         let bucket = bucket_of(account.provider, model);
-        self.latest
-            .get(account)
-            .map(|snapshot| {
-                snapshot
-                    .windows
-                    .iter()
-                    .filter(|window| bucket.is_none_or(|bucket| window.kind.starts_with(bucket)))
-                    .filter_map(|window| window.used_percent)
-                    .fold(0.0, f64::max)
-            })
-            .unwrap_or(0.0)
+        self.latest.get(account)?.windows.iter()
+            .filter(|window| bucket.is_none_or(|prefix| window.kind.starts_with(prefix)))
+            .filter_map(|window| window.used_percent)
+            .reduce(f64::max)
     }
 }
 

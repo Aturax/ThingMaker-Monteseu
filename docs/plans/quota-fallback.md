@@ -1,6 +1,6 @@
 # Quota fallback (account and provider rotation)
 
-Status: **proposal, reviewed (APPROVE WITH CHANGES, see section 8), pending user approval**. Opt-in, off by default. No saved team (`teamPresets`) or `combo` is ever rewritten: the substitute is resolved at run time, per turn.
+Status: **phase A implemented in the Aturax build** (see `aturax-continuity.md`); phase B is a proposal. Opt-in, off by default. No saved team (`teamPresets`) or `combo` is ever rewritten: the substitute is resolved at run time, per turn.
 
 ## 1. What already exists (build on it, do not duplicate)
 
@@ -145,3 +145,29 @@ Reviewer: Systems Coder (Codex `gpt-6.2-sol`), read-only, as a stand-in. `Archit
 4. **Concurrent decisions.** Define precedence (newer observation wins; ties favour *spent*), expiry with no known reset (short TTL, then re-probe), and manual reset semantics (clears the row, wins over older observations). Conditional writes and re-validation at launch; optional per-(account, pool) admission to limit bursts. Test: one hop per target **per job** plus one persisted row per key.
 5. **Table and phases corrected.** `AccountKind::Subscription` does not exist: eligibility is derived from the official CLI's own sign-in signals (`agents/auth.rs`, `accounts.rs`); a target whose subscription cannot be confirmed is skipped. `spent_for` checks the global rejection first, then the pool. Moved to **Phase A**: Gemini/`3p` pool isolation, eligibility, typed start failures. Moved to **Phase B**: preventive threshold, cross-provider. The live model catalogue is fetched before the pure resolver is called. A model equivalence does not imply equal permissions or tools. Gemini cannot lead Big Thing.
 6. **Migration safety.** Additive, registered migration; upgrade test with existing data and backup; transactional failure; documented rollback (older app versions reject a newer schema). With the feature off, chat, `delegate` and Big Thing behave exactly as today (golden tests).
+
+## 9. Ask mode (user decision, 2026-12-23)
+
+The user prefers to be asked, because which subscription is freer changes by day. `quotaFallbackMode` becomes a three-way choice; Automatic is for unattended hours.
+
+- **Values**: `"off"` | `"ask"` | `"auto"`. Missing mode: `quotaFallbackEnabled: true` reads as `auto`, otherwise `off`. `off` and `auto` behave exactly as before this section. The setting is read live, never captured when a job starts.
+- **Pause**: in `ask`, a job whose account is out of quota (before launch, at start, or mid-turn) stays unfinished as `Waiting` with a typed pending choice. No timeout, no automatic retry at the reset, no reroute, and no `max_wait_secs` failure. `await_jobs`/`job_status` tell the orchestrator that the user is deciding and that it must not re-delegate the task.
+- **Choices**: any signed-in account of any provider with model and effort (a suggested model is preselected, never applied silently), wait for the reset, or cancel. Each target shows used percentage and reset time; one that is spent, signed out or unable to run the member is disabled with the reason. The choice is validated again in Rust when applied.
+- **Scope**: this job only, or everything using the spent `(account, pool)` until it resets. The second also resolves other jobs already paused on it.
+- **Mode changed while paused**: to `auto`, paused jobs go through the automatic resolver at once; if it finds no target they follow the existing `auto` outcome. To `off`, they follow the existing `off` outcome.
+- **Safety**: section 4 and resolution 1 hold. A new account or provider means a new native session, never a resume id across accounts. If work may have been done, the new worker is told to inspect the existing state first and never blindly repeats the task; the user's explicit choice is what permits the move.
+- **Restart**: a pending choice follows whatever unfinished jobs do today on app restart; it must not run by itself.
+- **Order**: (1) workers in Rust + contracts, (2) UI and notification, (3) orchestrator chat using the same picker. Big Thing's coordinator keeps its present behaviour in `ask` (no automatic account move) until step 3.
+
+### Step 1 status
+
+- A done. Missing mode uses the legacy boolean. An explicit changed mode wins. An echoed mode with a changed legacy boolean is treated as a legacy toggle. For an explicit mode the legacy boolean is true only for Auto.
+- B done. The job publishes a typed choice and waits on changes without a timer. MCP reports the choice while internal waiters still await completion.
+- C done. Use `delegation_job_quota_targets` and `delegation_job_quota_resolve` with the pending choice id. Account-scope redirects are in memory until the source pool resets (the cooldown expiry is used when no reset is reported). The target is validated for each job and an invalid target leaves that job waiting for a fresh choice.
+- D added focused tests for the three pause points, cancel, account scope, stale answers, both mode transitions, a fresh cross-provider session with inspect-first prompting, and settings precedence. Existing Off/Auto regression tests remain in place. Supervisor tests and desktop type-check with Cargo. Contracts and desktop pass `tsc --noEmit`. The full delegation binary passed all 39 tests after fixing follow-up revision lookup. It now uses the original team member as the lookup key and keeps the selected account and provider for the running session. Tests cover same-provider and cross-provider follow-ups, ordinary reuse, and rejection after a team configuration edit.
+
+### Steps 2 and 3 status
+
+- Step 2: Desktop options and the shared account/model picker are in place. Jobs on the same account are grouped beside the composer. Each choice gets one needs-input alert under the existing notification policy. The phone shows a read-only note.
+- Step 3: In Ask, an exhausted chat opens the same picker immediately. Desktop lists and rechecks subscription targets through the shared Rust catalogue. A switch opens a fresh native session with the selected model, effort, context and team. It sends once if the actor proves the refusal was before work and the exact submitted prompt is still available in the renderer. Otherwise the user reviews and sends a draft. Waiting uses the existing reset scheduler. The phone is read-only and Big Thing keeps its current coordinator flow.
+- Open jobs, including paused ones, block the handoff and stay attached to the original session. Once they finish, the team configuration follows the continuation. Job history stays with the original session.

@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenResponse, Snapshot } from "@thingmaker/contracts";
+import type { EventEnvelope, NotificationSettings, OpenResponse, Snapshot } from "@thingmaker/contracts";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), Channel: class { onmessage: unknown = null; } }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
+const notifications = vi.hoisted(() => ({ send: vi.fn() }));
+vi.mock("./notifications", async (original) => ({ ...await original<object>(), notify: notifications.send }));
 import { api, type OpenRequest } from "./ipc";
 import { useStore, EMPTY_SESSION_USAGE, type LiveSession } from "./store";
 import { emptyProjection, EMPTY_QUEUE } from "./projection";
@@ -11,6 +13,12 @@ const team = { workers: [{ name: "Reviewer", provider: "claude" as const, capabi
 const sourceHandle = { id: "source", attachmentGeneration: "1" };
 const targetHandle = { id: "next", attachmentGeneration: "1" };
 let destination: Snapshot;
+const askSettings: NotificationSettings = {
+  quotaFallbackMode: "ask", enabled: true, notifyNeedsInput: true, notifyFailed: true, notifyCompleted: true,
+  quietHoursStart: "00:00", quietHoursEnd: "00:00", mutedWorkspaceIds: [],
+  closeBehavior: "ask", odysseyMaxContinuations: 10, keepAwake: true, keepAwakeOnBattery: false,
+};
+const choice = { provider: "gemini", accountId: "work", model: "pro", effort: "high", refusalId: "5", retryRequestId: "refused" } as const;
 function snapshot(id = "source", provider: Snapshot["provider"] = "codex", accountId = "default"): Snapshot {
   return { handle: { id, attachmentGeneration: "1" }, provider, accountId, agentSessionId: `agent-${id}`, process: "ready", attachment: "attached", foreground: "failed", autonomousTurns: [], detachedCalls: {}, toolCalls: {}, backgroundTasks: [], configOptions: [{ id: "model", currentValue: "cx-model" }, { id: "effort", currentValue: "high" }], capabilities: null, availableCommands: [], pendingSteers: [], queue: EMPTY_QUEUE, lastSequence: "0", historyStart: "0", historyDropped: 0, exit: null };
 }
@@ -22,6 +30,7 @@ function opened(request: OpenRequest): OpenResponse {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  notifications.send.mockClear();
   const projection = emptyProjection();
   Object.assign(projection, { process: "ready", attachment: "attached", foreground: "failed", quotaFailure: true });
   projection.cards.push({ kind: "message", key: "user-1", message: { key: "user-1", messageId: "1", role: "user", contentUnknown: false, blocks: [{ type: "text", text: "Finish the pending feature" }] } });
@@ -44,9 +53,53 @@ beforeEach(() => {
   vi.spyOn(api, "accountSetActive").mockResolvedValue(undefined);
   vi.spyOn(api, "sessionStop").mockResolvedValue({ status: 0, signal: null, forced: false });
   vi.spyOn(api, "sessionSubmit").mockResolvedValue({ outcome: { outcome: "accepted" } } as never);
+  vi.spyOn(api, "sessionQuotaTargets").mockResolvedValue([{
+    provider: "gemini", accountId: "work", label: "Work", usedPercent: 40, resetsAtUnixMs: null, disabledReason: null, suggestedModel: "pro",
+    models: [{ id: "pro", name: "Pro", usedPercent: 40, resetsAtUnixMs: null, disabledReason: null, needsCredits: false, efforts: ["high"], inputImage: true, isDefault: true }],
+  }]);
 });
 
 describe("preparing a continuation after quota exhaustion", () => {
+  it.each([undefined, "different-request", "refused"])("sends the original only with matching typed proof (%s)", async (proof) => {
+    const source = useStore.getState().sessions.source!;
+    source.projection.quotaRefusalId = "5";
+    source.projection.quotaRetrySafeRequestId = proof;
+    source.lastSubmittedPrompt = { requestId: "refused", text: "The exact refused prompt", attachments: [], mentions: [], accepted: true, queued: false };
+    useStore.setState({ settings: askSettings });
+    expect(await useStore.getState().prepareQuotaContinuation("source", choice)).toBe("next");
+    expect(api.sessionOpen).toHaveBeenCalledWith(expect.objectContaining({
+      model: "pro", reasoningEffort: "high", mode: { mode: "new" }, accountId: "work", combo: team,
+    }));
+    if (proof === "refused") {
+      expect(api.sessionSubmit).toHaveBeenCalledExactlyOnceWith(targetHandle, expect.any(String), expect.stringMatching(/The exact refused prompt$/), [], []);
+      expect(vi.mocked(api.sessionSubmit).mock.calls[0]?.[2]).not.toContain("Do not send this draft yet");
+    } else {
+      expect(api.sessionSubmit).not.toHaveBeenCalled();
+      expect(useStore.getState().drafts.next).toBe("Do not send this draft yet");
+    }
+    expect(useStore.getState().drafts.source).toBe("Do not send this draft yet");
+    expect(await useStore.getState().prepareQuotaContinuation("source", choice)).toBeNull();
+    expect(api.sessionOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses one needs-input notification per live chat refusal", async () => {
+    let receive!: (event: EventEnvelope) => void;
+    vi.mocked(api.sessionSubscribe).mockImplementation(async (_handle, onEvent) => { receive = onEvent; });
+    expect(await useStore.getState().prepareQuotaContinuation("source", { provider: "gemini" })).toBe("next");
+    useStore.setState({ settings: askSettings, view: { kind: "workspace", workspaceId: "workspace" } });
+    const settled = (sequence: string) => receive({ apiVersion: 1, session: targetHandle, sequence,
+      payload: { type: "turn", kind: "foreground", effect: "settled", phase: "failed", rateLimit: {} },
+    });
+    settled("1");
+    await vi.waitFor(() => expect(notifications.send.mock.calls).toEqual([["needs_input", "a workspace"]]));
+    settled("2");
+    await vi.waitFor(() => expect(useStore.getState().sessions.next!.projection.lastSequence).toBe("2"));
+    expect(notifications.send).toHaveBeenCalledTimes(1);
+    receive({ apiVersion: 1, session: targetHandle, sequence: "3", payload: { type: "turn", kind: "foreground", effect: "started" } });
+    settled("4");
+    await vi.waitFor(() => expect(notifications.send.mock.calls).toEqual([["needs_input", "a workspace"], ["needs_input", "a workspace"]]));
+  });
+
   it("preserves the source, team and composer and sends nothing when changing provider", async () => {
     const before = useStore.getState().sessions.source;
     expect(await useStore.getState().prepareQuotaContinuation("source", { provider: "gemini" })).toBe("next");

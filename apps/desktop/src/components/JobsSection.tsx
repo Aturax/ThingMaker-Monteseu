@@ -29,12 +29,13 @@ function JobRow({ job, sessionId, now }: { job: JobView; sessionId: string; now:
   const [expanded, setExpanded] = useState(false);
   const running = isRunning(job);
   const waiting = job.status === "waiting";
+  const choosing = waiting && Boolean(job.pendingQuotaChoice);
   const chip = running ? "chip-active" : job.status === "succeeded" ? "" : "chip-warn";
   const firstLine = job.task.split("\n")[0] ?? job.task;
   return (
     <li className="job-row">
       <div className="agent-row">
-        <span className={`chip small ${chip}`}>{STATUS()[job.status] ?? job.status}</span>
+        <span className={`chip small ${chip}`}>{choosing ? t("Waiting for your choice") : STATUS()[job.status] ?? job.status}</span>
         <strong>{job.worker}</strong>
         <ProviderBadge provider={job.provider} />
         <span className="small muted">
@@ -51,12 +52,12 @@ function JobRow({ job, sessionId, now }: { job: JobView; sessionId: string; now:
             {t("open worker")}
           </button>
         )}
-        {waiting && (
+        {waiting && !choosing && (
           <button className="link small" onClick={() => void retryJob(sessionId, job.id)} title={t("Try again now instead of waiting")} type="button">
             {t("retry now")}
           </button>
         )}
-        {(running || waiting) && (
+        {(running || (waiting && !choosing)) && (
           <button className="link small" onClick={() => void cancelJob(sessionId, job.id)} type="button">
             {t("cancel")}
           </button>
@@ -66,7 +67,7 @@ function JobRow({ job, sessionId, now }: { job: JobView; sessionId: string; now:
         <span className="mono muted">{job.id}</span> {firstLine}
       </p>
       {job.reroutedFrom && <p className="small chip-warn-text">{t("Rerouted from {worker}.", { worker: job.reroutedFrom })}</p>}
-      {waiting && (
+      {waiting && !choosing && (
         <p className="small job-waiting">
           {t("Waiting: {reason}.", { reason: job.waitingReason ?? t("a temporary limit") })}{" "}
           {job.retryAtUnixMs !== undefined && (

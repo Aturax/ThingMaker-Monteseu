@@ -97,6 +97,8 @@ export type Projection = {
   quota: QuotaSnapshot | null;
   /** Whether this session's latest reading or failure reported exhaustion. */
   quotaFailure: boolean;
+  quotaRefusalId: string | undefined;
+  quotaRetrySafeRequestId: string | undefined;
   quotaHops: Map<string, QuotaHop>;
   quotaHandoff: { provider: Provider; accountId: string } | undefined;
   quotaResetAt: number | undefined;
@@ -148,6 +150,8 @@ export function emptyProjection(): Projection {
     exit: null,
     quota: null,
     quotaFailure: false,
+    quotaRefusalId: undefined,
+    quotaRetrySafeRequestId: undefined,
     quotaHops: new Map(),
     quotaHandoff: undefined,
     quotaResetAt: undefined,
@@ -343,12 +347,17 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
       projection.quotaHops.set("prompt-" + hop.requestId, hop);
       projection.quota = null;
       projection.quotaFailure = false;
+      projection.quotaRefusalId = undefined;
+      projection.quotaRetrySafeRequestId = undefined;
       projection.quotaHandoff = undefined;
       projection.quotaResetAt = undefined;
       break;
     }
     case "quota_handoff":
       projection.quotaHandoff = { provider: payload.provider, accountId: payload.accountId };
+      break;
+    case "quota_retry_safe":
+      if (projection.quotaFailure) projection.quotaRetrySafeRequestId = payload.requestId;
       break;
     case "diagnostic":
       // Older sessions stored the protocol's housekeeping as diagnostics;
@@ -367,6 +376,8 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
         if (payload.kind === "foreground") {
           projection.foreground = "running";
           projection.quotaFailure = false;
+          projection.quotaRefusalId = undefined;
+          projection.quotaRetrySafeRequestId = undefined;
           projection.quotaResetAt = undefined;
           projection.quotaHandoff = undefined;
           projection.foregroundStarts += 1;
@@ -443,6 +454,7 @@ export function applyEvent(projection: Projection, envelope: EventEnvelope): Pro
       projection.snapshotNeeded = true;
       break;
   }
+  if (projection.quotaFailure) projection.quotaRefusalId ??= envelope.sequence;
   return projection;
 }
 

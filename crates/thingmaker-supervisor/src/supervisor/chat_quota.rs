@@ -68,10 +68,12 @@ pub(super) struct Switch {
 }
 
 impl ChatQuota {
-    pub(super) fn enabled(&self) -> bool {
+    pub(super) fn mode(&self) -> quota_fallback::QuotaFallbackMode {
         self.storage
             .lock()
-            .is_ok_and(|storage| quota_fallback::quota_fallback_enabled(&storage).unwrap_or(false))
+            .ok()
+            .and_then(|storage| quota_fallback::quota_fallback_mode(&storage).ok())
+            .unwrap_or_default()
     }
 
     pub(super) fn ordinary_chat(&self, native: &str) -> bool {
@@ -185,7 +187,7 @@ impl ChatQuota {
     }
 
     pub(super) fn recheck(&self, target: &Target, now: u64) -> Option<DesktopError> {
-        if !self.enabled() {
+        if self.mode() != quota_fallback::QuotaFallbackMode::Auto {
             return Some(DesktopError::cancelled(
                 "Chat quota fallback was disabled while the account was opening",
             ));

@@ -130,6 +130,10 @@ fn job_value(job: &JobView, full: bool) -> Value {
         "provider": job.provider.as_str(),
         "status": job.status,
     });
+    if let Some(choice) = &job.pending_quota_choice {
+        value["pending_quota_choice"] = json!(choice);
+        value["note"] = json!("The user is deciding how to continue. Do not re-delegate this task.");
+    }
     if let Some(model) = &job.model {
         value["model"] = json!(model);
     }
@@ -201,12 +205,14 @@ async fn call_tool(delegation: &Delegation, session: &str, name: &str, arguments
             // Any one job by default: the orchestrator refills a slot the
             // moment it frees, rather than idling behind the slowest job.
             let any = string("mode").as_deref() != Some("all");
-            match delegation.await_jobs(session, &ids, timeout, any).await {
+            match delegation.await_jobs_for_model(session, &ids, timeout, any).await {
                 Ok(jobs) => {
                     let pending = jobs.iter().filter(|job| !job.status.is_finished()).count();
                     let waiting = jobs.iter().filter(|job| job.status == super::jobs::JobStatus::Waiting).count();
                     let mut value = json!({ "jobs": jobs.iter().map(job_for_model).collect::<Vec<_>>() });
-                    if waiting > 0 {
+                    if jobs.iter().any(|job| job.pending_quota_choice.is_some()) {
+                        value["note"] = json!("The user is deciding how to continue paused jobs. Do not re-delegate those tasks.");
+                    } else if waiting > 0 {
                         value["note"] = json!(format!(
                             "{pending} not finished, {waiting} of them waiting out a temporary limit; they retry by themselves at retries_at. Carry on with other work and await them again later, or cancel them."
                         ));

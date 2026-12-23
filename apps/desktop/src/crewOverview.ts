@@ -6,11 +6,12 @@
  *
  * Workers a lead started for its team are not cards of their own: they show
  * on their lead's card. Permission requests are answered by the workspace's
- * trust, so "needs you" only ever means a Big Thing waiting on an answer.
+ * trust. Big Thing questions and quota choices can both need an answer.
  */
 import { PROVIDER_LABELS, type Combo, type CrewDigest, type CrewDigestSession, type CrewState, type JobView, type PlanEntry, type Provider, type RepositoryInfo, type SessionRecord, type ToolPatch, type WorkspaceRecord } from "@thingmaker/contracts";
 import { t } from "./i18n";
 import { stepDoing, stepOf } from "./toolSteps";
+import { jobAttention } from "./team";
 import type { AttentionKind, LiveSession } from "./store";
 import type { BotState } from "./components/TinyBot";
 
@@ -66,8 +67,8 @@ function capitalize(text: string): string {
 }
 
 /** How a session stands, from its attention, its turn and its helpers. */
-export function crewState(session: Pick<LiveSession, "attention" | "projection">, openJobs: number): CrewState {
-  const attention: AttentionKind = session.attention;
+export function crewState(session: Pick<LiveSession, "attention" | "projection">, openJobs: number, jobs?: JobView[]): CrewState {
+  const attention: AttentionKind = jobAttention(session.attention, jobs);
   if (attention === "needs_input") return "needs";
   if (session.projection.quotaFailure && !RUNNING.has(session.projection.foreground)) return "failed";
   if (RUNNING.has(session.projection.foreground) || openJobs > 0) return "working";
@@ -132,7 +133,7 @@ export function crewCards(input: CrewInput): CrewCard[] {
     const roots = workspace ? [workspace.canonicalRoot, workspace.displayPath] : [];
     const jobs = input.jobs[id] ?? [];
     const open = jobs.filter((job) => OPEN_JOB.has(job.status));
-    const state = crewState(session, open.length);
+    const state = crewState(session, open.length, open);
     const plan = planOf(session);
     const done = plan.filter((entry) => entry.status === "completed").length;
     const current = plan.find((entry) => entry.status === "in_progress") ?? plan.find((entry) => entry.status !== "completed");

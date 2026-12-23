@@ -84,11 +84,13 @@ export type UsageResume = {
   /** Ticked by the session's autopilot rather than by hand: turning
    *  autopilot off takes it away. */
   by?: "autopilot";
+  /** Ask mode can arm explicitly from the reset in the typed refusal. */
+  useTypedReset?: boolean;
 };
 
 /** What the scheduler needs to know about a session. */
 export type ResumeView = {
-  projection: Pick<Projection, "foreground" | "foregroundStarts" | "quotaFailure" | "quota" | "queue">;
+  projection: Pick<Projection, "foreground" | "foregroundStarts" | "quotaFailure" | "quota" | "queue"> & Partial<Pick<Projection, "quotaResetAt">>;
   /** A prompt or steer of the person's on its way. */
   sending: boolean;
   archived: boolean;
@@ -112,7 +114,10 @@ export function resumeStep(entry: UsageResume, view: ResumeView | null, now: num
     if (p.foregroundStarts > entry.awaiting) return { kind: "stop" };
     if (ACTIVE.has(p.foreground)) return { kind: "wait", fireAt: null };
     // The continue ran. Hit the limit again: wait for the next reset.
-    if (p.quotaFailure) return { kind: "rearm", entry: { armed: true, starts: p.foregroundStarts, ...(entry.firedForReset !== undefined ? { firedForReset: entry.firedForReset } : {}), ...(entry.by ? { by: entry.by } : {}) } };
+    if (p.quotaFailure) {
+      const { awaiting: _started, ...armed } = entry;
+      return { kind: "rearm", entry: { ...armed, starts: p.foregroundStarts } };
+    }
     return { kind: "stop" };
   }
   if (p.foregroundStarts !== entry.starts || view.sending || p.queue.sending) return { kind: "stop" };
@@ -121,7 +126,7 @@ export function resumeStep(entry: UsageResume, view: ResumeView | null, now: num
   // Another turn starting changes the count above, and cancels instead.
   if (ACTIVE.has(p.foreground)) return { kind: "wait", fireAt: null };
   if (!p.quotaFailure) return { kind: "stop" };
-  const reset = quotaResetAt(p.quota);
+  const reset = (entry.useTypedReset ? p.quotaResetAt : undefined) ?? quotaResetAt(p.quota);
   if (reset === null) {
     return entry.firedForReset !== undefined ? { kind: "stop", problem: t("The limit was reached again and no reset time was given. Continue by hand when it lifts.") } : { kind: "stop" };
   }

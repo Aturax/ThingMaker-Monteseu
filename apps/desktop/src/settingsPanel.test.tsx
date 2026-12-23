@@ -124,16 +124,36 @@ describe("Settings", () => {
       } as never);
     };
 
-    it("is off by default and persists the toggle", async () => {
+    it("is off by default and saves the mode and legacy flag together", async () => {
       const saveSettings = vi.fn(async () => undefined);
       useStore.setState({ view: { kind: "settings", tab: "models" }, saveSettings } as never);
       render(<SettingsPanel />);
-      const toggle = screen.getByRole("switch", { name: "Switch account when a limit is reached" });
-      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      const chooser = screen.getByRole("button", { name: "When a usage limit is reached" });
+      expect(chooser.textContent).toBe("Off");
       expect(screen.queryByText("Cooling down")).toBeNull();
-      fireEvent.click(toggle);
-      expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ quotaFallbackEnabled: true }));
+      fireEvent.click(chooser);
+      fireEvent.click(screen.getByRole("option", { name: /Ask me/ }));
+      expect(saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ quotaFallbackMode: "ask", quotaFallbackEnabled: false }));
+      fireEvent.click(chooser);
+      fireEvent.click(screen.getByRole("option", { name: /Automatic/ }));
+      expect(saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ quotaFallbackMode: "auto", quotaFallbackEnabled: true }));
+      await act(async () => { open(); });
+      fireEvent.click(chooser);
+      fireEvent.click(screen.getByRole("option", { name: /Off/ }));
+      expect(saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ quotaFallbackMode: "off", quotaFallbackEnabled: false }));
+    });
+
+    it.each([
+      [{ quotaFallbackEnabled: true }, "Automatic", true],
+      [{ quotaFallbackEnabled: false }, "Off", false],
+      [{ quotaFallbackMode: "ask", quotaFallbackEnabled: false }, "Ask me", true],
+      [{ quotaFallbackMode: "off", quotaFallbackEnabled: true }, "Off", false],
+    ])("maps %j to %s", async (extra, label, cooling) => {
+      open({ settings: { ...settings, ...extra } });
+      render(<SettingsPanel />);
       await act(async () => {});
+      expect(screen.getByRole("button", { name: "When a usage limit is reached" }).textContent).toBe(label);
+      expect(Boolean(screen.queryByText("Cooling down"))).toBe(cooling);
     });
 
     it("lists the accounts cooling down and resets one or all", async () => {

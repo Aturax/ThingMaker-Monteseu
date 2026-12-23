@@ -11629,6 +11629,21 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   margin-top: 10px;
 }
 
+.quota-choice-list {
+  max-height: 45vh;
+  overflow: auto;
+}
+
+.quota-choice-list summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.quota-choice-list .select {
+  min-width: 0;
+  max-width: 100%;
+}
+
 /* ---------- Crew: Home, the house button and the desktop widget ---------- */
 
 .home-button {

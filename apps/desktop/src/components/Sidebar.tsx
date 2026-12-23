@@ -5,6 +5,7 @@ import { PhoneAppSettings } from "../remote/PhoneAppSettings";
 import type { Provider, QuickChat, UsageSnapshot } from "@thingmaker/contracts";
 import { PROVIDERS, PROVIDER_LABELS } from "@thingmaker/contracts";
 import { useStore, sessionTitle, basenameOf as basename, isWorkerIn, sessionContinuation } from "../store";
+import { jobAttention } from "../team";
 import { api } from "../ipc";
 import { ProviderBadge } from "./ProviderMark";
 import { NavArrows } from "./TopBar";
@@ -677,7 +678,10 @@ const SESSION_ORDERS_KEY = "thingmaker.sidebar.sessionOrders";
  */
 function HomeButton() {
   const active = useStore((s) => s.view.kind === "home");
-  const waiting = useStore((s) => Object.entries(s.sessions).filter(([id, session]) => (session.attention === "needs_input" || session.attention === "failed") && !isWorkerIn(s, id, session)).length);
+  const waiting = useStore((s) => Object.entries(s.sessions).filter(([id, session]) => {
+    const attention = jobAttention(session.attention, s.jobs[id]);
+    return (attention === "needs_input" || attention === "failed") && !isWorkerIn(s, id, session);
+  }).length);
   const setView = useStore((s) => s.setView);
   const label = waiting > 0 ? t("Home: {n} need you", { n: waiting }) : t("Home: your crew");
   return (
@@ -754,6 +758,7 @@ export function Sidebar() {
   const workspaces = useStore((s) => s.workspaces);
   const inspections = useStore((s) => s.inspections);
   const sessions = useStore((s) => s.sessions);
+  const jobs = useStore((s) => s.jobs);
   const sessionOrder = useStore((s) => s.sessionOrder);
   const view = useStore((s) => s.view);
   const selectWorkspace = useStore((s) => s.selectWorkspace);
@@ -944,7 +949,7 @@ export function Sidebar() {
       provider: session.snapshot.provider,
       label: (session.snapshot.agentSessionId && overlay.get(session.snapshot.agentSessionId)) || sessionTitle(session, workspaceRecords),
       liveId: session.handle.id,
-      attention: session.attention,
+      attention: jobAttention(session.attention, jobs[session.handle.id]),
       running: session.projection.foreground === "running" || session.projection.foreground === "cancelling" || session.projection.foreground === "awaiting_user",
       exited: session.projection.process === "exited",
       updated: undefined,

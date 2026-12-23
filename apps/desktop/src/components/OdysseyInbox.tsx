@@ -11,6 +11,7 @@
 import { useMemo, useState } from "react";
 import type { OdysseyView, PlanChangeRecord, QuestionRecord } from "@thingmaker/contracts";
 import { useStore } from "../store";
+import { jobAttention } from "../team";
 import { ASK_KIND_LABEL, type AskKind } from "../odysseyAsk";
 import { inboxItems, type InboxItem } from "../odysseyInbox";
 import { exhaustedCeiling } from "../odysseyRunner";
@@ -32,7 +33,7 @@ export function useInboxItems(sessionId: string, view: OdysseyView | null | unde
   const questions = useStore((s) => s.odysseyQuestions[sessionId]);
   const planChanges = useStore((s) => s.odysseyPlanChanges[sessionId]);
   const amendments = useStore((s) => s.odysseyAmendments[sessionId]);
-  const attention = useStore((s) => s.sessions[sessionId]?.attention ?? null);
+  const attention = useStore((s) => jobAttention(s.sessions[sessionId]?.attention ?? "none", s.jobs[sessionId]));
   return useMemo(
     () =>
       view

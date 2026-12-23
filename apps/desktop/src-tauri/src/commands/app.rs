@@ -15,6 +15,7 @@ use super::{CommandResult, storage_error};
 use crate::state::AppState;
 
 pub use thingmaker_supervisor::quota_fallback::NOTIFICATION_SETTINGS_KEY as SETTINGS_KEY;
+use thingmaker_supervisor::quota_fallback::QuotaFallbackMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +56,8 @@ pub struct NotificationSettings {
     pub reply_suggestion_provider: Option<thingmaker_supervisor::agents::Provider>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_fallback_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_fallback_mode: Option<QuotaFallbackMode>,
     pub voice_cleanup_model: Option<String>,
     pub voice_cleanup_provider: Option<thingmaker_supervisor::agents::Provider>,
     pub voice_input_device: Option<String>,
@@ -113,6 +116,7 @@ impl Default for NotificationSettings {
             reply_suggestion_model: None,
             reply_suggestion_provider: None,
             quota_fallback_enabled: None,
+            quota_fallback_mode: None,
             voice_cleanup_model: None,
             voice_cleanup_provider: None,
             voice_input_device: None,
@@ -121,6 +125,21 @@ impl Default for NotificationSettings {
             crew_widget: CrewWidgetMode::Off,
             crew_widget_corner: CrewWidgetCorner::TopRight,
             crew_chime: true,
+        }
+    }
+}
+
+impl NotificationSettings {
+    fn normalize_quota_fallback(&mut self, previous: &Self) {
+        // The legacy toggle echoes the settings it read and changes only the bool.
+        if self.quota_fallback_mode == previous.quota_fallback_mode
+            && self.quota_fallback_enabled.is_some()
+            && self.quota_fallback_enabled != previous.quota_fallback_enabled
+        {
+            self.quota_fallback_mode = None;
+        }
+        if let Some(mode) = self.quota_fallback_mode {
+            self.quota_fallback_enabled = Some(mode == QuotaFallbackMode::Auto);
         }
     }
 }
@@ -134,11 +153,15 @@ fn valid_clock(value: &str) -> bool {
 }
 
 pub fn load_settings(state: &AppState) -> NotificationSettings {
-    state
+    let mut settings = state
         .with_storage(|storage| storage.setting_get::<NotificationSettings>(SETTINGS_KEY, GLOBAL_SCOPE))
         .ok()
         .flatten()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(mode) = settings.quota_fallback_mode {
+        settings.quota_fallback_enabled = Some(mode == QuotaFallbackMode::Auto);
+    }
+    settings
 }
 
 #[tauri::command]
@@ -147,9 +170,11 @@ pub fn settings_get(state: State<'_, AppState>) -> CommandResult<NotificationSet
 }
 
 #[tauri::command]
-pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>, app: AppHandle) -> CommandResult<NotificationSettings> {
+pub fn settings_set(mut settings: NotificationSettings, state: State<'_, AppState>, app: AppHandle) -> CommandResult<NotificationSettings> {
     // Choosing a corner puts a dragged widget back in it.
-    let corner_changed = load_settings(&state).crew_widget_corner != settings.crew_widget_corner;
+    let previous = load_settings(&state);
+    let corner_changed = previous.crew_widget_corner != settings.crew_widget_corner;
+    settings.normalize_quota_fallback(&previous);
     if !valid_clock(&settings.quiet_hours_start) || !valid_clock(&settings.quiet_hours_end) {
         return Err(DesktopError::io("quiet hours must be HH:MM (24-hour)"));
     }
@@ -175,6 +200,7 @@ pub fn settings_set(settings: NotificationSettings, state: State<'_, AppState>, 
     state
         .with_storage(|storage| storage.setting_set(SETTINGS_KEY, GLOBAL_SCOPE, &settings))
         .map_err(storage_error)?;
+    if let Some(delegation) = state.delegation.get() { delegation.quota_mode_changed(); }
     // The widget follows its setting at once.
     if corner_changed {
         super::crew::forget_position(&app);
@@ -306,6 +332,28 @@ pub async fn app_activity(state: State<'_, AppState>) -> CommandResult<Vec<Sessi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_quota_toggle_can_change_an_echoed_mode() {
+        let previous = super::NotificationSettings {
+            quota_fallback_mode: Some(super::QuotaFallbackMode::Ask),
+            quota_fallback_enabled: Some(false),
+            ..Default::default()
+        };
+        // Saving another setting while in ask keeps ask.
+        let mut unrelated = previous.clone();
+        unrelated.normalize_quota_fallback(&previous);
+        assert_eq!(unrelated.quota_fallback_mode, Some(super::QuotaFallbackMode::Ask));
+        assert_eq!(unrelated.quota_fallback_enabled, Some(false));
+        let mut toggled = super::NotificationSettings { quota_fallback_enabled: Some(true), ..previous.clone() };
+        toggled.normalize_quota_fallback(&previous);
+        assert_eq!(toggled.quota_fallback_mode, None);
+        assert_eq!(toggled.quota_fallback_enabled, Some(true));
+        let mut changed = super::NotificationSettings { quota_fallback_mode: Some(super::QuotaFallbackMode::Auto), quota_fallback_enabled: Some(false), ..previous.clone() };
+        changed.normalize_quota_fallback(&previous);
+        assert_eq!(changed.quota_fallback_mode, Some(super::QuotaFallbackMode::Auto));
+        assert_eq!(changed.quota_fallback_enabled, Some(true));
+    }
+
     use super::*;
 
     #[test]

@@ -58,7 +58,7 @@ import { CREW_OPEN_EVENT, EMPTY_COMBO, JOB_EVENT, TEAM_CHAT_EVENT, type TeamChat
 import { isLocalChat } from "./localModels";
 import { HANDOFF_SPLIT, handoffBrief, hasConversation, helperPresetFrom, newPreset, readHelperPresets, readPresets, uniqueName, upsertHelperPreset, upsertJob, upsertPreset, withoutHandoff, type HelperPreset } from "./team";
 import { copiesItself, forkBranch, forkTitle, type ForkPoint } from "./fork";
-import { sessionUsesActiveAccount } from "./quotaRecovery";
+import { asksAboutQuota, refusedPrompt, sessionUsesActiveAccount } from "./quotaRecovery";
 import { continuityBrief, continuityMarkdown } from "./continuity";
 import type { CatalogItem, CatalogStatus, OrchestratorChoice } from "@thingmaker/contracts";
 import { sourceFor, type CatalogEntry } from "./catalog";
@@ -137,6 +137,9 @@ export type LiveSession = {
   inFlightRequestId: string | null;
   /** Local feedback only; the supervisor's echo/queue replaces it. */
   pendingPrompt?: { requestId: string; text: string; attachments: AttachmentSnapshot[]; mentions: Mention[]; queued: boolean; accepted: boolean } | undefined;
+  /** Original composer payload, available for a proven refusal of this request. */
+  lastSubmittedPrompt?: NonNullable<LiveSession["pendingPrompt"]>;
+  continuedQuotaRefusalId?: string;
   steerInFlight: boolean;
   attention: AttentionKind;
   openedAt: number;
@@ -463,12 +466,12 @@ type State = {
    */
   handOff: (sessionId: string, provider: Provider, preset?: TeamPreset) => Promise<void>;
   /** Prepares an editable continuation after exhaustion; never sends a prompt. */
-  prepareQuotaContinuation: (sessionId: string, target: { provider: Provider; accountId?: string }) => Promise<string | null>;
+  prepareQuotaContinuation: (sessionId: string, target: { provider: Provider; accountId?: string; model?: string; effort?: string | null; refusalId?: string; retryRequestId?: string }) => Promise<string | null>;
   /** "Continue after usage reset", per live session (see usageReset.ts). Kept
    *  while the app runs, not across a restart. */
   usageResume: Record<string, UsageResume>;
   /** Turns "continue after the usage reset" on or off for a session. */
-  setUsageResume: (sessionId: string, on: boolean) => void;
+  setUsageResume: (sessionId: string, on: boolean, useTypedReset?: boolean) => void;
   /** Turns it off by itself, with the reason when there is one to show. */
   endUsageResume: (sessionId: string, problem?: string) => void;
   /** Keeps it on for the next reset, after a continue the limit refused. */
@@ -1286,13 +1289,18 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
     let turnStartedAt = current.turnStartedAt;
     let liveTurnAt = current.liveTurnAt;
     const worker = isWorkerSession(get, id, current);
+    const goal = get().odyssey[id]?.goal;
+    const ask = asksAboutQuota(get().settings) && ACCOUNT_PROVIDERS.includes(current.snapshot.provider)
+      && (!goal || goal.state === "complete" || goal.state === "abandoned");
     for (const event of events) {
       if (BigInt(event.sequence) <= BigInt(current.projection.lastSequence)) continue;
       applyEvent(current.projection, event);
+      const payload = event.payload;
       // A worker reports to its orchestrator, whose Agents tab shows it; its
       // own turns finishing are not the user's to acknowledge.
-      if (!viewing && !worker) attention = attentionFor(event, attention);
-      const payload = event.payload;
+      const quotaOutcome = ask && current.projection.quotaFailure
+        && (payload.type === "exited" || (payload.type === "turn" && payload.effect === "settled" && payload.kind === "foreground"));
+      if (!viewing && !worker && !quotaOutcome) attention = attentionFor(event, attention);
       if (payload.type === "turn" && payload.effect === "started" && payload.kind === "foreground") {
         turnStartedAt = Date.now();
         liveTurnAt = turnStartedAt;
@@ -1323,6 +1331,11 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
       }
     }
     if (viewing) attention = "none";
+    const refusal = current.projection.quotaRefusalId;
+    if (!worker && refusal && current.projection.quotaFailure && ask
+      && !["running", "awaiting_user", "cancelling"].includes(current.projection.foreground)) {
+      notifyQuotaInput(get(), current.workspaceId, `chat:${id}:${refusal}`);
+    }
     set({ sessions: { ...get().sessions, [id]: { ...current, projection: { ...current.projection }, pendingPrompt: current.pendingPrompt && !promptPublished(current.projection, current.pendingPrompt.requestId) ? current.pendingPrompt : undefined, attention, turnStartedAt, ...(liveTurnAt !== undefined ? { liveTurnAt } : {}), lastEventAt: Date.now() } } });
     if (announcement) get().announce(announcement);
     if (!viewing && attention !== "none" && attention !== current.attention) {
@@ -1396,6 +1409,22 @@ function refreshAccountModels(get: Get, set: Set, provider: Provider) {
 /** Receipt checks under way, by session and token, so a card redrawn while one runs does not ask again. */
 const teamChatChecks = new Set<string>();
 const accountQuotaPolls = new Set<Provider>();
+const notifiedQuotaChoices = new Set<string>();
+
+function notifyQuotaChoice(state: State, job: JobView) {
+  const choice = job.pendingQuotaChoice;
+  const session = state.sessions[job.orchestrator];
+  if (job.status === "waiting" && choice && session) notifyQuotaInput(state, session.workspaceId, `job:${choice.id}`);
+}
+
+function notifyQuotaInput(state: State, workspaceId: string, id: string) {
+  if (IS_REMOTE || notifiedQuotaChoices.has(id)) return;
+  notifiedQuotaChoices.add(id);
+  if (state.settings && shouldNotify(state.settings, "needs_input", workspaceId)) {
+    const workspace = state.workspaces.find((entry) => entry.id === workspaceId);
+    void notify("needs_input", workspace ? basenameOf(workspace.displayPath) : t("a workspace"));
+  }
+}
 
 export const useStore = create<State>((set, get) => ({
   providers: null,
@@ -3118,12 +3147,19 @@ export const useStore = create<State>((set, get) => ({
   async loadTeam(sessionId) {
     const session = get().sessions[sessionId];
     if (!session) return;
+    const before = get().jobs[sessionId];
     try {
       const [combo, jobs] = await Promise.all([api.delegationComboGet(session.handle), api.delegationJobs(session.handle)]);
+      if (get().sessions[sessionId]?.handle !== session.handle) return;
+      // Keep job events that arrived while the snapshot was loading.
+      const current = get().jobs[sessionId] ?? [];
+      const updated = current.filter((entry) => entry !== before?.find((job) => job.id === entry.id));
+      const latest = updated.reduce(upsertJob, jobs);
       set({
         teams: combo ? { ...get().teams, [sessionId]: combo } : get().teams,
-        jobs: { ...get().jobs, [sessionId]: jobs },
+        jobs: { ...get().jobs, [sessionId]: latest },
       });
+      for (const job of latest) notifyQuotaChoice(get(), job);
     } catch {
       // A worker session, or delegation unavailable: no team to show.
     }
@@ -3217,6 +3253,7 @@ export const useStore = create<State>((set, get) => ({
   noteJob(job) {
     const previous = get().jobs[job.orchestrator]?.find((existing) => existing.id === job.id);
     set({ jobs: { ...get().jobs, [job.orchestrator]: upsertJob(get().jobs[job.orchestrator], job) } });
+    notifyQuotaChoice(get(), job);
     // A worker closed for being idle is archived by the host: the sidebar
     // reads the rows again so it leaves the live list.
     if (job.workerClosed && !previous?.workerClosed) {
@@ -3417,6 +3454,8 @@ export const useStore = create<State>((set, get) => ({
       if (!session || (!session.projection.quotaHandoff &&
         (session.projection.attachment !== "attached" || session.projection.process === "exited"))) refuse(t("The source session changed while the continuation was opening. Try again."));
       if (!session!.projection.quotaFailure) refuse(t("This session has not reported an exhausted usage limit."));
+      if (target.refusalId !== undefined && (!asksAboutQuota(get().settings) || session!.projection.quotaRefusalId !== target.refusalId
+        || session!.continuedQuotaRefusalId === target.refusalId)) refuse(t("The source session changed while the continuation was opening. Try again."));
       const projection = session!.projection;
       if (session!.inFlightRequestId || session!.pendingPrompt || session!.steerInFlight
         || ["running", "awaiting_user", "cancelling"].includes(projection.foreground)
@@ -3440,9 +3479,10 @@ export const useStore = create<State>((set, get) => ({
       const source = checkSource();
       const sourceAgent = source.snapshot.agentSessionId;
       if (!sourceAgent || !ACCOUNT_PROVIDERS.includes(target.provider)) refuse(t("Choose another signed-in account or provider."));
-      const [accounts, snapshot, jobs, combo, goal] = await Promise.all([
+      const [accounts, snapshot, jobs, combo, goal, targets] = await Promise.all([
         api.accountsList(target.provider), api.sessionSnapshot(source.handle), api.delegationJobs(source.handle),
         api.delegationComboGet(source.handle), api.odysseyForSession(source.workspaceId, sourceAgent!),
+        target.refusalId !== undefined ? api.sessionQuotaTargets(source.handle) : Promise.resolve(null),
       ]);
       checkSource();
       checkSnapshot(snapshot);
@@ -3452,16 +3492,23 @@ export const useStore = create<State>((set, get) => ({
       const provider = get().providers?.find((entry) => entry.provider === target.provider);
       if (!provider?.resolved || !account || account.provider !== target.provider || account.auth?.loggedIn !== true || account.auth.setupRequired
         || (snapshot.provider === target.provider && (snapshot.accountId ?? "default") === account.id)) refuse(t("Choose another signed-in account or provider."));
+      if (targets) {
+        const selected = targets.find((entry) => entry.provider === target.provider && entry.accountId === account.id);
+        const model = selected?.models.find((entry) => entry.id === target.model);
+        if (!selected || selected.disabledReason || !model || model.disabledReason || (target.effort && !model.efforts.includes(target.effort))) {
+          refuse(t(model?.disabledReason ?? selected?.disabledReason ?? "The selected account, model or effort is no longer available."));
+        }
+      }
       const options = asConfigOptions(source.projection.configOptions ?? source.snapshot.configOptions);
       const configValue = (id: string) => {
         const value = options.find((option) => option.configId === id)?.currentValue;
         return typeof value === "string" && value !== "default" ? value : undefined;
       };
-      const model = snapshot.provider === target.provider ? configValue("model") : undefined;
-      const effort = snapshot.provider === target.provider ? options.find((option) => isEffortOption(option.configId))?.currentValue : undefined;
+      const model = target.model ?? (snapshot.provider === target.provider ? configValue("model") : undefined);
+      const effort = target.model ? target.effort : snapshot.provider === target.provider ? options.find((option) => isEffortOption(option.configId))?.currentValue : undefined;
       const response = await api.sessionOpen({
         workspaceId: source.workspaceId, mode: { mode: "new" }, provider: target.provider, accountId: account.id,
-        ...launchDefaults(get().sessionDefaults, target.provider),
+        ...(!target.model ? launchDefaults(get().sessionDefaults, target.provider) : {}),
         ...(model ? { model } : {}), ...(typeof effort === "string" ? { reasoningEffort: effort } : {}), combo: combo ?? EMPTY_COMBO,
       });
       opened = response.handle;
@@ -3484,10 +3531,14 @@ export const useStore = create<State>((set, get) => ({
       // Copy the latest composer state, including edits made during startup.
       checkSource();
       await validateLeaderSource(get, source, sequence, true);
+      const finalSource = checkSource();
+      const original = target.refusalId !== undefined && target.retryRequestId ? refusedPrompt(finalSource) : undefined;
+      const retry = original?.requestId === target.retryRequestId ? original : undefined;
       set({
-        drafts: { ...get().drafts, [opened.id]: get().drafts[sessionId]?.length ? get().drafts[sessionId]! : t("Continue from where the previous session stopped.") },
-        attachments: { ...get().attachments, [opened.id]: [...(get().attachments[sessionId] ?? [])] },
-        mentions: { ...get().mentions, [opened.id]: [...(get().mentions[sessionId] ?? [])] },
+        ...(target.refusalId !== undefined ? { sessions: { ...get().sessions, [sessionId]: { ...finalSource, continuedQuotaRefusalId: target.refusalId } } } : {}),
+        drafts: { ...get().drafts, [opened.id]: retry?.text ?? (get().drafts[sessionId]?.length ? get().drafts[sessionId]! : t("Continue from where the previous session stopped.")) },
+        attachments: { ...get().attachments, [opened.id]: [...(retry?.attachments ?? get().attachments[sessionId] ?? [])] },
+        mentions: { ...get().mentions, [opened.id]: [...(retry?.mentions ?? get().mentions[sessionId] ?? [])] },
         teams: { ...get().teams, [opened.id]: combo ?? EMPTY_COMBO },
         sideBrief: { ...get().sideBrief, [opened.id]: brief },
         continuations: { ...get().continuations, [destinationAgent]: continuation },
@@ -3498,6 +3549,7 @@ export const useStore = create<State>((set, get) => ({
       // Continuing elsewhere replaces waiting out the limit here.
       get().endUsageResume(sessionId);
       get().selectSession(key);
+      if (retry) await get().send(key);
       void get().renameSession(source.workspaceId, destinationAgent, sessionTitle(current));
       return key;
     } catch (error) {
@@ -4031,14 +4083,14 @@ export const useStore = create<State>((set, get) => ({
     set({ drafts: { ...get().drafts, [sessionId]: draft } });
   },
 
-  setUsageResume(sessionId, on) {
+  setUsageResume(sessionId, on, useTypedReset) {
     const { [sessionId]: _previous, ...rest } = get().usageResume;
     const session = get().sessions[sessionId];
     if (!on || !session) {
       set({ usageResume: rest });
       return;
     }
-    set({ usageResume: { ...rest, [sessionId]: { armed: true, starts: session.projection.foregroundStarts } } });
+    set({ usageResume: { ...rest, [sessionId]: { armed: true, starts: session.projection.foregroundStarts, ...(useTypedReset ? { useTypedReset } : {}) } } });
   },
 
   endUsageResume(sessionId, problem) {
@@ -4126,7 +4178,7 @@ export const useStore = create<State>((set, get) => ({
     // Marked before anything is awaited, so the turn it starts is known as its own.
     set({
       usageResume: { ...get().usageResume, [sessionId]: { ...entry, awaiting: session.projection.foregroundStarts + 1, firedForReset: resetAt } },
-      sessions: { ...get().sessions, [sessionId]: { ...session, inFlightRequestId: requestId, pendingPrompt } },
+      sessions: { ...get().sessions, [sessionId]: { ...session, inFlightRequestId: requestId, pendingPrompt, lastSubmittedPrompt: pendingPrompt } },
     });
     const fail = (message: string) => get().endUsageResume(sessionId, t("Could not continue after the reset: {reason}", { reason: describeError(message).short }));
     try {
@@ -4158,7 +4210,7 @@ export const useStore = create<State>((set, get) => ({
     const pendingPrompt = { requestId, text: draft, attachments, mentions, queued: false, accepted: false };
     const started = performance.now();
     set({
-      sessions: { ...get().sessions, [sessionId]: { ...session, inFlightRequestId: requestId, pendingPrompt } },
+      sessions: { ...get().sessions, [sessionId]: { ...session, inFlightRequestId: requestId, pendingPrompt, lastSubmittedPrompt: pendingPrompt } },
       drafts: { ...get().drafts, [sessionId]: "" },
       attachments: { ...get().attachments, [sessionId]: [] },
       mentions: { ...get().mentions, [sessionId]: [] },

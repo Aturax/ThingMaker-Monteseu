@@ -1050,6 +1050,21 @@ runpy.run_path(fixture, run_name="__main__")
     }
 
     #[tokio::test]
+    async fn chat_quota_ask_publishes_retry_proof_only_before_work() {
+        for (flag, safe) in [("--limit", true), ("--tool-then-limit", false), ("--chat-unknown-limit", false)] {
+            let root = tempfile::tempdir().unwrap();
+            let (actor, quota) = open(root.path(), flag, false).await;
+            quota.storage.lock().unwrap().setting_set("notifications", GLOBAL_SCOPE, &serde_json::json!({ "quotaFallbackMode": "ask" })).unwrap();
+            let (_, settled) = turn(&actor, "request").await;
+            assert!(settled.iter().any(|e| matches!(e, SessionEvent::Turn(TurnEffect::Settled { rate_limit: Some(_), .. }))));
+            let history = actor.history(0, 1000).await.unwrap();
+            assert_eq!(history.iter().any(|e| matches!(&e.payload, SessionEvent::QuotaRetrySafe { request_id } if request_id == "request")), safe);
+            assert!(!history.iter().any(|e| matches!(&e.payload, SessionEvent::QuotaHop { .. } | SessionEvent::QuotaHandoff { .. })));
+            actor.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn chat_quota_keeps_an_unknown_outcome_for_confirmation() {
         let root = tempfile::tempdir().unwrap();
         let (actor, _) = open(root.path(), "--chat-unknown-limit", true).await;

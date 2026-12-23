@@ -13,6 +13,10 @@
 //! on a tool call long before real work is done.
 
 pub mod chat;
+mod quota_choice;
+
+pub use quota_choice::{QuotaChoice, QuotaChoiceScope, QuotaPickerAccount, QuotaTargetModelView, QuotaTargetView};
+use quota_choice::{ChoiceOutcome, ScopedChoice};
 
 use std::{
     collections::HashMap,
@@ -27,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::combo::{AccountKey, Combo, QuotaBook, Route, WorkerSlot, route};
-use crate::quota_fallback::{Candidate, Resolution, Wanted, resolve};
+use crate::quota_fallback::{Candidate, QuotaFallbackMode, Resolution, Wanted, resolve};
 use crate::{
     DesktopError,
     acp::updates::{ContentBlock, SessionUpdate},
@@ -124,6 +128,7 @@ struct Wait {
 enum Stop {
     Cancelled,
     GiveUp(String),
+    Ask,
 }
 
 
@@ -197,8 +202,20 @@ pub trait TeamExtension: Send + Sync {
 pub trait WorkerLauncher: Send + Sync {
     fn quota_fallback_enabled(&self) -> bool { false }
 
+    fn quota_fallback_mode(&self) -> QuotaFallbackMode {
+        QuotaFallbackMode::from_legacy(Some(self.quota_fallback_enabled()))
+    }
+
+    fn quota_picker_accounts(&self) -> BoxFuture<Vec<QuotaPickerAccount>> {
+        Box::pin(async { Vec::new() })
+    }
+
     fn quota_candidates(&self, _wanted: &Wanted) -> BoxFuture<Vec<Candidate>> {
         Box::pin(async { Vec::new() })
+    }
+
+    fn quota_switch_candidates(&self, wanted: &Wanted) -> BoxFuture<Vec<Candidate>> {
+        self.quota_candidates(wanted)
     }
 
     fn account(&self, _orchestrator: &str, slot: &WorkerSlot) -> AccountKey {
@@ -316,6 +333,8 @@ pub struct JobView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_quota_choice: Option<PendingQuotaChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at_unix_ms: Option<u64>,
     pub started_at_unix_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,6 +357,17 @@ pub struct JobView {
 pub struct JobFallback {
     pub from_account: String,
     pub to_account: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuotaChoice {
+    pub id: String,
+    pub provider: Provider,
+    pub account_id: String,
+    pub pool: super::combo::CooldownPool,
+    pub resets_at_unix_ms: Option<u64>,
     pub reason: String,
 }
 
@@ -392,6 +422,8 @@ struct JobRecord {
     slot: WorkerSlot,
     revision: Option<String>,
     substitute: bool,
+    quota_answer: Option<QuotaChoice>,
+    quota_switch_from: Option<WorkerSlot>,
     actor: Option<SessionActor>,
     /// The worker's own MCP token, while its session is open.
     token: Option<String>,
@@ -414,6 +446,7 @@ struct State {
     /// Job ids per orchestrator, oldest first.
     order: HashMap<String, Vec<String>>,
     serial: u64,
+    quota_redirects: HashMap<(AccountKey, super::combo::CooldownPool), ScopedChoice>,
     retry: RetryPolicy,
     /// Orchestrators on autopilot: their jobs wait out a usage limit until
     /// it resets, past the policy's patience and its number of tries.
@@ -505,7 +538,11 @@ impl Delegation {
     }
 
     pub(crate) fn quota_fallback_enabled(&self) -> bool {
-        self.inner.launcher.quota_fallback_enabled()
+        self.quota_fallback_mode() == QuotaFallbackMode::Auto
+    }
+
+    fn quota_fallback_mode(&self) -> QuotaFallbackMode {
+        self.inner.launcher.quota_fallback_mode()
     }
 
     pub(crate) async fn quota_candidates(&self, wanted: &Wanted) -> Vec<Candidate> {
@@ -680,15 +717,15 @@ impl Delegation {
         let (team, follow_up) = {
             let state = self.state();
             let follow_up = args.continue_job.as_deref().and_then(|id| state.jobs.get(id)).map(|record| {
-                (record.slot.name.clone(), record.substitute.then(|| record.account.clone()))
+                (record.slot.name.clone(), record.substitute.then(|| record.account.clone()), record.quota_switch_from.as_ref().map(|_| record.slot.clone()))
             });
             (state.orchestrators.get(session).map(|orchestrator| (orchestrator.root.clone(), team_for(&orchestrator.combo, args, orchestrator.provider))), follow_up)
         };
         let Some((root, team)) = team else { return Revisions::default() };
         // A follow-up stays with its own worker; a new job may go to anyone.
-        let members = team.workers.iter().filter(|slot| follow_up.as_ref().is_none_or(|(name, _)| *name == slot.name)).cloned().map(|slot| {
-            let account = follow_up.as_ref().and_then(|(_, account)| account.clone()).unwrap_or_else(|| self.inner.launcher.account(session, &slot));
-            let mut resolved = slot.clone();
+        let members = team.workers.iter().filter(|slot| follow_up.as_ref().is_none_or(|(name, _, _)| *name == slot.name)).cloned().map(|slot| {
+            let account = follow_up.as_ref().and_then(|(_, account, _)| account.clone()).unwrap_or_else(|| self.inner.launcher.account(session, &slot));
+            let mut resolved = follow_up.as_ref().and_then(|(_, _, selected)| selected.clone()).unwrap_or_else(|| slot.clone());
             resolved.account_id = Some(account.id.clone());
             let revision = self.inner.launcher.revision(session, &root, &resolved).map_err(|error| error.message);
             (slot, account, revision)
@@ -711,7 +748,8 @@ impl Delegation {
         let shown = chat_message.and_then(|id| self.state().orchestrators.get(session).and_then(|team| team.chat.summary(id)));
         let shown = shown.as_deref().unwrap_or(task);
         let now = now_unix_ms();
-        let fallback_enabled = self.quota_fallback_enabled();
+        let mode = self.quota_fallback_mode();
+        let fallback_enabled = mode == QuotaFallbackMode::Auto;
         let mut queued: Option<(Wait, u64)>;
         let mut attempt = 0;
         let (view, slot, account, reuse, root, orchestrator_provider, resume, resume_revision) = loop {
@@ -721,7 +759,7 @@ impl Delegation {
             // the disk, and other delegation calls must not wait on that. A
             // team edited in between is read again.
             let revisions = self.candidate_revisions(session, &args);
-            let quotas = self.quotas().routing_snapshot();
+            let quotas = self.quotas().routing_snapshot(mode == QuotaFallbackMode::Ask);
             let mut state = self.state();
             let Some(orchestrator) = state.orchestrators.get(session) else {
                 return Err("This session is not an orchestrator in ThingMaker.".into());
@@ -753,6 +791,8 @@ impl Delegation {
             let mut resume = None;
             let mut resume_revision = None;
             let mut substitute = false;
+            let mut quota_switch_from = None;
+            let mut follow_up_member = None;
             let (route, reuse) = match args.continue_job.as_deref().filter(|id| !id.trim().is_empty()) {
                 Some(previous) => {
                     let Some(record) = state.jobs.get(previous).filter(|record| record.view.orchestrator == session) else {
@@ -766,10 +806,21 @@ impl Delegation {
                         if attempt < 3 { continue }
                         return Err(TEAM_CHANGED.into());
                     };
-                    if !same_abilities(current, &record.slot) || record.account != account_for(current) || revision? != record.revision {
+                    if !same_abilities(current, record.quota_switch_from.as_ref().unwrap_or(&record.slot))
+                        || record.account != account_for(current) || revision? != record.revision
+                    {
                         return Err("This worker's configuration changed. Delegate a new job to start a fresh session with its current resources.".into());
                     }
-                    let route = Route { account: account_for(current), slot: current.clone(), rerouted_from: None };
+                    follow_up_member = Some(current);
+                    quota_switch_from = record.quota_switch_from.clone();
+                    let mut slot = current.clone();
+                    if quota_switch_from.is_some() {
+                        slot.provider = record.slot.provider;
+                        slot.account_id = record.slot.account_id.clone();
+                        slot.model = record.slot.model.clone();
+                        slot.effort = record.slot.effort.clone();
+                    }
+                    let route = Route { account: account_for(current), slot, rerouted_from: None };
                     substitute = record.substitute;
                     if state.jobs.values().any(|other| other.view.orchestrator == session && other.address == record.address && !other.view.status.is_finished()) {
                         return Err(format!("Job {previous}'s worker is busy with another follow-up."));
@@ -787,21 +838,26 @@ impl Delegation {
                         return Err(format!("Job {previous}'s worker is no longer open; delegate a new job instead."));
                     }
                 }
-                None => match initial_route(&combo, &args, &quotas, now, fallback_enabled, account_for) {
+                None => match initial_route(&combo, &args, &quotas, now, fallback_enabled || mode == QuotaFallbackMode::Ask, account_for) {
                     Ok(route) => (route, None),
                     Err(error) => {
                         // Only limits in the way: the job is queued to wait
                         // them out rather than refused.
                         let patient = state.patient.contains(session);
-                        let open = route(&combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], now, account_for).ok().filter(|_| state.retry.enabled || patient);
+                        let open = route(&combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], now, account_for).ok();
                         let Some(open) = open else { return Err(error) };
-                        let resets = quotas.spent_for(&open.account, open.slot.model.as_deref(), now).flatten().or_else(|| {
-                            args.capability.as_deref().and_then(|capability| quotas.capability_blocked(&open.account, capability, now))
-                        });
-                        let limit = Limit { reason: error, resets_at_unix_ms: resets, capability: None, quota: true };
+                        let account_reset = quotas.spent_for(&open.account, open.slot.model.as_deref(), now).flatten();
+                        let capability_reset = args.capability.as_deref().and_then(|capability| quotas.capability_blocked(&open.account, capability, now));
+                        let resets = account_reset.or(capability_reset);
+                        let asks = mode == QuotaFallbackMode::Ask
+                            && (quotas.spent_for(&open.account, open.slot.model.as_deref(), now).is_some()
+                                || quotas.cooldown_for(&open.account, open.slot.model.as_deref(), now).is_some());
+                        if !asks && !state.retry.enabled && !patient { return Err(error) }
+                        let capability = (account_reset.is_none() && capability_reset.is_some()).then_some("image");
+                        let limit = Limit { reason: error, resets_at_unix_ms: resets, capability, quota: true };
                         // Planned now, so the caller hears of a wait that is
                         // longer than the policy allows before a job exists.
-                        let retry_at = plan_wait(&state.retry, 1, &limit, now, now, patient)?;
+                        let retry_at = if asks { 0 } else { plan_wait(&state.retry, 1, &limit, now, now, patient)? };
                         queued = Some((Wait { limit, partial: None }, retry_at));
                         (open, None)
                     }
@@ -809,12 +865,20 @@ impl Delegation {
             };
             // A worker that finished an earlier job on the same slot and has
             // nothing to do takes this one: no start, and a warm cache.
-            let Some(revision) = revisions.of(&root, &route.slot) else {
+            // The snapshot is keyed by the team member even when its follow-up
+            // runs on a different provider, account or model.
+            let Some(revision) = revisions.of(&root, follow_up_member.unwrap_or(&route.slot)) else {
                 if attempt < 3 { continue }
                 return Err(TEAM_CHANGED.into());
             };
             let revision = revision?;
-            let warm = if reuse.is_none() && resume.is_none() && queued.is_none() { warm_worker(&state, session, &route.slot, &route.account, &revision) } else { None };
+            let pending_quota_choice = (mode == QuotaFallbackMode::Ask).then(|| {
+                let model = route.slot.model.as_deref();
+                let reset = quotas.cooldown_for(&route.account, model, now).map(|cooldown| Some(cooldown.until_unix_ms))
+                    .or_else(|| quotas.spent_for(&route.account, model, now))?;
+                Some(PendingQuotaChoice::new(&route.account, model, reset, format!("{} is out of quota", route.account.provider.label())))
+            }).flatten();
+            let warm = if pending_quota_choice.is_none() && reuse.is_none() && resume.is_none() && queued.is_none() { warm_worker(&state, session, &route.slot, &route.account, &revision) } else { None };
             let reuse = reuse.or_else(|| warm.clone().map(|actor| (String::new(), actor)));
             state.serial += 1;
             let id = format!("job-{}", state.serial);
@@ -826,7 +890,7 @@ impl Delegation {
                 model: route.slot.model.clone(),
                 effort: route.slot.effort.clone(),
                 task: cap(shown, 2_000),
-                status: if queued.is_some() { JobStatus::Waiting } else { JobStatus::Starting },
+                status: if queued.is_some() || pending_quota_choice.is_some() { JobStatus::Waiting } else { JobStatus::Starting },
                 result: None,
                 error: None,
                 rerouted_from: route.rerouted_from.clone(),
@@ -839,8 +903,10 @@ impl Delegation {
                 agent_session_id: resume.clone(),
                 tool_calls: 0,
                 attempts: 0,
-                waiting_reason: queued.as_ref().map(|(wait, _)| wait.limit.reason.clone()),
-                retry_at_unix_ms: queued.as_ref().map(|(_, at)| *at),
+                waiting_reason: pending_quota_choice.as_ref().map(|choice| choice.reason.clone())
+                    .or_else(|| queued.as_ref().map(|(wait, _)| wait.limit.reason.clone())),
+                retry_at_unix_ms: queued.as_ref().map(|(_, at)| *at).filter(|at| *at != 0 && pending_quota_choice.is_none()),
+                pending_quota_choice,
                 started_at_unix_ms: now,
                 finished_at_unix_ms: None,
                 worker_closed: resume.is_some(),
@@ -858,7 +924,7 @@ impl Delegation {
                 let handle = view.worker_session.as_ref()?;
                 state.jobs.values().find(|r| r.view.orchestrator == session && r.view.worker_session.as_ref() == Some(handle))
             }).map(|record| record.address.clone()).unwrap_or_else(|| id.clone());
-            state.jobs.insert(id.clone(), JobRecord { account: route.account.clone(), address, chat_message, view: view.clone(), slot: route.slot.clone(), revision, substitute, actor: reuse.as_ref().map(|(_, actor)| actor.clone()), token });
+            state.jobs.insert(id.clone(), JobRecord { account: route.account.clone(), address, chat_message, view: view.clone(), slot: route.slot.clone(), revision, substitute, quota_answer: None, quota_switch_from, actor: reuse.as_ref().map(|(_, actor)| actor.clone()), token });
             state.order.entry(session.to_string()).or_default().push(id);
             break (view, route.slot, route.account, reuse.map(|(_, actor)| actor), root, orchestrator_provider, resume, resume_revision);
         };
@@ -893,7 +959,7 @@ impl Delegation {
         let mcp_token = self.state().jobs.get(&job_id).and_then(|record| record.token.clone());
         let spec = WorkerSpec { orchestrator: session.to_string(), root, slot, account, job_id: job_id.clone(), title, mcp_token, resume, resume_revision };
         let queued = queued.map(|(wait, _)| wait);
-        tokio::spawn(async move { service.run(spec, prompt, reuse, args, queued, fallback_enabled).await });
+        tokio::spawn(async move { service.run(spec, prompt, reuse, args, queued).await });
         Ok(view)
     }
 
@@ -962,6 +1028,7 @@ impl Delegation {
             record.account = route.account.clone();
             record.revision = None;
             record.substitute = fallback.is_some();
+            record.quota_answer = None;
             record.actor = None;
             record.view.worker = route.slot.name.clone();
             record.view.provider = route.slot.provider;
@@ -992,10 +1059,10 @@ impl Delegation {
         true
     }
 
-    async fn run(&self, spec: WorkerSpec, prompt: String, reuse: Option<SessionActor>, args: DelegateArgs, queued: Option<Wait>, fallback_enabled: bool) {
+    async fn run(&self, spec: WorkerSpec, prompt: String, reuse: Option<SessionActor>, args: DelegateArgs, queued: Option<Wait>) {
         let mut spec = spec;
         let job_id = spec.job_id.clone();
-        let mut rotates = fallback_enabled && args.continue_job.as_deref().is_none_or(|id| id.trim().is_empty());
+        let can_rotate = args.continue_job.as_deref().is_none_or(|id| id.trim().is_empty());
         let mut excluded: Vec<AccountKey> = Vec::new();
         let mut actor = reuse;
         let mut wait = queued;
@@ -1003,13 +1070,88 @@ impl Delegation {
         let mut next_prompt = prompt.clone();
         let mut refused = false;
         let mut work_possible = false;
+        let mut chosen = None;
+        let mut explicit_retry = false;
         // Held until the job ends, for a job on a local model.
         let mut local_turn: Option<tokio::sync::OwnedSemaphorePermit> = None;
         loop {
+            if self.cancelled(&job_id) { return }
+            if let Some((next, fallback)) = chosen.take() {
+                if let Some(worker) = actor.take() {
+                    self.release_worker(&job_id, &worker).await;
+                }
+                self.update(&job_id, |record| {
+                    record.quota_switch_from.get_or_insert_with(|| spec.slot.clone());
+                });
+                if !self.replace_worker(&mut spec, next, Some(fallback)) { return }
+                let provider = self.orchestrator_of(&spec.orchestrator).map_or(spec.slot.provider, |(provider, _)| provider);
+                let brief = read_brief(&spec.root);
+                next_prompt = worker_prompt(args.task.trim(), &args.files, provider, false, brief.as_deref(), spec.slot.prompt.as_deref());
+                if work_possible || args.continue_job.as_deref().is_some_and(|id| !id.trim().is_empty()) {
+                    next_prompt = format!("Inspect the existing workspace state and any previous changes first. Work may already have been done. Continue from what you find, and never blindly repeat earlier actions.\n\n{next_prompt}");
+                }
+                excluded.clear();
+                wait = None;
+                refused = false;
+            }
+            let mode = self.quota_fallback_mode();
+            let fallback_enabled = mode == QuotaFallbackMode::Auto;
+            let rotates = fallback_enabled && can_rotate && !work_possible;
+            let initial_choice = self.state().jobs.get(&job_id).and_then(|record| record.view.pending_quota_choice.clone());
+            if (mode == QuotaFallbackMode::Ask || initial_choice.is_some()) && !std::mem::take(&mut explicit_retry)
+                && (!work_possible || wait.as_ref().is_some_and(|wait| wait.limit.quota && wait.limit.capability.is_none()))
+            {
+                let spent = initial_choice.map(|choice| choice.resets_at_unix_ms)
+                    .or_else(|| self.quota_spent(&spec.account, spec.slot.model.as_deref()));
+                if let Some(reset) = spent {
+                    let reason = format!("{} is out of quota", spec.slot.provider.label());
+                    match self.pause_for_quota(&spec, reset, &reason).await {
+                        ChoiceOutcome::Mode(QuotaFallbackMode::Auto) if can_rotate && !work_possible => {
+                            wait = None;
+                            refused = true;
+                        }
+                        ChoiceOutcome::Mode(QuotaFallbackMode::Off) if !work_possible => {
+                            if !can_rotate {
+                                wait = None;
+                            } else if let Some(Ok(next)) = self.route_current(&spec.orchestrator, &args, args.worker.as_deref(), &excluded) {
+                                if next.account != spec.account || next.slot != spec.slot {
+                                    if let Some(worker) = actor.take() { self.release_worker(&job_id, &worker).await; }
+                                    if !next.slot.is_local_image() {
+                                        let provider = self.orchestrator_of(&spec.orchestrator).map_or(spec.slot.provider, |(provider, _)| provider);
+                                        let brief = read_brief(&spec.root);
+                                        next_prompt = worker_prompt(args.task.trim(), &args.files, provider, false, brief.as_deref(), next.slot.prompt.as_deref());
+                                    }
+                                    if !self.replace_worker(&mut spec, next, None) { return }
+                                }
+                                wait = None;
+                            } else {
+                                wait = Some(Wait { limit: Limit { reason, resets_at_unix_ms: reset, capability: None, quota: true }, partial: None });
+                            }
+                        }
+                        ChoiceOutcome::Mode(_) => {
+                            if work_possible { next_prompt = resume_prompt(&reason); }
+                            wait = Some(Wait { limit: Limit { reason, resets_at_unix_ms: reset, capability: None, quota: true }, partial: None });
+                        }
+                        ChoiceOutcome::Switch(route, fallback) => chosen = Some((route, fallback)),
+                        ChoiceOutcome::Retry => {
+                            wait = None;
+                            explicit_retry = true;
+                            if work_possible { next_prompt = resume_prompt(&reason); }
+                        }
+                        ChoiceOutcome::Stop => return,
+                    }
+                    continue;
+                }
+            }
             if let Some(pending) = wait.take() {
                 attempt += 1;
-                match self.wait_for_retry(&job_id, attempt, &pending.limit).await {
+                match self.wait_for_retry(&spec, attempt, &pending.limit).await {
                     Ok(()) => {}
+                    Err(Stop::Ask) => {
+                        attempt -= 1;
+                        wait = Some(pending);
+                        continue;
+                    }
                     Err(Stop::Cancelled) => return,
                     Err(Stop::GiveUp(why)) => {
                         self.finish(&job_id, JobStatus::Failed, pending.partial, Some(why));
@@ -1112,10 +1254,34 @@ impl Delegation {
                             worker
                         }
                         Err(error) => {
-                            if rotates && error.code != crate::ErrorCode::OutcomeUnknown
+                            let mode = self.quota_fallback_mode();
+                            let can_recover = (mode == QuotaFallbackMode::Auto && can_rotate && !work_possible)
+                                || mode == QuotaFallbackMode::Ask;
+                            if can_recover && error.code != crate::ErrorCode::OutcomeUnknown
                                 && (error.code == crate::ErrorCode::RateLimit || looks_rate_limited(&error.message))
                             {
-                                self.note_account_refusal_with_reset(&spec.account, spec.slot.model.as_deref(), error.rate_limit.and_then(|limit| limit.reset_at_unix_ms));
+                                let reset = error.rate_limit.and_then(|limit| limit.reset_at_unix_ms);
+                                if mode == QuotaFallbackMode::Ask {
+                                    self.note_ask_refusal(&spec, reset);
+                                    match self.pause_for_quota(&spec, reset, &error.message).await {
+                                        ChoiceOutcome::Mode(QuotaFallbackMode::Auto) if can_rotate && !work_possible => {}
+                                        ChoiceOutcome::Mode(_) => {
+                                            self.finish(&job_id, JobStatus::Failed, None, Some(format!("{} could not start: {}", spec.slot.describe(), error.message)));
+                                            return;
+                                        }
+                                        ChoiceOutcome::Switch(route, fallback) => {
+                                            chosen = Some((route, fallback));
+                                            continue;
+                                        }
+                                        ChoiceOutcome::Retry => {
+                                            explicit_retry = true;
+                                            continue;
+                                        }
+                                        ChoiceOutcome::Stop => return,
+                                    }
+                                } else {
+                                    self.note_account_refusal_with_reset(&spec.account, spec.slot.model.as_deref(), reset);
+                                }
                                 refused = true;
                                 continue;
                             }
@@ -1153,7 +1319,7 @@ impl Delegation {
             // An image model reads its whole prompt as the picture to make,
             // so it gets the task alone, whichever worker the job began on.
             let sent = if spec.slot.is_local_image() { image_prompt(&args.task, &args.files, spec.slot.prompt.as_deref()) } else { next_prompt.clone() };
-            let outcome = self.turn(&job_id, &worker, &spec.account, &sent, fallback_enabled).await;
+            let outcome = self.turn(&job_id, &worker, &spec.account, &sent, mode != QuotaFallbackMode::Off).await;
             match outcome {
                 TurnOutcome::Done { text, limited: None } => {
                     if !spec.slot.provider.worker_team_server() {
@@ -1163,7 +1329,6 @@ impl Delegation {
                     return;
                 }
                 TurnOutcome::Done { text, limited: Some(limit) } => {
-                    rotates = false;
                     work_possible = true;
                     // The turn ended, but what it was for did not happen: the
                     // image tool's own limit. New jobs that need it wait too.
@@ -1186,7 +1351,28 @@ impl Delegation {
                 }
                 TurnOutcome::Failed { error, rate_limited, reset, produced, transient } => {
                     work_possible |= produced;
-                    rotates &= !work_possible;
+                    let mode = self.quota_fallback_mode();
+                    let asked = rate_limited && mode == QuotaFallbackMode::Ask;
+                    let mode = if asked {
+                        self.note_ask_refusal(&spec, reset);
+                        match self.pause_for_quota(&spec, reset, &error).await {
+                            ChoiceOutcome::Mode(mode) => mode,
+                            ChoiceOutcome::Switch(route, fallback) => {
+                                actor = Some(worker);
+                                chosen = Some((route, fallback));
+                                continue;
+                            }
+                            ChoiceOutcome::Retry => {
+                                actor = Some(worker);
+                                explicit_retry = true;
+                                if work_possible { next_prompt = resume_prompt(&error); }
+                                continue;
+                            }
+                            ChoiceOutcome::Stop => return,
+                        }
+                    } else { mode };
+                    let fallback_enabled = mode == QuotaFallbackMode::Auto;
+                    let rotates = fallback_enabled && can_rotate && !work_possible;
                     let patient = rate_limited && self.waits_out_limits(&job_id);
                     if rate_limited {
                         self.note_account_refusal_with_reset(&spec.account, spec.slot.model.as_deref(), reset);
@@ -1205,7 +1391,7 @@ impl Delegation {
                     // A refusal before any work moves the job to another
                     // worker that fits, once per account. A follow-up stays:
                     // its context is in this worker.
-                    if !fallback_enabled && rate_limited && !produced && args.continue_job.is_none() {
+                    if !fallback_enabled && rate_limited && !produced && (!asked || !work_possible) && args.continue_job.is_none() {
                         excluded.push(spec.account.clone());
                         let named = args.capability.is_none().then_some(spec.slot.name.as_str());
                         let next = self.route_current(&spec.orchestrator, &args, named, &excluded);
@@ -1236,7 +1422,7 @@ impl Delegation {
                         let resets = if rate_limited {
                             let book = self.quotas();
                             let now = now_unix_ms();
-                            let pooled = fallback_enabled.then(|| book.cooldown_for(&spec.account, spec.slot.model.as_deref(), now)).flatten();
+                            let pooled = (fallback_enabled || asked).then(|| book.cooldown_for(&spec.account, spec.slot.model.as_deref(), now)).flatten();
                             pooled.map(|cooldown| cooldown.until_unix_ms).or_else(|| book.available_again_ms(&spec.account, now))
                         } else { None };
                         let reason = if rate_limited {
@@ -1245,7 +1431,7 @@ impl Delegation {
                             format!("{} had a temporary error ({})", spec.slot.provider.label(), cap(&error, 160))
                         };
                         actor = Some(worker);
-                        next_prompt = if produced || (fallback_enabled && work_possible) { resume_prompt(&reason) } else { prompt.clone() };
+                        next_prompt = if produced || ((fallback_enabled || asked) && work_possible) { resume_prompt(&reason) } else { prompt.clone() };
                         wait = Some(Wait { limit: Limit { reason, resets_at_unix_ms: resets, capability: None, quota: rate_limited }, partial: None });
                         continue;
                     }
@@ -1256,9 +1442,19 @@ impl Delegation {
         }
     }
 
+    pub fn quota_mode_changed(&self) {
+        if self.quota_fallback_mode() != QuotaFallbackMode::Ask { self.state().quota_redirects.clear(); }
+        self.bump();
+    }
+
     /// Parks a job until its retry time, or until it is cancelled or retried
     /// now. Fails it when the policy says waiting is over.
-    async fn wait_for_retry(&self, job_id: &str, attempt: u32, limit: &Limit) -> Result<(), Stop> {
+    async fn wait_for_retry(&self, spec: &WorkerSpec, attempt: u32, limit: &Limit) -> Result<(), Stop> {
+        let job_id = &spec.job_id;
+        let mut changed = self.inner.changed.subscribe();
+        let asks = || limit.quota && limit.capability.is_none() && self.quota_fallback_mode() == QuotaFallbackMode::Ask
+            && self.quota_spent(&spec.account, spec.slot.model.as_deref()).is_some();
+        if asks() { return Err(Stop::Ask) }
         let (policy, started) = {
             let state = self.state();
             let started = state.jobs.get(job_id).map(|record| record.view.started_at_unix_ms).unwrap_or_else(now_unix_ms);
@@ -1296,6 +1492,7 @@ impl Delegation {
             if status == JobStatus::Cancelled {
                 return Err(Stop::Cancelled);
             }
+            if asks() { return Err(Stop::Ask) }
             if beyond_policy && !self.waits_out_limits(job_id) {
                 return Err(Stop::GiveUp(format!("{}; stopped waiting when autopilot was turned off", limit.reason)));
             }
@@ -1303,7 +1500,7 @@ impl Delegation {
             if now >= due {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis((due - now).min(1000))).await;
+            let _ = tokio::time::timeout(Duration::from_millis((due - now).min(1000)), changed.changed()).await;
         }
         self.update(job_id, |record| {
             if record.view.status == JobStatus::Waiting {
@@ -1318,10 +1515,14 @@ impl Delegation {
     /// Ends a job's wait now (the user knows the limit has lifted).
     pub fn retry_now(&self, session: &str, id: &str) -> Result<JobView, String> {
         let view = self.job(session, id)?;
-        if view.status != JobStatus::Waiting {
+        if view.status != JobStatus::Waiting || view.pending_quota_choice.is_some() {
             return Err(format!("Job {id} is not waiting."));
         }
-        self.update(id, |record| record.view.retry_at_unix_ms = Some(now_unix_ms()));
+        self.update(id, |record| {
+            if record.view.status == JobStatus::Waiting && record.view.pending_quota_choice.is_none() {
+                record.view.retry_at_unix_ms = Some(now_unix_ms());
+            }
+        });
         self.job(session, id)
     }
 
@@ -1523,7 +1724,9 @@ impl Delegation {
         match worker.submit_text(format!("{job_id}-{}", now_unix_ms()), prompt).await {
             Ok(SubmissionOutcome::Accepted) => self.chat_accepted(job_id),
             Ok(SubmissionOutcome::Rejected { error, .. }) => {
-                let rate_limited = (fallback_enabled && error.code == crate::ErrorCode::RateLimit) || looks_rate_limited(&error.message);
+                let fallback_enabled = fallback_enabled || self.quota_fallback_mode() != QuotaFallbackMode::Off;
+                let rate_limited = (!fallback_enabled || error.code != crate::ErrorCode::OutcomeUnknown)
+                    && ((fallback_enabled && error.code == crate::ErrorCode::RateLimit) || looks_rate_limited(&error.message));
                 let reset = error.rate_limit.filter(|_| fallback_enabled).and_then(|limit| limit.reset_at_unix_ms);
                 return TurnOutcome::Failed { rate_limited, reset, error: format!("the worker did not take the task: {}", error.message), produced: false, transient: false };
             }
@@ -1564,6 +1767,7 @@ impl Delegation {
                 SessionEvent::Quota(snapshot) => self.note_account_quota(account.clone(), snapshot.clone()),
                 SessionEvent::Turn(TurnEffect::Settled { phase, error, stop_reason, rate_limit, .. }) => {
                     let text = messages.iter().rev().map(|(_, text)| text.trim()).find(|text| !text.is_empty()).unwrap_or("").to_string();
+                    let fallback_enabled = fallback_enabled || self.quota_fallback_mode() != QuotaFallbackMode::Off;
                     let produced = !text.is_empty() || !tool_calls.is_empty() || (fallback_enabled && execution_possible);
                     // An image the tool refused for its limit, and none made
                     // since: what the task was for did not happen.
@@ -1614,6 +1818,7 @@ impl Delegation {
         let actor = self.state().jobs.get(id).and_then(|record| record.actor.clone());
         self.update(id, |record| {
             record.view.status = JobStatus::Cancelled;
+            record.view.pending_quota_choice = None;
             record.view.error = Some("cancelled".into());
             record.view.finished_at_unix_ms = Some(now_unix_ms());
         });
@@ -1627,6 +1832,14 @@ impl Delegation {
     /// `any`), or `timeout` passes, and returns them as they are then. No ids
     /// means every unfinished job in the session.
     pub async fn await_jobs(&self, session: &str, ids: &[String], timeout: Duration, any: bool) -> Result<Vec<JobView>, String> {
+        self.await_job_views(session, ids, timeout, any, false).await
+    }
+
+    pub(super) async fn await_jobs_for_model(&self, session: &str, ids: &[String], timeout: Duration, any: bool) -> Result<Vec<JobView>, String> {
+        self.await_job_views(session, ids, timeout, any, true).await
+    }
+
+    async fn await_job_views(&self, session: &str, ids: &[String], timeout: Duration, any: bool, report_choices: bool) -> Result<Vec<JobView>, String> {
         let ids: Vec<String> = if ids.is_empty() {
             // The jobs the orchestrator gave out: one a chat message started
             // is not its to wait for.
@@ -1643,7 +1856,7 @@ impl Delegation {
             let views: Vec<JobView> = ids.iter().filter_map(|id| self.job(session, id).ok()).collect();
             let finished = views.iter().filter(|job| job.status.is_finished()).count();
             let done = if any { finished > 0 || views.is_empty() } else { finished == views.len() };
-            if done {
+            if done || (report_choices && views.iter().any(|job| job.pending_quota_choice.is_some())) {
                 return Ok(views);
             }
             match tokio::time::timeout_at(deadline, changed.changed()).await {
@@ -1698,7 +1911,7 @@ impl Delegation {
             let running = state.order.get(session).into_iter().flatten().filter(|id| state.jobs.get(*id).is_some_and(|record| !record.view.status.is_finished() && !record.view.chat)).count();
             (orchestrator.combo.clone(), orchestrator.provider, running)
         };
-        let quotas = self.quotas().routing_snapshot();
+        let quotas = self.quotas().routing_snapshot(false);
         let now = now_unix_ms();
         let workers: Vec<serde_json::Value> = combo
             .workers

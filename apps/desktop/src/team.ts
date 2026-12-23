@@ -9,6 +9,12 @@
 import { DEFAULT_AGENT_CHAT, PROVIDER_LABELS, type Combo, type JobView, type OrchestratorChoice, type Provider, type ProviderModel, type TeamPreset, type TeamSource, type WorkerSlot } from "@thingmaker/contracts";
 import { t } from "./i18n";
 import type { Card } from "./projection";
+import type { AttentionKind } from "./store";
+
+/** A pending decision keeps requesting attention until the host clears it. */
+export function jobAttention(attention: AttentionKind, jobs: JobView[] | undefined): AttentionKind {
+  return jobs?.some((job) => job.status === "waiting" && job.pendingQuotaChoice) ? "needs_input" : attention;
+}
 
 /** A worker to start from when the user adds one: the account's fastest
  *  model for Codex (the image maker), a mid Flash for Gemini, Sonnet for

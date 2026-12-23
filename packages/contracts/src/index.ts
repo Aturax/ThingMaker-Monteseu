@@ -433,6 +433,7 @@ export type SessionEvent =
   | ({ type: "quota" } & QuotaSnapshot)
   | ({ type: "quota_hop" } & QuotaHop)
   | { type: "quota_handoff"; provider: Provider; accountId: string }
+  | { type: "quota_retry_safe"; requestId: string }
   | { type: "diagnostic"; text: string }
   /** The agent program's own log output; not shown in the transcript. */
   | { type: "agent_output"; text: string }
@@ -857,6 +858,7 @@ export type JobView = {
   attempts: number;
   /** What the job is waiting out, while it waits. */
   waitingReason?: string;
+  pendingQuotaChoice?: PendingQuotaChoice;
   retryAtUnixMs?: number;
   startedAtUnixMs: number;
   finishedAtUnixMs?: number;
@@ -1983,6 +1985,7 @@ export type NotificationSettings = {
   crewChime?: boolean;
   /** Switch to another signed-in account of the same provider when a limit is reached. Absent = off. */
   quotaFallbackEnabled?: boolean;
+  quotaFallbackMode?: QuotaFallbackMode;
 };
 
 /** An account pool that is cooling down after a limit, until `untilUnixMs`. */
@@ -2304,6 +2307,9 @@ export const COMMANDS = {
   delegationJobCancel: "delegation_job_cancel",
   delegationQuota: "delegation_quota",
   delegationJobRetry: "delegation_job_retry",
+  delegationJobQuotaTargets: "delegation_job_quota_targets",
+  sessionQuotaTargets: "session_quota_targets",
+  delegationJobQuotaResolve: "delegation_job_quota_resolve",
   delegationRetryPolicyGet: "delegation_retry_policy_get",
   delegationRetryPolicySet: "delegation_retry_policy_set",
   delegationWaitOutLimits: "delegation_wait_out_limits",
@@ -2477,3 +2483,48 @@ export interface TeamChatView {
 
 /** Emitted by the host when a session's agent chat changes; the payload names the session. */
 export const TEAM_CHAT_EVENT = "thingmaker://team-chat";
+
+export interface PendingQuotaChoice {
+  id: string;
+  provider: Provider;
+  accountId: string;
+  pool: "default" | "gemini" | "3p";
+  resetsAtUnixMs: number | null;
+  reason: string;
+}
+
+export type QuotaFallbackMode = "off" | "ask" | "auto";
+
+export type QuotaChoiceScope = "job" | "account";
+
+export type QuotaChoice =
+  | { kind: "switch"; provider: Provider; accountId: string; model: string; effort?: string | null; scope: QuotaChoiceScope }
+  | { kind: "wait_for_reset" }
+  | { kind: "cancel" };
+
+export interface JobQuotaChoiceRequest {
+  handle: SessionHandle;
+  jobId: string;
+  choiceId: string;
+}
+
+export interface JobQuotaResolveRequest extends JobQuotaChoiceRequest {
+  choice: QuotaChoice;
+}
+
+export interface QuotaTargetView {
+  provider: Provider;
+  accountId: string;
+  label: string;
+  usedPercent: number | null;
+  resetsAtUnixMs: number | null;
+  suggestedModel: string | null;
+  models: QuotaTargetModelView[];
+  disabledReason: string | null;
+}
+
+export interface QuotaTargetModelView extends ProviderModel {
+  usedPercent: number | null;
+  resetsAtUnixMs: number | null;
+  disabledReason: string | null;
+}

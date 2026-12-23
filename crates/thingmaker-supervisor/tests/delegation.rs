@@ -16,10 +16,11 @@ use thingmaker_supervisor::{
     agents::{PermissionStance, Provider, claude::launch::ClaudeLaunchOptions, codex::CodexLaunchOptions},
     delegation::{
         AccountKey, AgentChat, Combo, Delegation, JobStatus, JobView, WorkerLauncher, WorkerSlot, WorkerSpec,
-        jobs::{BoxFuture, DelegateArgs, RetryPolicy},
+        jobs::{BoxFuture, DelegateArgs, QuotaChoice, QuotaChoiceScope, RetryPolicy},
         socket::{DelegationSocket, relay_to},
     },
     supervisor::{AgentLaunch, SessionActor, SessionActorConfig},
+    quota_fallback::QuotaFallbackMode,
 };
 use serde_json::{Value, json};
 
@@ -55,10 +56,13 @@ struct MockLauncher {
     fallback_candidates: Vec<String>,
     primary_flags: Vec<String>,
     start_limit: Option<Arc<tokio::sync::Barrier>>,
+    fallback_mode: Mutex<Option<QuotaFallbackMode>>,
 }
 
 impl WorkerLauncher for MockLauncher {
-    fn quota_fallback_enabled(&self) -> bool { !self.fallback_candidates.is_empty() }
+    fn quota_fallback_mode(&self) -> QuotaFallbackMode {
+        self.fallback_mode.lock().unwrap().unwrap_or_else(|| QuotaFallbackMode::from_legacy(Some(!self.fallback_candidates.is_empty())))
+    }
 
     fn quota_candidates(&self, wanted: &thingmaker_supervisor::quota_fallback::Wanted) -> BoxFuture<Vec<thingmaker_supervisor::quota_fallback::Candidate>> {
         let provider = wanted.provider;
@@ -178,7 +182,7 @@ fn mock_launcher(python: PathBuf, codex_flags: &[&str], claude_flags: &[&str]) -
     MockLauncher {
         python, claude_flags: claude_flags.iter().map(|f| f.to_string()).collect(), codex_flags: codex_flags.iter().map(|f| f.to_string()).collect(),
         launched: Mutex::default(), released: Mutex::default(), open_elsewhere: Mutex::default(), actors: Default::default(),
-        probe: Default::default(), revisions_under_lock: Default::default(), fallback_candidates: Vec::new(), primary_flags: Vec::new(), start_limit: None,
+        probe: Default::default(), revisions_under_lock: Default::default(), fallback_candidates: Vec::new(), primary_flags: Vec::new(), start_limit: None, fallback_mode: Mutex::default(),
     }
 }
 
@@ -683,7 +687,7 @@ async fn editing_a_members_note_keeps_its_open_worker_and_revisions_never_hold_t
     delegation.register("notes", Provider::Claude, root.path().to_path_buf(), combo.clone());
     delegation.set_worker_idle(Duration::from_secs(3600));
     let first = delegation.delegate("notes", image_task()).unwrap();
-    delegation.await_jobs("notes", std::slice::from_ref(&first.id), Duration::from_secs(10), false).await.unwrap();
+    let first = delegation.await_jobs("notes", std::slice::from_ref(&first.id), Duration::from_secs(10), false).await.unwrap().remove(0);
     // What only guides the orchestrator, or goes with each new task.
     combo.workers[0].note = Some("logos only".into());
     combo.workers[0].capabilities.push("ui".into());
@@ -691,7 +695,9 @@ async fn editing_a_members_note_keeps_its_open_worker_and_revisions_never_hold_t
     delegation.set_combo("notes", combo.clone()).unwrap();
     let follow_up = delegation.delegate("notes", DelegateArgs { task: "Continue".into(), continue_job: Some(first.id.clone()), ..Default::default() }).unwrap();
     assert_eq!(follow_up.continues.as_deref(), Some(first.id.as_str()));
-    delegation.await_jobs("notes", std::slice::from_ref(&follow_up.id), Duration::from_secs(10), false).await.unwrap();
+    let followed = delegation.await_jobs("notes", std::slice::from_ref(&follow_up.id), Duration::from_secs(10), false).await.unwrap().remove(0);
+    assert_eq!(followed.status, JobStatus::Succeeded);
+    assert_eq!(followed.worker_session, first.worker_session);
     let warm = delegation.delegate("notes", image_task()).unwrap();
     assert!(warm.warm, "the open worker takes a new task");
     delegation.await_jobs("notes", &[warm.id], Duration::from_secs(10), false).await.unwrap();
@@ -1385,5 +1391,171 @@ async fn the_team_list_reads_a_spent_account_before_any_job_has_run_there() {
     // when the quota resets.
     let refused = delegation.delegate("lead", DelegateArgs { task: "Review the patch".into(), capability: Some("review".into()), ..Default::default() }).unwrap_err();
     assert!(refused.ends_with(&format!("or wait for a reset. The quota resets at {until}, later than the 120 min a job may wait.")), "{refused}");
+    delegation.release("lead").await;
+}
+
+
+async fn quota_choice_id(delegation: &Delegation, id: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let job = delegation.job("lead", id).unwrap();
+            assert!(!job.status.is_finished(), "{job:?}");
+            if let Some(choice) = job.pending_quota_choice {
+                assert_eq!(job.status, JobStatus::Waiting);
+                assert!(job.retry_at_unix_ms.is_none());
+                return choice.id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("a pending quota choice")
+}
+
+fn ask_service(launcher: MockLauncher, root: &std::path::Path) -> (Delegation, Arc<MockLauncher>) {
+    *launcher.fallback_mode.lock().unwrap() = Some(QuotaFallbackMode::Ask);
+    let launcher = Arc::new(launcher);
+    let delegation = Delegation::new(launcher.clone(), |_| {});
+    delegation.register("lead", Provider::Claude, root.to_path_buf(), fallback_team(Provider::Claude, "sonnet"));
+    delegation.set_retry_policy(RetryPolicy { enabled: false, max_wait_secs: 0, ..RetryPolicy::default() });
+    (delegation, launcher)
+}
+
+fn spend_primary(delegation: &Delegation) {
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    delegation.with_quotas(|book| {
+        book.record_refusal(&AccountKey::default_for(Provider::Claude), Some("sonnet"), "quota".into(), Some(now + 60_000), now).unwrap();
+    });
+}
+
+fn quota_switch(provider: Provider, scope: QuotaChoiceScope) -> QuotaChoice {
+    QuotaChoice::Switch {
+        provider, account_id: "other".into(), effort: Some("low".into()), scope,
+        model: if provider == Provider::Claude { "sonnet" } else { "gpt-6-luna" }.into(),
+    }
+}
+
+#[tokio::test]
+async fn ask_quota_pauses_before_launch_and_account_scope_switches_all_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (delegation, launcher) = ask_service(fallback_launcher(), dir.path());
+    spend_primary(&delegation);
+    let first = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let second = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let choice = quota_choice_id(&delegation, &first.id).await;
+    quota_choice_id(&delegation, &second.id).await;
+    assert!(launcher.launched.lock().unwrap().is_empty());
+    assert!(delegation.retry_now("lead", &first.id).is_err());
+    delegation.resolve_quota_choice("lead", &first.id, "stale", QuotaChoice::Cancel).await.unwrap();
+    assert_eq!(delegation.job("lead", &first.id).unwrap().pending_quota_choice.unwrap().id, choice);
+    delegation.resolve_quota_choice("lead", &first.id, &choice, quota_switch(Provider::Claude, QuotaChoiceScope::Account)).await.unwrap();
+    delegation.resolve_quota_choice("lead", &first.id, &choice, QuotaChoice::Cancel).await.unwrap();
+    let third = delegation.delegate("lead", named_fallback_job()).unwrap();
+    for job in [first, second, third] {
+        assert_eq!(finished_job(&delegation, &job.id).await.status, JobStatus::Succeeded);
+    }
+    let launched = launcher.launched.lock().unwrap();
+    assert_eq!(launched.len(), 3);
+    assert!(launched.iter().all(|spec| spec.account.id == "other" && spec.resume.is_none() && spec.resume_revision.is_none()));
+}
+
+#[tokio::test]
+async fn ask_quota_pauses_at_start_and_can_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut launcher = fallback_launcher();
+    launcher.start_limit = Some(Arc::new(tokio::sync::Barrier::new(1)));
+    let (delegation, launcher) = ask_service(launcher, dir.path());
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let choice = quota_choice_id(&delegation, &job.id).await;
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+    delegation.resolve_quota_choice("lead", &job.id, &choice, QuotaChoice::Cancel).await.unwrap();
+    let cancelled = finished_job(&delegation, &job.id).await;
+    assert_eq!(cancelled.status, JobStatus::Cancelled);
+    assert!(cancelled.pending_quota_choice.is_none());
+}
+
+#[tokio::test]
+async fn ask_quota_mid_turn_switch_opens_fresh_sessions_with_inspect_first_prompt() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launcher = fallback_launcher();
+        launcher.primary_flags.push("--tool-then-limit".into());
+        let (delegation, launcher) = ask_service(launcher, dir.path());
+        let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+        let choice = quota_choice_id(&delegation, &job.id).await;
+        assert_eq!(delegation.job("lead", &job.id).unwrap().tool_calls, 1);
+        assert!(delegation.job("lead", &job.id).unwrap().agent_session_id.is_some());
+        delegation.resolve_quota_choice("lead", &job.id, &choice, quota_switch(provider, QuotaChoiceScope::Job)).await.unwrap();
+        let completed = finished_job(&delegation, &job.id).await;
+        assert_eq!((completed.status, completed.provider), (JobStatus::Succeeded, provider));
+        let launch = launcher.launched.lock().unwrap().last().unwrap().clone();
+        assert_eq!(launch.account, AccountKey::new(provider, "other"));
+        assert!(launch.resume.is_none() && launch.resume_revision.is_none());
+        let actor = launcher.actors.lock().unwrap().last().unwrap().clone();
+        use thingmaker_supervisor::{acp::updates::{ContentBlock, SessionUpdate}, supervisor::SessionEvent};
+        let events = actor.history(0, 100).await.unwrap();
+        assert!(events.iter().any(|event| matches!(&event.payload,
+            SessionEvent::Update(SessionUpdate::UserMessage(message))
+            if message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Inspect the existing workspace state")))
+        )));
+        let follow_up = delegation.delegate("lead", DelegateArgs { continue_job: Some(job.id), ..named_fallback_job() }).unwrap();
+        let followed = finished_job(&delegation, &follow_up.id).await;
+        assert_eq!((followed.status, followed.provider), (JobStatus::Succeeded, provider));
+        assert_eq!(followed.worker_session, completed.worker_session);
+
+        let mut edited = fallback_team(Provider::Claude, "sonnet");
+        edited.workers[0].effort = Some("high".into());
+        delegation.set_combo("lead", edited).unwrap();
+        let error = delegation.delegate("lead", DelegateArgs { continue_job: Some(followed.id), ..named_fallback_job() }).unwrap_err();
+        assert!(error.contains("configuration changed"), "{error}");
+        assert_eq!(launcher.launched.lock().unwrap().len(), 2);
+        delegation.release("lead").await;
+    }
+}
+
+#[tokio::test]
+async fn ask_quota_mode_changes_use_auto_or_off_policy_for_paused_jobs() {
+    for mode in [QuotaFallbackMode::Auto, QuotaFallbackMode::Off] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launcher = fallback_launcher();
+        launcher.start_limit = Some(Arc::new(tokio::sync::Barrier::new(1)));
+        let (delegation, launcher) = ask_service(launcher, dir.path());
+        let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+        quota_choice_id(&delegation, &job.id).await;
+        *launcher.fallback_mode.lock().unwrap() = Some(mode);
+        delegation.quota_mode_changed();
+        let completed = finished_job(&delegation, &job.id).await;
+        if mode == QuotaFallbackMode::Auto {
+            assert_eq!(completed.status, JobStatus::Succeeded);
+            assert_eq!(launcher.launched.lock().unwrap()[1].account.id, "other");
+        } else {
+            assert_eq!(completed.status, JobStatus::Failed);
+            assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+        }
+        assert!(completed.pending_quota_choice.is_none());
+    }
+}
+
+
+#[tokio::test]
+async fn ask_quota_wait_for_reset_uses_the_source_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (delegation, launcher) = ask_service(fallback_launcher(), dir.path());
+    spend_primary(&delegation);
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let choice = quota_choice_id(&delegation, &job.id).await;
+    delegation.resolve_quota_choice("lead", &job.id, &choice, QuotaChoice::WaitForReset).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = delegation.job("lead", &job.id).unwrap();
+            if current.retry_at_unix_ms.is_some() {
+                assert!(current.pending_quota_choice.is_none());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(launcher.launched.lock().unwrap().is_empty());
+    delegation.retry_now("lead", &job.id).unwrap();
+    assert_eq!(finished_job(&delegation, &job.id).await.status, JobStatus::Succeeded);
+    assert_eq!(launcher.launched.lock().unwrap()[0].account.id, "default");
     delegation.release("lead").await;
 }

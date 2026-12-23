@@ -18,6 +18,7 @@ import {
   type NotificationSettings,
   type Provider,
   type ProviderModel,
+  type QuotaFallbackMode,
   type QuotaCooldownView,
   type StorageReport,
 } from "@thingmaker/contracts";
@@ -863,7 +864,13 @@ function untilText(untilUnixMs: number, now: number): string {
 }
 
 function QuotaFallbackGroups({ settings, update }: TabProps) {
-  const enabled = settings.quotaFallbackEnabled === true;
+  const mode = settings.quotaFallbackMode ?? (settings.quotaFallbackEnabled ? "auto" : "off");
+  const enabled = mode !== "off";
+  const choices: Choice<QuotaFallbackMode>[] = [
+    { value: "off", label: t("Off"), hint: t("Leave account switching off.") },
+    { value: "ask", label: t("Ask me"), hint: t("The job pauses until you choose.") },
+    { value: "auto", label: t("Automatic"), hint: t("Uses only your other signed-in accounts of the same provider.") },
+  ];
   const accounts = useStore((s) => s.accounts);
   const loadAccounts = useStore((s) => s.loadAccounts);
   const [rows, setRows] = useState<QuotaCooldownView[] | null>(null);
@@ -909,10 +916,15 @@ function QuotaFallbackGroups({ settings, update }: TabProps) {
     <>
       <SettingGroup title={t("Quota fallback")}>
         <SettingRow
-          hint={t("Uses only your other signed-in accounts of the same provider. Keeps the model and effort, never changes saved teams, and never uses pay-per-use API keys.")}
-          name={t("Switch account when a limit is reached")}
+          hint={choices.find((choice) => choice.value === mode)?.hint}
+          name={t("When a usage limit is reached")}
         >
-          <Switch checked={enabled} label={t("Switch account when a limit is reached")} onChange={(on) => update({ quotaFallbackEnabled: on })} />
+          <Select
+            choices={choices}
+            label={t("When a usage limit is reached")}
+            onChange={(value) => update({ quotaFallbackMode: value, quotaFallbackEnabled: value === "auto" })}
+            value={mode}
+          />
         </SettingRow>
       </SettingGroup>
       {enabled && (
