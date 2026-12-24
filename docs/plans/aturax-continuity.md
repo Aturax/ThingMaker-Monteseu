@@ -44,7 +44,7 @@ Marca cada paso al terminarlo, con fecha y commit.
 - [x] 1.1 Fix de reanudación commiteado en `build/aturax-2.7` (`94351bd`, 2026-12-15, con OK del usuario).
 - [x] 1.2 Auto-actualización apagada (2026-12-15): `app_update_check` consulta, solo registra en el log la versión nueva y devuelve "sin actualización"; `app_update_install` se niega. Sin compilar aún: el crate de escritorio no compila desde una sesión; se verá al construir el instalador. Para ver versiones nuevas: `git fetch upstream --no-tags` y `git log HEAD..upstream/main`.
 - [x] 1.3 Procedimiento de actualización a mano escrito (sección "Actualizar a una release nueva de upstream", 2026-12-15).
-- [x] 1.4 Copia consistente de la base de datos (2026-12-15): `%APPDATA%\dev.thingmaker.desktopackups-aturax	hingmaker.v28.2026-12-15.db`, schema 28, `integrity_check` ok, hecha con la API de backup de SQLite con la app abierta. Existe además `thingmaker.v26.bak.db` (14-dic), la copia automática previa a la migración 27. Repetir antes de cada cambio de schema.
+- [x] 1.4 Copia consistente de la base de datos (2026-12-15): `%APPDATA%\dev.thingmaker.desktop\backups-aturax\thingmaker.v28.2026-12-15.db`, schema 28, `integrity_check` ok, hecha con la API de backup de SQLite con la app abierta. Existe además `thingmaker.v26.bak.db` (14-dic), la copia automática previa a la migración 27. Repetir antes de cada cambio de schema.
 
 ### Fase 2: limpieza
 - [x] 2.1 (2026-12-15) Borradas 9 ramas locales ya dentro de upstream/main (`git branch -d`, que se niega si no están fusionadas): `feat/new-sessions-default-placement` (c40d544), `feat/project-default-team` (c65b84f), `feat/sidebar-project-order` (68ed77d), `feat/sidebar-session-order` (28e0bf3), `feat/usage-reset-tooltip` (01e5d03), `fix/composer-team-overflow` (07563e5), `fix/project-archive-disclosure` (ef5b876), `tmp-base` (03564a3), `pr51-clean` (9128c27). Recuperables con `git branch <nombre> <sha>`.
@@ -82,10 +82,17 @@ La app ya no se actualiza sola (paso 1.2). Cuando salga una versión nueva:
 
 (Corregido el 2026-12-22: desde una sesión SÍ se pueden compilar y ejecutar los tests de Rust, también los del crate de escritorio, cargando antes `C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\VsDevCmd.bat` y poniendo un Python real en el PATH.) En **cada** build, desde el PowerShell externo y antes o después de instalar, lanzar:
 
-- `cargo test -p thingmaker-supervisor --lib --target x86_64-pc-windows-msvc`; usar el script `E:\Proyectosust-toolchainun-supervisor-tests.ps1` (evita el `NativeCommandError` de PowerShell 5.1) y pegar aquí el resultado.
+- `cargo test -p thingmaker-supervisor --lib --target x86_64-pc-windows-msvc`; usar el script `E:\Proyectos\rust-toolchain\run-supervisor-tests.ps1` (evita el `NativeCommandError` de PowerShell 5.1) y pegar aquí el resultado.
 - Confirmar que el crate de escritorio compila: lo hace `build-thingmaker.ps1`, pero comprobar que no falla en `commands/update.rs` (paso 1.2).
 
-Resultado del 2026-12-16 (script `E:\Proyectosust-toolchainun-supervisor-tests.ps1`, `cargo test -p thingmaker-supervisor --lib`): **498 pasan, 2 fallan, 7 ignorados**. Los 2 fallos son los conocidos de Windows (`images_mcp::arguments_become_a_request_on_an_installed_model`, `ultrareview::checkout::...git_lfs...`). `the_typed_refusal_reads_the_full_window_not_the_later_one` (3.1) y `a_failed_quota_cooldown_migration_rolls_back_its_table` pasan. Quedan por ejecutar los tests de integración (`--tests`) y los del crate de escritorio.
+Resultado del 2026-12-16 (script `E:\Proyectos\rust-toolchain\run-supervisor-tests.ps1`, `cargo test -p thingmaker-supervisor --lib`): **498 pasan, 2 fallan, 7 ignorados**. Los 2 fallos son los conocidos de Windows (`images_mcp::arguments_become_a_request_on_an_installed_model`, `ultrareview::checkout::...git_lfs...`). `the_typed_refusal_reads_the_full_window_not_the_later_one` (3.1) y `a_failed_quota_cooldown_migration_rolls_back_its_table` pasan. Quedan por ejecutar los tests de integración (`--tests`) y los del crate de escritorio.
+
+- **Encargos interrumpidos y espera a la cuota** (`f82498c`, `cb94a61`, `37598a9`), por comprobar con el uso:
+  - Reinicio de ThingMaker tras una actualización.
+  - Límite de cuota real sin responder en modo "Pregúntame": deben reanudarse solos el encargo de un worker y la conversación principal.
+  - macOS y Linux, y un apagado real de Windows con un encargo en marcha.
+  - Resto de `fa961b7` (recursos propios de workers Gemini).
+  - Límites conocidos: "Google AI Ultra for Business" no se acepta como plan; tras reenlazar un paso de Big Thing, muestra el proveedor del worker anterior.
 
 ## Cómo trabajar
 
@@ -96,9 +103,11 @@ Resultado del 2026-12-16 (script `E:\Proyectosust-toolchainun-supervisor-tests
 
 ## Registro
 
+- 2026-12-24: subidos 6 commits (`dbd87de` a `37598a9`) a `origin/build/aturax-2.8` e instalados. Probado en la app: abrir ThingMaker dos veces deja solo uno; cerrar con un encargo en marcha lo conserva y, al relanzarlo, recibe un número nuevo, se ejecuta una vez y desaparece de `openJobs`. Decisiones del usuario: nada se relanza solo tras un cierre; un Big Thing con un encargo interrumpido espera a que se relance o se descarte; en "Pregúntame", sin respuesta se espera a la cuota y la respuesta del usuario manda. Objetivo `encargos-interrumpidos` cerrado.
+
 - 2026-12-22: fusionada upstream 2.8.2. Conflicto real solo en `delegation/jobs.rs`; `App.tsx` chocaba por CRLF y vuelve a LF. Autopilot + fallback: primero se prueban las demás cuentas, solo se espera si no queda ninguna; si el worker ya pudo hacer algo, espera en su misma conversación; tras la espera todas las cuentas vuelven a contar (2 tests nuevos). Resultados: `tsc` limpio, 982 tests de interfaz, escritorio 91 ok, supervisor (unitarios e integración) con 3 fallos, todos de Windows: `images_mcp::arguments_become...`, `ultrareview...git_lfs...` y `catalogs a_local_bare_repository...` (los dos últimos por CRLF). `an_orchestrator_delegates_over_mcp...` NO era un fallo de Windows: la aserción estaba desfasada por #51; corregida aquí y en el PR. #51 puesto al día con 2.8.2 (`246ee1c`); su CI depende de #56.
 
-- 2026-12-16: instalador compilado e instalado desde el PowerShell externo con `5b0e002` (`target/installed-build.txt`). `D:\ThingMaker	hingmaker-desktop.exe` con fecha 00:15; arranca (log `desktop state initialized`, schema 28 sin error). Con eso compila el crate de escritorio, incluido `update.rs` (1.2). Tests de Rust: 498 ok, 2 fallos conocidos. Pendiente: Fase 4 (respuesta de upstream a los PR) y Fase 5 (aparcado).
+- 2026-12-16: instalador compilado e instalado desde el PowerShell externo con `5b0e002` (`target/installed-build.txt`). `D:\ThingMaker\thingmaker-desktop.exe` con fecha 00:15; arranca (log `desktop state initialized`, schema 28 sin error). Con eso compila el crate de escritorio, incluido `update.rs` (1.2). Tests de Rust: 498 ok, 2 fallos conocidos. Pendiente: Fase 4 (respuesta de upstream a los PR) y Fase 5 (aparcado).
 
 - 2026-12-15 (incidente): al borrar los worktrees `-wt-share` y `-wt-gemini-resources`, que tenían enlaces (junctions) a `node_modules` del repo principal, quedó vacío `packages/contracts` del principal (fuentes y `node_modules`). Los fuentes se restauraron con `git checkout -- packages/contracts` (estaban commiteados, sin pérdida) y los enlaces con `pnpm install --offline --frozen-lockfile --force`. Verificado: `tsc` limpio y 961 tests pasando. Lección: antes de borrar la carpeta de un worktree, listar y quitar sus enlaces (`Get-ChildItem -Recurse -Attributes ReparsePoint`) y comprobar después `git status` del principal.
 
