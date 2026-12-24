@@ -30,7 +30,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::combo::{AccountKey, Combo, QuotaBook, Route, WorkerSlot, route};
+use super::{combo::{AccountKey, Combo, QuotaBook, Route, WorkerSlot, route_with}, start::{StartBlock, start_block}};
 use crate::quota_fallback::{Candidate, QuotaFallbackMode, Resolution, Wanted, resolve};
 use crate::{
     DesktopError,
@@ -123,6 +123,11 @@ struct Wait {
     /// What the worker said before it stopped, kept if the job gives up.
     partial: Option<String>,
 }
+
+/// How often a job asks again whether its worker can start, when that could
+/// not be checked, and the longest it waits before each.
+const START_CHECK_RETRIES: u32 = 6;
+const START_CHECK_DELAY: Duration = Duration::from_secs(20);
 
 /// Why waiting ended without a retry.
 enum Stop {
@@ -228,6 +233,21 @@ pub trait WorkerLauncher: Send + Sync {
     /// worker runs on can follow its leader's.
     fn revision(&self, _orchestrator: &str, _root: &std::path::Path, slot: &WorkerSlot) -> Result<Option<String>, DesktopError> {
         Ok(Some(serde_json::json!([slot.account_id, slot.resources]).to_string()))
+    }
+    /// Whether `slot`, with the account it resolves to, can start with the
+    /// configuration saved for it. Asked when the team is listed and again
+    /// before a worker is chosen, so a member that would only fail at launch is
+    /// not offered. Free of side effects, and never asked under the state lock:
+    /// it may read the disk, but runs no process and uses no network. A host
+    /// with more to check overrides it.
+    fn can_start(&self, _orchestrator: &str, _root: &std::path::Path, slot: &WorkerSlot) -> Result<(), StartBlock> {
+        start_block(slot.provider, slot.model.as_deref(), slot.account_id.as_deref(), slot.resources.as_ref()).map_or(Ok(()), Err)
+    }
+    /// Does now whatever `can_start` needs an answer from that takes a process
+    /// to find out, for any of `slots`. Its answers are kept, so it is cheap to
+    /// ask again.
+    fn refresh_start_checks(&self, _slots: Vec<WorkerSlot>) -> BoxFuture<()> {
+        Box::pin(async {})
     }
     /// Opens a worker for `spec`. The actor is registered with the host like
     /// any other attachment, so the user can watch it.
@@ -727,10 +747,41 @@ impl Delegation {
             let account = follow_up.as_ref().and_then(|(_, account, _)| account.clone()).unwrap_or_else(|| self.inner.launcher.account(session, &slot));
             let mut resolved = follow_up.as_ref().and_then(|(_, _, selected)| selected.clone()).unwrap_or_else(|| slot.clone());
             resolved.account_id = Some(account.id.clone());
-            let revision = self.inner.launcher.revision(session, &root, &resolved).map_err(|error| error.message);
-            (slot, account, revision)
+            let block = self.inner.launcher.can_start(session, &root, &resolved).err().map(|block| block.reason());
+            let revision = match &block {
+                Some(reason) => Err(reason.clone()),
+                None => self.inner.launcher.revision(session, &root, &resolved).map_err(|error| error.message),
+            };
+            MemberState { slot, account, block, revision }
         });
         Revisions { members: members.collect(), root, team }
+    }
+
+    /// The members of `combo` that cannot start, as `(name, reason)`. Asked of
+    /// the host without the state lock held.
+    fn blocked_members(&self, session: &str, root: &std::path::Path, combo: &Combo) -> Vec<(String, StartBlock)> {
+        let blocked = |slot: &WorkerSlot| {
+            let resolved = WorkerSlot { account_id: Some(self.inner.launcher.account(session, slot).id), ..slot.clone() };
+            self.inner.launcher.can_start(session, root, &resolved).err().map(|block| (slot.name.clone(), block))
+        };
+        combo.workers.iter().filter_map(blocked).collect()
+    }
+
+    fn team_of(&self, session: &str) -> Option<(PathBuf, Combo)> {
+        self.state().orchestrators.get(session).map(|orchestrator| (orchestrator.root.clone(), orchestrator.combo.clone()))
+    }
+
+    /// The members of `session`'s team that cannot start, as `(name, reason)`.
+    pub fn blocked(&self, session: &str) -> Vec<(String, String)> {
+        self.team_of(session).map(|(root, combo)| reasons(self.blocked_members(session, &root, &combo))).unwrap_or_default()
+    }
+
+    /// Settles, before a member is listed or chosen, what
+    /// [`WorkerLauncher::can_start`] may only read.
+    pub async fn refresh_start_checks(&self, session: &str) {
+        if let Some((_, combo)) = self.team_of(session) {
+            self.inner.launcher.refresh_start_checks(combo.workers).await;
+        }
     }
 
     /// Starts a job and answers at once with its view.
@@ -772,6 +823,7 @@ impl Delegation {
                 return Err(TEAM_CHANGED.into());
             }
             let account_for = |slot: &WorkerSlot| revisions.account(slot);
+            let blocked = revisions.blocked();
             // The orchestrator's slots are for the work it gave out. A job a
             // chat message started has a smaller allowance of its own.
             let running = state
@@ -802,6 +854,9 @@ impl Delegation {
                         return Err(format!("Job {previous} is still running; await it first."));
                     }
                     let current = combo.worker(&record.slot.name).ok_or_else(|| "The previous worker is no longer on this team. Delegate a new job.".to_string())?;
+                    if let Some((_, reason)) = blocked.iter().find(|(name, _)| *name == current.name) {
+                        return Err(format!("{} cannot take a follow-up: it cannot start. {reason}", current.name));
+                    }
                     let Some(revision) = revisions.of(&root, current) else {
                         if attempt < 3 { continue }
                         return Err(TEAM_CHANGED.into());
@@ -831,6 +886,9 @@ impl Delegation {
                         if orchestrator.chat.closing.contains(&record.address) {
                             return Err("The worker is finishing its idle shutdown.".into());
                         }
+                        if route.slot.provider == Provider::Gemini && route.slot.resources.is_some() {
+                            return Err(StartBlock::ReopenUnsupported.reason());
+                        }
                         resume = Some(record.view.agent_session_id.clone().ok_or("The worker has no saved conversation.")?);
                         resume_revision = record.revision.clone();
                         (route, None)
@@ -838,13 +896,14 @@ impl Delegation {
                         return Err(format!("Job {previous}'s worker is no longer open; delegate a new job instead."));
                     }
                 }
-                None => match initial_route(&combo, &args, &quotas, now, fallback_enabled || mode == QuotaFallbackMode::Ask, account_for) {
+                None => match initial_route(&combo, &args, &quotas, &blocked, now, fallback_enabled || mode == QuotaFallbackMode::Ask, account_for) {
                     Ok(route) => (route, None),
                     Err(error) => {
                         // Only limits in the way: the job is queued to wait
-                        // them out rather than refused.
+                        // them out rather than refused. A member that cannot
+                        // start is never waited for.
                         let patient = state.patient.contains(session);
-                        let open = route(&combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], now, account_for).ok();
+                        let open = route_with(&combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], &blocked, now, account_for).ok();
                         let Some(open) = open else { return Err(error) };
                         let account_reset = quotas.spent_for(&open.account, open.slot.model.as_deref(), now).flatten();
                         let capability_reset = args.capability.as_deref().and_then(|capability| quotas.capability_blocked(&open.account, capability, now));
@@ -963,17 +1022,79 @@ impl Delegation {
         Ok(view)
     }
 
-    fn route_current(&self, session: &str, args: &DelegateArgs, named: Option<&str>, excluded: &[AccountKey]) -> Option<Result<Route, String>> {
-        let team = {
+    /// The team a job for `args` may go to now, with its members that cannot start.
+    fn team_now(&self, session: &str, args: &DelegateArgs) -> Option<(Combo, Vec<(String, StartBlock)>)> {
+        let (root, team) = {
             let state = self.state();
             let orchestrator = state.orchestrators.get(session)?;
-            team_for(&orchestrator.combo, args, orchestrator.provider)
+            (orchestrator.root.clone(), team_for(&orchestrator.combo, args, orchestrator.provider))
         };
+        let blocked = self.blocked_members(session, &root, &team);
+        Some((team, blocked))
+    }
+
+    /// `refused` is the worker the job is leaving. When the router is given its
+    /// name it is only the reference capabilities are matched against, not a
+    /// request for it: were it unable to start by now, that must not stop the
+    /// job from moving to one that can.
+    fn route_current(&self, session: &str, args: &DelegateArgs, named: Option<&str>, refused: Option<&str>, excluded: &[AccountKey]) -> Option<Result<Route, String>> {
+        let (team, mut blocked) = self.team_now(session, args)?;
+        blocked.retain(|(name, _)| Some(name.as_str()) != refused);
+        let blocked = reasons(blocked);
         let accounts: Vec<_> = team.workers.iter().map(|slot| (slot, self.inner.launcher.account(session, slot))).collect();
         let quotas = self.quotas();
-        Some(route(&team, named, args.capability.as_deref(), &quotas, excluded, now_unix_ms(), |slot| {
+        Some(route_with(&team, named, args.capability.as_deref(), &quotas, excluded, &blocked, now_unix_ms(), |slot| {
             accounts.iter().find(|(member, _)| *member == slot).map(|(_, account)| account.clone()).unwrap_or_else(|| AccountKey::for_slot(slot))
         }))
+    }
+
+    /// Why no wait can help a job for `args`: it could be met but for members
+    /// that cannot start. A team that changed in some other way says nothing here.
+    /// The second value says whether one of them may be able to in a moment.
+    fn only_blocked(&self, session: &str, args: &DelegateArgs) -> Option<(String, bool)> {
+        let (team, blocked) = self.team_now(session, args)?;
+        let fits = |blocked: &[(String, String)]| route_with(&team, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], blocked, now_unix_ms(), AccountKey::for_slot);
+        fits(&[]).ok()?;
+        let lasting = reasons(blocked.iter().filter(|(_, block)| !block.is_temporary()).cloned().collect());
+        Some((fits(&reasons(blocked)).err()?, fits(&lasting).is_ok()))
+    }
+
+    /// Whether `spec`'s worker cannot start only for now.
+    fn blocked_for_now(&self, spec: &WorkerSpec) -> bool {
+        let slot = WorkerSlot { account_id: Some(spec.account.id.clone()), ..spec.slot.clone() };
+        self.inner.launcher.can_start(&spec.orchestrator, &spec.root, &slot).is_err_and(|block| block.is_temporary())
+    }
+
+    /// Parks a job whose worker could not be checked, until it is worth asking
+    /// again. Not a limit: the retry policy and autopilot have no say, and
+    /// after [`START_CHECK_RETRIES`] the job ends with `why`.
+    async fn wait_for_start_check(&self, job_id: &str, checks: &mut u32, why: &str) -> Result<(), Stop> {
+        *checks += 1;
+        if *checks > START_CHECK_RETRIES { return Err(Stop::GiveUp(why.to_string())) }
+        let mut changed = self.inner.changed.subscribe();
+        let due = now_unix_ms() + self.retry_policy().delay(1).min(START_CHECK_DELAY).as_millis() as u64;
+        self.update(job_id, |record| {
+            if record.view.status == JobStatus::Cancelled { return }
+            record.view.status = JobStatus::Waiting;
+            record.view.waiting_reason = Some(why.to_string());
+            record.view.retry_at_unix_ms = Some(due);
+        });
+        loop {
+            // Read again each time: `retry_now` moves it.
+            let due = match self.state().jobs.get(job_id) {
+                Some(record) if record.view.status != JobStatus::Cancelled => record.view.retry_at_unix_ms.unwrap_or(0),
+                _ => return Err(Stop::Cancelled),
+            };
+            let now = now_unix_ms();
+            if now >= due { break }
+            let _ = tokio::time::timeout(Duration::from_millis((due - now).min(1000)), changed.changed()).await;
+        }
+        self.update(job_id, |record| {
+            if record.view.status == JobStatus::Waiting { record.view.status = JobStatus::Starting; }
+            record.view.waiting_reason = None;
+            record.view.retry_at_unix_ms = None;
+        });
+        Ok(())
     }
 
     async fn quota_recovery(&self, spec: &WorkerSpec, args: &DelegateArgs, visited: &[AccountKey], refused: bool) -> Result<(Route, Option<JobFallback>), Limit> {
@@ -982,6 +1103,12 @@ impl Delegation {
             model: spec.slot.model.clone(), effort: spec.slot.effort.clone(),
         };
         let mut candidates = self.quota_candidates(&wanted).await;
+        self.refresh_start_checks(&spec.orchestrator).await;
+        // An account the same member could not start on is no substitute.
+        candidates.retain(|candidate| {
+            let slot = WorkerSlot { account_id: Some(candidate.account.id.clone()), ..spec.slot.clone() };
+            candidate.account == spec.account || self.inner.launcher.can_start(&spec.orchestrator, &spec.root, &slot).is_ok()
+        });
         let (resolution, reset) = self.with_quotas(|book| {
             let now = now_unix_ms();
             if let Some(capability) = args.capability.as_deref() {
@@ -1006,7 +1133,7 @@ impl Delegation {
             Resolution::Resolved { .. } => None,
         };
         let named = args.capability.is_none().then_some(spec.slot.name.as_str());
-        if let Some(Ok(route)) = self.route_current(&spec.orchestrator, args, named, visited) {
+        if let Some(Ok(route)) = self.route_current(&spec.orchestrator, args, named, Some(&spec.slot.name), visited) {
             return Ok((route, None));
         }
         let resets_at_unix_ms = earliest.into_iter().chain(reset).min();
@@ -1072,6 +1199,7 @@ impl Delegation {
         let mut work_possible = false;
         let mut chosen = None;
         let mut explicit_retry = false;
+        let mut checks = 0u32;
         // Held until the job ends, for a job on a local model.
         let mut local_turn: Option<tokio::sync::OwnedSemaphorePermit> = None;
         loop {
@@ -1113,7 +1241,7 @@ impl Delegation {
                         ChoiceOutcome::Mode(QuotaFallbackMode::Off) if !work_possible => {
                             if !can_rotate {
                                 wait = None;
-                            } else if let Some(Ok(next)) = self.route_current(&spec.orchestrator, &args, args.worker.as_deref(), &excluded) {
+                            } else if let Some(Ok(next)) = self.route_current(&spec.orchestrator, &args, args.worker.as_deref(), None, &excluded) {
                                 if next.account != spec.account || next.slot != spec.slot {
                                     if let Some(worker) = actor.take() { self.release_worker(&job_id, &worker).await; }
                                     if !next.slot.is_local_image() {
@@ -1166,7 +1294,24 @@ impl Delegation {
                 // Nothing open yet (the job was queued): the team and the
                 // limits may have changed while it waited, so route again.
                 if actor.is_none() && !rotates {
-                    let routed = self.route_current(&spec.orchestrator, &args, args.worker.as_deref(), &excluded);
+                    let routed = loop {
+                        self.refresh_start_checks(&spec.orchestrator).await;
+                        let routed = self.route_current(&spec.orchestrator, &args, args.worker.as_deref(), None, &excluded);
+                        // A member that became unable to start while the job
+                        // waited is a reason to stop, not another limit to wait
+                        // out, unless it only could not be checked.
+                        if !matches!(routed, Some(Err(_))) { break routed }
+                        let Some((why, for_now)) = self.only_blocked(&spec.orchestrator, &args) else { break routed };
+                        let stop = if for_now { self.wait_for_start_check(&job_id, &mut checks, &why).await } else { Err(Stop::GiveUp(why)) };
+                        match stop {
+                            Ok(()) => {}
+                            Err(Stop::GiveUp(why)) => {
+                                self.finish(&job_id, JobStatus::Failed, pending.partial, Some(why));
+                                return;
+                            }
+                            Err(_) => return,
+                        }
+                    };
                     match routed {
                         Some(Ok(next)) => {
                             spec.slot = next.slot.clone();
@@ -1248,7 +1393,17 @@ impl Delegation {
                     // A queued/rerouted job may now use a different account or
                     // config than when it was accepted. Record the launch's
                     // revision, not the stale scheduling-time revision.
-                    match self.inner.launcher.launch_with_revision(spec.clone()).await {
+                    let launched = loop {
+                        let launched = self.inner.launcher.launch_with_revision(spec.clone()).await;
+                        let Err(error) = &launched else { break launched };
+                        if !self.blocked_for_now(&spec) { break launched }
+                        match self.wait_for_start_check(&job_id, &mut checks, &error.message).await {
+                            Ok(()) => {}
+                            Err(Stop::GiveUp(_)) => break launched,
+                            Err(_) => return,
+                        }
+                    };
+                    match launched {
                         Ok((worker, revision)) => {
                             self.update(&job_id, |record| record.revision = revision);
                             worker
@@ -1394,7 +1549,8 @@ impl Delegation {
                     if !fallback_enabled && rate_limited && !produced && (!asked || !work_possible) && args.continue_job.is_none() {
                         excluded.push(spec.account.clone());
                         let named = args.capability.is_none().then_some(spec.slot.name.as_str());
-                        let next = self.route_current(&spec.orchestrator, &args, named, &excluded);
+                        self.refresh_start_checks(&spec.orchestrator).await;
+                        let next = self.route_current(&spec.orchestrator, &args, named, Some(&spec.slot.name), &excluded);
                         if let Some(Ok(next)) = next {
                             let from = format!("{} ({} refused: {})", spec.slot.name, spec.slot.provider.label(), cap(&error, 200));
                             self.release_worker(&job_id, &worker).await;
@@ -1902,15 +2058,16 @@ impl Delegation {
             let combo = self.combo(session).ok_or_else(|| "This session is not an orchestrator in ThingMaker.".to_string())?;
             combo.workers.iter().map(|slot| self.inner.launcher.account(session, slot)).collect()
         };
-        self.refresh_quotas(accounts).await;
-        let (combo, provider, running) = {
+        tokio::join!(self.refresh_quotas(accounts), self.refresh_start_checks(session));
+        let (root, combo, provider, running) = {
             let state = self.state();
             let Some(orchestrator) = state.orchestrators.get(session) else {
                 return Err("This session is not an orchestrator in ThingMaker.".into());
             };
             let running = state.order.get(session).into_iter().flatten().filter(|id| state.jobs.get(*id).is_some_and(|record| !record.view.status.is_finished() && !record.view.chat)).count();
-            (orchestrator.combo.clone(), orchestrator.provider, running)
+            (orchestrator.root.clone(), orchestrator.combo.clone(), orchestrator.provider, running)
         };
+        let blocked = reasons(self.blocked_members(session, &root, &combo));
         let quotas = self.quotas().routing_snapshot(false);
         let now = now_unix_ms();
         let workers: Vec<serde_json::Value> = combo
@@ -1919,7 +2076,7 @@ impl Delegation {
             .map(|slot| {
                 let account = self.inner.launcher.account(session, slot);
                 let model = slot.model.as_deref();
-                let availability = if quotas.spent_for(&account, model, now).is_some() {
+                let quota = if quotas.spent_for(&account, model, now).is_some() {
                     super::combo::spent_detail(&quotas, &account, slot, now)
                 } else if slot.provider == Provider::Local {
                     "available (local model, no quota)".to_string()
@@ -1929,6 +2086,10 @@ impl Delegation {
                         None => "quota unknown: ThingMaker could not read this account's quota just now, so a job there may have to wait for a reset".to_string(),
                     }
                 };
+                // A member that cannot start is not available whatever its
+                // quota says: the orchestrator reads `availability` to choose.
+                let block = blocked.iter().find(|(name, _)| *name == slot.name).map(|(_, reason)| reason.as_str());
+                let availability = block.map_or_else(|| quota.clone(), |reason| format!("cannot start: {reason}"));
                 serde_json::json!({
                     "name": slot.name,
                     "provider": slot.provider.as_str(),
@@ -1937,6 +2098,9 @@ impl Delegation {
                     "capabilities": slot.capabilities,
                     "note": slot.note,
                     "availability": availability,
+                    "quota": quota,
+                    "startable": block.is_none(),
+                    "blocked": block,
                 })
             })
             .collect();
@@ -2034,17 +2198,30 @@ pub fn looks_rate_limited(error: &str) -> bool {
     ["rate_limit", "rate limit", "usage limit", "hit your", "quota", "limit reached", "usagelimitexceeded"].iter().any(|needle| lower.contains(needle))
 }
 
+/// Blocked members as the router and the team list take them.
+fn reasons(blocked: Vec<(String, StartBlock)>) -> Vec<(String, String)> {
+    blocked.into_iter().map(|(name, block)| (name, block.reason())).collect()
+}
+
 /// Members' revisions, taken before the state lock, for one delegation.
 #[derive(Default)]
 struct Revisions {
     root: PathBuf,
     team: Combo,
-    members: Vec<(WorkerSlot, AccountKey, Result<Option<String>, String>)>,
+    members: Vec<MemberState>,
+}
+
+struct MemberState {
+    slot: WorkerSlot,
+    account: AccountKey,
+    /// Why it cannot start, when it cannot.
+    block: Option<String>,
+    revision: Result<Option<String>, String>,
 }
 
 impl Revisions {
     fn account(&self, slot: &WorkerSlot) -> AccountKey {
-        self.members.iter().find(|(member, _, _)| member == slot).map(|(_, account, _)| account.clone()).unwrap_or_else(|| AccountKey::for_slot(slot))
+        self.members.iter().find(|member| member.slot == *slot).map(|member| member.account.clone()).unwrap_or_else(|| AccountKey::for_slot(slot))
     }
 
     /// `None` when the team changed since they were taken.
@@ -2052,7 +2229,12 @@ impl Revisions {
         if self.root != root {
             return None;
         }
-        self.members.iter().find(|(member, _, _)| member == slot).map(|(_, _, revision)| revision.clone())
+        self.members.iter().find(|member| member.slot == *slot).map(|member| member.revision.clone())
+    }
+
+    /// The members that cannot start, as `(name, reason)` for the router.
+    fn blocked(&self) -> Vec<(String, String)> {
+        self.members.iter().filter_map(|member| Some((member.slot.name.clone(), member.block.clone()?))).collect()
     }
 }
 
@@ -2065,10 +2247,11 @@ fn same_abilities(open: &WorkerSlot, slot: &WorkerSlot) -> bool {
     open.name == slot.name && open.provider == slot.provider && open.account_id == slot.account_id && open.model == slot.model && open.effort == slot.effort && open.resources == slot.resources
 }
 
-fn initial_route(combo: &Combo, args: &DelegateArgs, quotas: &QuotaBook, now: u64, fallback_enabled: bool, account_for: impl Fn(&WorkerSlot) -> AccountKey) -> Result<Route, String> {
-    let standard = || route(combo, args.worker.as_deref(), args.capability.as_deref(), quotas, &[], now, &account_for);
+#[allow(clippy::too_many_arguments)]
+fn initial_route(combo: &Combo, args: &DelegateArgs, quotas: &QuotaBook, blocked: &[(String, String)], now: u64, fallback_enabled: bool, account_for: impl Fn(&WorkerSlot) -> AccountKey) -> Result<Route, String> {
+    let standard = || route_with(combo, args.worker.as_deref(), args.capability.as_deref(), quotas, &[], blocked, now, &account_for);
     if !fallback_enabled { return standard() }
-    let without_account_limits = || route(combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], now, &account_for);
+    let without_account_limits = || route_with(combo, args.worker.as_deref(), args.capability.as_deref(), &QuotaBook::default(), &[], blocked, now, &account_for);
     if args.worker.as_deref().is_some_and(|name| !name.trim().is_empty())
         && let Ok(named) = without_account_limits()
         && args.capability.as_deref().is_none_or(|capability| quotas.capability_blocked(&named.account, capability.trim(), now).is_none())
@@ -2170,7 +2353,7 @@ End with a short report as your final message, a few lines at most: what you did
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::combo::route, *};
 
     #[test]
     fn a_pinned_job_routes_against_its_own_worker_alone() {

@@ -220,6 +220,8 @@ pub async fn prepare(state: &AppState, config: &mut SessionActorConfig) -> Optio
         AgentLaunch::Claude(options) if ((options.local.is_none() && options.resources.is_none()) || config.builtin_web)
             && options.local.as_ref().is_none_or(|l| l.kind == LocalKind::Agent) => &mut options.append_system_prompt,
         AgentLaunch::Codex(options) if (!options.local && options.resources.is_none()) || config.builtin_web => &mut options.developer_instructions,
+        // Only a worker whose own selection has it: its private home carries it.
+        AgentLaunch::Gemini(options) if config.builtin_web && !options.native_acp => &mut options.initial_prompt_prefix,
         _ => return None,
     };
     config.builtin_web = true;

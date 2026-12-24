@@ -547,6 +547,12 @@ pub async fn session_open(request: OpenRequest, state: State<'_, AppState>) -> C
     }
     let recorded = state.with_storage(|s| source_record(s, &record.id, &request.mode, request.fork_source.as_ref()))?;
     let provider = recorded.as_ref().map(|row| row.provider).or(request.provider).unwrap_or_default();
+    // Before anything is opened, copied or marked: such a selection only runs
+    // as a team worker, and a worker's conversation outlives its private home.
+    let (_, asked) = state.with_storage(|s| restore_setup(s, recorded.as_ref(), None, request.resources.clone()))?;
+    if let Some(block) = super::member_resources::direct_session_block(provider, recorded.is_some(), asked.as_ref()) {
+        return Err(DesktopError::unsupported(block.reason()));
+    }
     // The account asked for, else the one this session (or the one it is
     // copied from) was pinned to, else the provider's active account.
     let pinned = pinned_account(&state, provider, request.account_id.as_deref(), request.fixed_account, recorded.as_ref())?;

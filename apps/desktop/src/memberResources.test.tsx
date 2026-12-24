@@ -85,9 +85,37 @@ it("changes a local agent's harness without losing its model or selected resourc
   expect(latest.model).toBe("@agent/library/gemma:12b");
 });
 
+it("offers Gemini the same selector and says why it cannot start, without touching the selection", async () => {
+  const resources = { skills: ["skill:user:art"], mcps: [] };
+  const system = { ...catalog.entries[0]!, id: "skill:codex-system:imagegen", name: "imagegen", available: false, problem: "Works only in Codex" };
+  vi.mocked(api.memberResources).mockResolvedValue({ ...catalog, entries: [...catalog.entries, system] });
+  render(<Editor worker={{ ...initial, provider: "gemini", resources }} />);
+  expect(((await screen.findByRole("checkbox", { name: "art" })) as HTMLInputElement).checked).toBe(true);
+  expect(api.memberResources).toHaveBeenCalledWith(null, "gemini");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect((screen.getByRole("checkbox", { name: "imagegen" }) as HTMLInputElement).disabled).toBe(true);
+  expect(screen.getByText("Works only in Codex")).toBeTruthy();
+  cleanup();
+  vi.mocked(api.memberResources).mockResolvedValue({ ...catalog, problem: "Gemini can use custom member resources only on Windows for now." });
+  render(<Editor worker={{ ...initial, provider: "gemini", resources }} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("only on Windows for now. Your selection is kept");
+  cleanup();
+  render(<Editor worker={{ ...initial, provider: "gemini", accountId: "work", resources }} />);
+  expect((await screen.findByRole("alert")).textContent).toContain("only on the default Antigravity account");
+  expect(latest.resources).toEqual(resources);
+});
+
+it("does not tick Local images for a Gemini member, which has none when it inherits", async () => {
+  useStore.setState({ providerModels: { local: [{ id: "@image/flux2-klein-4b" }] } } as never);
+  render(<Editor worker={{ ...initial, provider: "gemini" }} />);
+  expect(screen.queryByText(/Includes Local images/)).toBeNull();
+  fireEvent.change(screen.getByLabelText("Resource mode"), { target: { value: "custom" } });
+  await waitFor(() => expect(latest.resources).toEqual({ skills: [], mcps: [] }));
+});
+
 it("preserves a policy when switching to another provider until explicitly restored", () => {
-  render(<Editor worker={{ ...initial, provider: "gemini", resources: { skills: [], mcps: [] } }} />);
-  expect(screen.getByRole("alert").textContent).toContain("requires Claude Code or Codex");
+  render(<Editor worker={{ ...initial, provider: "local", model: "gemma", resources: { skills: [], mcps: [] } }} />);
+  expect(screen.getByRole("alert").textContent).toContain("requires Claude Code, Codex or Gemini");
   expect(api.memberResources).not.toHaveBeenCalled();
   expect(latest.resources).toEqual({ skills: [], mcps: [] });
 });

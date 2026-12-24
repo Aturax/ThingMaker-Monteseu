@@ -47,8 +47,12 @@ describe("planning an install", () => {
     expect(row("scene-tools")).toMatchObject({ status: "inCatalog", skillPath: "skills/scene-tools", members: ["Coder"] });
     expect(row("tracker")).toMatchObject({ status: "available" });
     expect(row("engine")).toMatchObject({ status: "missing", kind: "mcp", hint: "From the engine's package manager" });
-    expect(row("sprites")).toMatchObject({ status: "unsupported", members: ["Artist"] });
-    expect(missingCount(crew(), ctx())).toEqual({ skills: 1, mcps: 1 });
+    expect(row("sprites")).toMatchObject({ status: "missing", members: ["Artist"] });
+    expect(missingCount(crew(), ctx())).toEqual({ skills: 2, mcps: 1 });
+    // Gemini takes a selection as a worker, never to lead.
+    const led: TeamFileEntry = { ...crew(), orchestrator: { provider: "gemini", uses: { skills: ["sprites"], mcps: [] } }, combo: { workers: [], nativeSubagents: false } };
+    expect(planInstall(led, ctx()).resources.find((entry) => entry.name === "sprites")).toMatchObject({ status: "unsupported" });
+    expect(resolveInstall(led, ctx()).orchestrator).not.toHaveProperty("resources");
   });
 
   it("falls back to the default model for one the account lacks, and flags a provider that is not set up", () => {
@@ -76,9 +80,9 @@ describe("resolving an install", () => {
     // A member without uses inherits, as before.
     expect(team.combo.workers[1]).not.toHaveProperty("resources");
     expect(team.combo.workers[1]).not.toHaveProperty("model");
-    // Gemini cannot take a selection: names wait, nothing is restricted.
+    // A Gemini worker gets none but what is named, like the others.
     expect(team.combo.workers[2]).toMatchObject({ provider: "gemini", model: "gemini-4", wanted: { skills: ["sprites"], mcps: [] } });
-    expect(team.combo.workers[2]).not.toHaveProperty("resources");
+    expect(team.combo.workers[2]?.resources).toEqual({ skills: [], mcps: [] });
   });
 
   it("starts agent chat at the default", () => {
@@ -122,12 +126,15 @@ describe("resources that arrive later", () => {
     const next = attachWantedToTeam(team, { codex: { ...codexResources, entries: [...codexResources.entries, entry("mcp:x:engine", "mcp", "engine")] } });
     expect(next).not.toBe(team);
     expect(next.combo.workers[0]?.wanted).toEqual({ skills: ["scene-tools"], mcps: [] });
-    // Gemini's waiting names never attach: it has no selection.
     expect(next.combo.workers[2]).toBe(team.combo.workers[2]);
+    // A Gemini worker's names attach from its own catalog.
+    const drawn = attachWantedToTeam(team, { gemini: { ...codexResources, entries: [entry("skill:user:sprites", "skill", "sprites")] } });
+    expect(drawn.combo.workers[2]).toMatchObject({ resources: { skills: ["skill:user:sprites"], mcps: [] } });
+    expect(drawn.combo.workers[2]).not.toHaveProperty("wanted");
   });
 
   it("loads the catalogs a team needs, skipping one that fails", async () => {
-    expect(harnessesFor(crew().combo.workers)).toEqual(["codex"]);
+    expect(harnessesFor(crew().combo.workers)).toEqual(["codex", "gemini"]);
     const loaded = await loadResourceCatalogs(["claude", "codex", "local:codex"], async (_workspace, provider, local) => {
       if (provider === "claude") throw new Error("no");
       return { entries: [], notes: [local ? "local" : provider], problem: null };

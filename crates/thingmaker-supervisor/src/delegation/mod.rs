@@ -9,6 +9,7 @@
 //!   name, capability and quota headroom;
 //! - [`jobs`]: the service that opens worker sessions through the host, runs
 //!   one turn per job and keeps the report;
+//! - [`start`]: whether a member can start with its saved configuration;
 //! - [`mcp`]: the MCP protocol over those;
 //! - [`socket`]: the Unix socket the agent's MCP child connects back on, and
 //!   the child itself.
@@ -17,9 +18,11 @@ pub mod combo;
 pub mod jobs;
 pub mod mcp;
 pub mod socket;
+pub mod start;
 
 pub use combo::{AccountKey, AgentChat, Combo, QuotaBook, WorkerSlot};
 pub use jobs::{Caller, Delegation, JobStatus, JobView, TeamExtension, WorkerLauncher, WorkerSpec};
+pub use start::{StartBlock, start_block};
 
 /// What an orchestrator is told on top of the MCP server's own
 /// instructions, in its system prompt (Claude) or developer instructions

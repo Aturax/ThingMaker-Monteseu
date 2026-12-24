@@ -131,6 +131,7 @@ pub fn run() {
                 .map_err(|error| format!("could not initialize desktop state: {error}"))?;
             commands::member_resources::install_bundled_skills(state.home.as_deref());
             app.manage(std::sync::Arc::new(thingmaker_voice::Service::new(&data_dir)));
+            commands::member_resources::sweep_runs(&data_dir);
             app.manage(state);
             app.manage(commands::screen_stream::ScreenStreams::default());
             titles::set_app(app.handle());

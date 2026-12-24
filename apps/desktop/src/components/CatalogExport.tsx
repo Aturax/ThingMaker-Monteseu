@@ -5,14 +5,14 @@
  * folders, email addresses and tokens in its names, notes and prompts.
  */
 import { useMemo, useRef, useState } from "react";
-import type { Provider, TeamPreset } from "@thingmaker/contracts";
+import type { TeamPreset } from "@thingmaker/contracts";
 import type { HelperPreset } from "../team";
 import { api } from "../ipc";
 import { t } from "../i18n";
 import { harnessesFor } from "../catalogInstall";
 import { findingId, privacyFindings, type PrivacyField, type PrivacyFinding } from "../catalogPrivacy";
 import { exportForCatalog, exportHelperForCatalog, isVersion, requirementKey, slug, teamUses } from "../teamFile";
-import { resourceHarness } from "../memberResourceDependencies";
+import { resourceHarness, type ResourceMember } from "../memberResourceDependencies";
 import { CatalogDialog } from "./CatalogDialog";
 import { errorText, useResourceCatalogs } from "./catalogShared";
 import { IconAlertCircle } from "./icons";
@@ -55,8 +55,8 @@ export function CatalogExport({ onClose, ...target }: { onClose: () => void } & 
   const inputs = useRef<Record<string, HTMLInputElement | HTMLTextAreaElement | null>>({});
   const harnesses = useMemo(() => harnessesFor(isHelper ? preset.combo.workers : [preset.orchestrator, ...preset.combo.workers]), [preset, isHelper]);
   const { catalogs } = useResourceCatalogs(harnesses);
-  const lookup = (member: { provider: Provider; model?: string }) => {
-    const harness = resourceHarness(member.provider, member.model);
+  const lookup = (member: ResourceMember) => {
+    const harness = resourceHarness(member);
     return harness ? catalogs?.[harness] : undefined;
   };
   const id = preset.source?.entryId ?? (slug(preset.name) || (isHelper ? "helper" : "team"));

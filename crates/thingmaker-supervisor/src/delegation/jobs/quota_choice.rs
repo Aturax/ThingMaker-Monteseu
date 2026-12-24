@@ -106,7 +106,21 @@ impl Delegation {
     pub async fn quota_targets(&self, session: &str, id: &str, choice_id: &str) -> Result<Vec<QuotaTargetView>, String> {
         self.job(session, id)?;
         let Some((_, slot, root)) = self.pending_spec(session, id, choice_id) else { return Ok(Vec::new()) };
-        Ok(self.list_quota_targets(slot.provider, slot.model.as_deref(), |target| self.target_route(session, &root, &slot, target).err()).await)
+        self.refresh_target_checks(&slot).await;
+        // Whether a member can start does not depend on the model, but for a
+        // local one: asked once per account, not once per model listed.
+        let verdicts = std::sync::Mutex::new(HashMap::<(Provider, String, Option<String>), Option<String>>::new());
+        let cannot_start = |moved: &WorkerSlot| {
+            let key = (moved.provider, moved.account_id.clone().unwrap_or_default(), moved.model.clone().filter(|_| moved.provider == Provider::Local));
+            if let Some(known) = verdicts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) { return known.clone() }
+            let verdict = self.target_start(session, &root, moved).err();
+            verdicts.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, verdict.clone());
+            verdict
+        };
+        Ok(self.list_quota_targets(slot.provider, slot.model.as_deref(), |target| match self.target_slot(&slot, target) {
+            Ok(moved) => cannot_start(&moved),
+            Err(reason) => Some(reason),
+        }).await)
     }
 
     pub async fn chat_quota_targets(&self, source: &AccountKey, model: Option<&str>) -> Vec<QuotaTargetView> {
@@ -156,7 +170,14 @@ impl Delegation {
         }).collect()
     }
 
-    fn target_route(&self, session: &str, root: &std::path::Path, slot: &WorkerSlot, target: &Target) -> Result<Route, String> {
+    /// Settles what the start check needs for `slot` on any other account.
+    async fn refresh_target_checks(&self, slot: &WorkerSlot) {
+        self.inner.launcher.refresh_start_checks(vec![WorkerSlot { provider: Provider::Gemini, account_id: None, model: None, ..slot.clone() }]).await;
+    }
+
+    /// `slot` moved to `target`, keeping its resources; refused when the
+    /// account has no room for it.
+    fn target_slot(&self, slot: &WorkerSlot, target: &Target) -> Result<WorkerSlot, String> {
         let account = AccountKey::new(target.provider, &target.account_id);
         if self.quota_spent(&account, target.model.as_deref()).is_some() {
             return Err("This account's model pool is out of quota.".into());
@@ -169,8 +190,14 @@ impl Delegation {
         if slot.capabilities.iter().any(|capability| self.quotas().capability_blocked(&account, capability, now_unix_ms()).is_some()) {
             return Err("This account has a capability on cooldown.".into());
         }
-        self.inner.launcher.revision(session, root, &slot).map_err(|error| error.message)?;
-        Ok(Route { slot, account, rerouted_from: None })
+        Ok(slot)
+    }
+
+    /// The same check that lists, routes and launches a member.
+    fn target_start(&self, session: &str, root: &std::path::Path, moved: &WorkerSlot) -> Result<(), String> {
+        self.inner.launcher.can_start(session, root, moved).map_err(|block| block.reason())?;
+        self.inner.launcher.revision(session, root, moved).map_err(|error| error.message)?;
+        Ok(())
     }
 
     async fn validate_switch(&self, session: &str, root: &std::path::Path, slot: &WorkerSlot, target: &Target) -> Result<Route, String> {
@@ -179,8 +206,10 @@ impl Delegation {
         if !self.inner.launcher.quota_switch_candidates(&wanted).await.iter().any(|entry| entry.subscription_confirmed && entry.account == account) {
             return Err("The account must be signed in and offer the selected subscription model and effort.".into());
         }
-        self.refresh_quotas(vec![account]).await;
-        self.target_route(session, root, slot, target)
+        tokio::join!(self.refresh_quotas(vec![account.clone()]), self.refresh_target_checks(slot));
+        let slot = self.target_slot(slot, target)?;
+        self.target_start(session, root, &slot)?;
+        Ok(Route { slot, account, rerouted_from: None })
     }
 
     pub async fn resolve_quota_choice(&self, session: &str, id: &str, choice_id: &str, choice: QuotaChoice) -> Result<JobView, String> {

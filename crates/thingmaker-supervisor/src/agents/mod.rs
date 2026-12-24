@@ -275,7 +275,10 @@ impl AgentLaunch {
                     env
                 },
             },
-            Self::Gemini(options) => gemini::launch::account_environment(options.account_home.as_deref()),
+            Self::Gemini(options) => match &options.member_home {
+                Some(home) => home.environment(),
+                None => gemini::launch::account_environment(options.account_home.as_deref()),
+            },
             Self::Codex(options) => {
                 let mut env = Vec::new();
                 if let Some(home) = &options.codex_home {

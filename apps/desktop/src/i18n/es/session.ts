@@ -67,6 +67,7 @@ export const session: Record<string, string> = {
   "Could not load accounts.": "No se han podido cargar las cuentas.",
   "Loading quota accounts…": "Cargando las cuentas…",
   "Could not apply your choice.": "No se ha podido aplicar tu decisión.",
+  "Accounts that cannot take this": "Cuentas que no pueden asumirlo",
   "No account can take this task right now.": "Ninguna cuenta puede asumir esta tarea ahora mismo.",
   "Apply switch to": "Aplicar el cambio a",
   "Only this task": "Solo esta tarea",

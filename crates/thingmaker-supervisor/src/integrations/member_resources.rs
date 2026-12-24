@@ -10,6 +10,7 @@ use crate::{DesktopError, storage::content_hash};
 #[cfg(windows)]
 mod windows_stdio;
 mod bundled;
+pub mod gemini;
 mod imported;
 mod plugins;
 mod skill_dependencies;
@@ -104,6 +105,10 @@ pub struct ResourceCatalog {
     imports_root: PathBuf,
     #[serde(skip)]
     local_only: bool,
+    /// Whether the harness gets copies of the skills, so that what is in their
+    /// folders is part of the revision.
+    #[serde(skip)]
+    staged: bool,
 }
 
 fn local_endpoint(config: &Value) -> bool {
@@ -118,6 +123,7 @@ fn local_endpoint(config: &Value) -> bool {
 impl ResourceCatalog {
     pub fn local_only(mut self) -> Self {
         self.local_only = true;
+        self.staged = true;
         // The built-in Web connection has no definition here: its loopback,
         // token-protected endpoint is created per session by `web::prepare`.
         // Nor the Local images one, which runs on this computer by nature.
@@ -152,6 +158,10 @@ impl ResourceCatalog {
     /// Candidate IDs remain visible, including incompatible definitions, so
     /// the selector can explain why a dependency cannot be activated here.
     pub fn for_provider(mut self, provider: crate::agents::Provider) -> Self {
+        if provider == crate::agents::Provider::Gemini {
+            gemini::limit(&mut self.entries);
+            self.staged = true;
+        }
         if provider == crate::agents::Provider::Codex {
             for entry in self.entries.iter_mut().filter(|entry| entry.kind == "mcp" && entry.config["type"] == "sse") {
                 entry.available = false;
@@ -504,7 +514,7 @@ fn build(home: &Path, config_dir: &Path, codex_home: &Path, root: Option<&Path>,
     entries.sort_by(|a, b| a.id.cmp(&b.id));
     skill_dependencies::annotate(&mut entries);
     skill_links::annotate(&mut entries);
-    Ok(ResourceCatalog { entries, local_only: false, imports, imports_root, notes: vec![
+    Ok(ResourceCatalog { entries, local_only: false, staged: false, imports, imports_root, notes: vec![
         "Shared skills: .claude, .agents, .codex and .gemini folders, ThingMaker's own skills, installed Claude plugins, plugins synced from claude.ai and enabled Codex plugins. Imported providers list their copies under ~/.thingmaker/imported-skills instead, as of their last import. Legacy commands, enterprise/synced skills and cloud connectors are not listed. Skills may depend on tools or syntax specific to their original harness.".into(),
         "Selection controls model-invoked skills and MCP servers. File access, slash commands, plugin hooks and managed policies are separate.".into(),
     ] })
@@ -540,6 +550,18 @@ pub struct ResolvedResources {
     pub mcps: BTreeMap<String, Value>,
     pub revision: String,
     pub skill_sources: Vec<SelectedSkill>,
+    /// The project's own skills a Gemini worker leaves out, by path.
+    workspace_excludes: Vec<String>,
+    /// The imported skills this selection reads, if it reads any.
+    imports: Option<PathBuf>,
+}
+
+impl ResolvedResources {
+    /// From here on the imported copies may be read by a session, so an import
+    /// must not replace them.
+    pub fn hold(&self) {
+        if let Some(root) = &self.imports { imported::hold(root); }
+    }
 }
 
 pub struct SelectedSkill {
@@ -735,6 +757,14 @@ pub fn prepare_claude_skills(resources: &ResolvedResources) -> Result<Option<Pre
 }
 
 pub fn resolve(catalog: &ResourceCatalog, selection: &ResourceSelection, environment: &HashMap<String, String>) -> Result<ResolvedResources, DesktopError> {
+    let resolved = preview(catalog, selection, environment)?;
+    resolved.hold();
+    Ok(resolved)
+}
+
+/// [`resolve`] for a question rather than a launch: it changes nothing.
+pub fn preview(catalog: &ResourceCatalog, selection: &ResourceSelection, environment: &HashMap<String, String>) -> Result<ResolvedResources, DesktopError> {
+    let mut imports = None;
     let mut skills = Vec::new();
     let mut mcps = BTreeMap::new();
     let mut revisions = BTreeMap::new();
@@ -766,10 +796,9 @@ pub fn resolve(catalog: &ResourceCatalog, selection: &ResourceSelection, environ
                 // A symlinked installation can expose the same physical skill
                 // through several origins; load it once, preferring the first selection.
                 if selected_paths.insert(path.clone()) {
-                    // From here on this copy may be read by a session.
-                    if entry.source.starts_with("imported-skills/") { imported::hold(&catalog.imports_root); }
+                    if entry.source.starts_with("imported-skills/") { imports = Some(catalog.imports_root.clone()); }
                     skills.push(entry.runtime_name.clone());
-                    let staged_revision = if catalog.local_only {
+                    let staged_revision = if catalog.staged {
                         let source = path.parent().ok_or_else(|| DesktopError::io("Missing skill directory"))?;
                         let hash = skill_directory_hash(source).map_err(|e| DesktopError::io(format!("Cannot read {}: {e}", entry.name)))?;
                         revisions.insert(id, format!("{}:{hash}", entry.revision));
@@ -801,7 +830,7 @@ pub fn resolve(catalog: &ResourceCatalog, selection: &ResourceSelection, environ
     if builtin_images && mcps.contains_key(crate::agents::local::images_mcp::SERVER_NAME) {
         return Err(DesktopError::conflict("Choose one definition for local-images"));
     }
-    Ok(ResolvedResources { builtin_web, builtin_images, skills, mcps, revision, skill_sources })
+    Ok(ResolvedResources { builtin_web, builtin_images, skills, mcps, revision, skill_sources, workspace_excludes: Vec::new(), imports })
 }
 
 fn expand_environment(value: &mut Value, env: &HashMap<String, String>) -> Result<(), DesktopError> {

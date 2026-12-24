@@ -14,6 +14,12 @@ import { ErrorText } from "./components/ErrorText";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { QueueStrip } from "./components/QueueStrip";
 
+it("words a refused start in the person's language", () => {
+  useLanguageForTests("es");
+  expect(describeError("Gemini can use custom resources only as a team worker, not in a session of its own.").short).toContain("no en una sesión propia");
+  useLanguageForTests("en");
+});
+
 // As the 17 December 2026 report showed it under the prompt (v2.7.0).
 const CLAUDE = "The agent rejected the request: Internal error: You've hit your 5-hour limit · resets 3:10pm (Europe/Madrid): "
   + "{\"poolId\":\"plan\",\"meterId\":\"five_hour\",\"resetsAt\":\"2026-12-17T14:10:00.000Z\",\"errorKind\":\"rate_limit\",\"rateLimit\":{\"status\":\"rejected\",\"resetsAt\":1797516600,"

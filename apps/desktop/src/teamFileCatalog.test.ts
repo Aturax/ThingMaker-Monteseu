@@ -133,6 +133,14 @@ describe("exporting a team for a catalog", () => {
     expect(readTeamsFile(JSON.stringify(one)).teams[0]?.name).toBe("Old");
   });
 
+  it("keeps a Gemini worker's selection of nothing apart from inheriting", () => {
+    const crew = team();
+    crew.combo.workers = [{ name: "None", provider: "gemini", capabilities: [], resources: { skills: [], mcps: [] } }, { name: "All", provider: "gemini", capabilities: [] }];
+    const [preset] = importedPresets(readTeamsFile(exportForCatalog(crew, meta, lookup).text).teams, []);
+    expect(preset?.combo.workers[0]?.resources).toEqual({ skills: [], mcps: [] });
+    expect(preset?.combo.workers[1]).not.toHaveProperty("resources");
+  });
+
   it("imports a catalog file's members waiting for what they use, with an empty selection", () => {
     const [preset] = importedPresets(readTeamsFile(exportForCatalog(team(), meta, lookup).text).teams, []);
     expect(preset?.orchestrator).toMatchObject({ resources: { skills: [], mcps: [] }, wanted: { skills: ["playtest"], mcps: [] } });

@@ -11,6 +11,7 @@
 import { t } from "./i18n";
 import { limitWords } from "./projection";
 import { isQuotaExhaustion } from "./quotaRecovery";
+import { startReason } from "./startReason";
 import { formatResetClock } from "./usageReset";
 
 export type ErrorDescription = {
@@ -47,5 +48,5 @@ export function describeError(message: string, now: number = Date.now()): ErrorD
   }
   const start = payloadStart(text);
   if (start > 0) return { short: `${text.slice(0, start).trim().replace(/[:\s]+$/, "")} …`, full: text };
-  return { short: text, full: null };
+  return { short: startReason(text), full: null };
 }

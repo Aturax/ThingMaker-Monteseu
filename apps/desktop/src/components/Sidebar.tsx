@@ -93,6 +93,13 @@ type SessionMenuTarget = {
   trigger: HTMLButtonElement | null;
 };
 
+/** React key of a row. A Claude session's handle id is also its first agent id,
+ *  so after a move to a new conversation the live row and the stored old one
+ *  share an id: unprefixed, React would leave a stray copy on every refresh. */
+function rowKey(row: Row): string {
+  return row.liveId ? `live-${row.liveId}` : `stored-${row.id}`;
+}
+
 function sessionOrderKey(row: Row): string | null {
   return row.id === null ? null : JSON.stringify([row.workspaceId, row.id]);
 }
@@ -965,7 +972,8 @@ export function Sidebar() {
     // provider ran it, so the records are the list. A live attachment is
     // listed once, as live; a session whose transcript the agent no longer
     // has is a tombstone and is left out.
-    const liveAgentIds = new Set(live.map((session) => session.snapshot.agentSessionId).filter((id): id is string => !!id));
+    // One that has not reported its id yet is recorded under its handle's.
+    const liveAgentIds = new Set(live.map((session) => session.snapshot.agentSessionId ?? session.handle.id));
     const storedRows: Row[] = workspaceRecords
       // A side session is shown inside its main session, not in the list.
       .filter((record) => !liveAgentIds.has(record.agentSessionId) && record.archiveState !== "unavailable" && record.origin !== "side")
@@ -1110,13 +1118,13 @@ export function Sidebar() {
               <ul className="sidebar-sessions">
                 {allPinned.map((row) => (
                   <SessionRow
-                    key={`pinned-${row.workspaceId}-${row.liveId ?? row.id}`}
+                    key={`pinned-${row.workspaceId}-${rowKey(row)}`}
                     onMenu={setMenu}
                     onRename={(title) => {
                       setRenaming(null);
                       if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
                     }}
-                    renaming={renaming === row.id}
+                    renaming={renaming !== null && renaming === row.id}
                     row={row}
                     showProject={manyProjects}
                   />
@@ -1242,7 +1250,7 @@ export function Sidebar() {
                       const finished = workers.length - running;
                       const depth = depthOf.get(row) ?? 0;
                       return (
-                        <SessionGroup key={row.liveId ?? row.id}>
+                        <SessionGroup key={rowKey(row)}>
                           <SessionRow
                             depth={depth}
                             onMenu={setMenu}
@@ -1250,7 +1258,7 @@ export function Sidebar() {
                               setRenaming(null);
                               if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
                             }}
-                            renaming={renaming === row.id}
+                            renaming={renaming !== null && renaming === row.id}
                             row={row}
                           />
                           {nested.length > 0 && row.id && (
@@ -1300,7 +1308,7 @@ export function Sidebar() {
                           setRenaming(null);
                           if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
                         }}
-                        renaming={renaming === row.id}
+                        renaming={renaming !== null && renaming === row.id}
                         row={row}
                       />
                     ))}
@@ -1353,13 +1361,13 @@ export function Sidebar() {
                 }
                 return top.map((row) => (
                   <SessionRow
-                    key={`quick-${row.liveId ?? row.id}`}
+                    key={`quick-${rowKey(row)}`}
                     onMenu={setMenu}
                     onRename={(title) => {
                       setRenaming(null);
                       if (title !== null && row.id) void renameSession(row.workspaceId, row.id, title);
                     }}
-                    renaming={renaming === row.id}
+                    renaming={renaming !== null && renaming === row.id}
                     row={row}
                   />
                 ));

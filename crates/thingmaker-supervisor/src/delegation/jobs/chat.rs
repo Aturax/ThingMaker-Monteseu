@@ -533,6 +533,7 @@ impl Delegation {
                     pinned: true,
                     ..Default::default()
                 };
+                self.refresh_start_checks(session).await;
                 match self.delegate_inner(session, args, Some(message.id)) {
                     Ok(next) => {
                         let taken = self.await_chat_job(session, message, generation, &next.id, deadline, &mut changed).await;

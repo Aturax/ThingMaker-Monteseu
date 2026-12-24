@@ -163,6 +163,9 @@ pub struct GeminiLaunchOptions {
     pub resume: Option<String>,
     pub permission_mode: PermissionStance,
     pub account_home: Option<PathBuf>,
+    /// The private home of a team worker with Custom resources. Only for
+    /// stream-json on the default account, so never beside `account_home`.
+    pub member_home: Option<super::MemberHome>,
     /// Native ACP receives session-local MCP servers; ordinary sessions retain stream-json.
     pub native_acp: bool,
     /// Guidance sent with the first prompt of each attachment, including resume.
@@ -180,6 +183,7 @@ impl GeminiLaunchOptions {
             resume: None,
             permission_mode: PermissionStance::ReadOnly,
             account_home: None,
+            member_home: None,
             native_acp: false,
             initial_prompt_prefix: None,
         }

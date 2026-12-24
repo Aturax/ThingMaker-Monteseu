@@ -33,7 +33,7 @@ fn tools() -> Value {
         {
             "name": "list_workers",
             "title": "List the team",
-            "description": "The workers this session may delegate to right now: name, provider, model, capabilities (code, image, fast, review, research, ui, …), a note on when to use each, and whether its account has quota left. The user can change the team at any time, so check before planning.",
+            "description": "The workers this session may delegate to right now: name, provider, model, capabilities (code, image, fast, review, research, ui, …), a note on when to use each, and whether it is available: `startable` says whether it can start with its saved configuration (when it cannot, `blocked` says why and `availability` begins with 'cannot start'), and `quota` says whether its account has quota left. The user can change the team at any time, so check before planning.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         },
@@ -190,6 +190,7 @@ async fn call_tool(delegation: &Delegation, session: &str, name: &str, arguments
                 Ok(args) => args,
                 Err(error) => return error_result(&format!("delegate: {error}")),
             };
+            delegation.refresh_start_checks(session).await;
             match delegation.delegate(session, args) {
                 Ok(job) => text_result(&job_for_model(&job), false),
                 Err(error) => error_result(&error),

@@ -10,6 +10,7 @@ import { useStore } from "../store";
 import { modelName } from "../teamRoles";
 import { catalogName, isDefaultCatalog, isEdited, isHelperEdited, teamChanges, versionedName, type CatalogEntry, type TeamChange } from "../catalog";
 import { harnessesFor, planHelperInstall, planInstall, resolveHelperInstall, resolveInstall } from "../catalogInstall";
+import type { ResourceMember } from "../memberResourceDependencies";
 import { teamUses, type FileWorker, type ResourceNames } from "../teamFile";
 import { CatalogDialog } from "./CatalogDialog";
 import { MemberList, leftOut, type MemberChoices } from "./CatalogInstall";
@@ -93,7 +94,7 @@ export function CatalogUpdate({ entry, targetId, onClose }: { entry: CatalogEntr
   const [problem, setProblem] = useState<string | null>(null);
   if (!current || !next) return null;
   const lead = entry.kind === "team" ? t("Lead") : current.name;
-  const lookup = (member: { provider: WorkerSlot["provider"]; model?: string }) => {
+  const lookup = (member: ResourceMember) => {
     const harness = harnessesFor([member])[0];
     return harness ? resourceCatalogs?.[harness] : undefined;
   };

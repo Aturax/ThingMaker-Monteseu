@@ -9,8 +9,10 @@
 pub mod framing;
 pub mod jsonrpc;
 pub mod limits;
+mod process_job;
 pub mod stdio;
 
 pub use framing::{Frame, LineFramer};
 pub use jsonrpc::{Message, ProtocolError, RequestId, RpcError};
+pub use process_job::ProcessJob;
 pub use stdio::{ExitInfo, Incoming, LaunchSpec, ProcessPhase, Transport, TransportError};

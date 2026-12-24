@@ -283,8 +283,8 @@ pub async fn local_images_try(id: String, prompt: String, on_progress: Channel<i
 /// image generation is set up, for an agent on its provider's own setup; with
 /// a custom selection, only when it is ticked (`selected`). Never for a local
 /// chat or image model, and for a local agent only when ticked: its own model
-/// already fills this computer's memory. Gemini takes it only on native ACP,
-/// the one transport that carries a session's servers.
+/// already fills this computer's memory. Gemini takes it on native ACP,
+/// which carries a session's servers, and as a worker that selected it.
 ///
 /// Local pictures are not the first choice where a cloud image model is at
 /// hand: Codex is told its own image generation comes first, and a session
@@ -318,6 +318,8 @@ fn prepare_with(state: &AppState, config: &mut thingmaker_supervisor::supervisor
         },
         AgentLaunch::Codex(options) if (!options.local && options.resources.is_none()) || selected => Some(&mut options.developer_instructions),
         AgentLaunch::Gemini(options) if options.native_acp => None,
+        // A worker whose own selection has it: its private home carries it.
+        AgentLaunch::Gemini(options) if selected => Some(&mut options.initial_prompt_prefix),
         _ => return,
     };
     if let Some(instructions) = instructions {

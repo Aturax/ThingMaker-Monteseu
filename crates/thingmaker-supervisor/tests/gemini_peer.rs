@@ -8,7 +8,7 @@ use std::{path::PathBuf, time::Duration};
 use thingmaker_supervisor::{
     acp::{LaunchTarget, SessionUpdate, updates::ContentBlock},
     agents::{PermissionStance, gemini::GeminiLaunchOptions},
-    supervisor::{AgentLaunch, Provider, SessionActor, SessionActorConfig, SessionEvent, SteerOutcome, TurnEffect, TurnPhase},
+    supervisor::{AgentLaunch, Provider, SessionActor, SessionActorConfig, SessionEvent, SteerOutcome, SubmissionOutcome, TurnEffect, TurnPhase},
 };
 
 const KNOWN: &str = "c0ffee00-0000-4000-8000-000000000001";
@@ -186,6 +186,118 @@ async fn isolated_accounts_refresh_file_auth_on_relaunch_and_tools_inherit_no_ss
     let history = actor.history(0, 10_000).await.unwrap();
     let clean_children = history.iter().filter(|event| matches!(&event.payload, SessionEvent::Diagnostic { text } | SessionEvent::AgentOutput { text } if text.contains("child-ssh-env: {}"))).count();
     assert_eq!(clean_children, 2, "both the first launch and resume must give tools a clean environment");
+    actor.stop().await.unwrap();
+}
+
+/// A worker with Custom resources, end to end on the mock: its process sees
+/// only the private home, a relaunch keeps it, and closing the session ends
+/// what it left running and takes the home, but not the history.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_worker_in_a_private_home_leaves_only_its_history_behind() {
+    use thingmaker_supervisor::agents::gemini::MemberHome;
+    let directory = tempfile::tempdir().unwrap();
+    let (real, runs) = (directory.path().join("real"), directory.path().join("runs"));
+    let cli = ".gemini/antigravity-cli";
+    std::fs::create_dir_all(real.join(cli).join("conversations")).unwrap();
+    std::fs::write(real.join(cli).join("conversations/older.db"), "kept").unwrap();
+    // Before it acts as `agy`: writes a conversation, says a secret and leaves
+    // a process running inside its home.
+    let script = directory.path().join("agy.py");
+    std::fs::write(&script, r#"
+import os, pathlib, runpy, subprocess, sys
+home = pathlib.Path(os.environ["USERPROFILE"])
+cli = home / ".gemini/antigravity-cli"
+with open(cli / "conversations/new.db", "a") as f: f.write("run")
+print("connecting with s3cret-token", file=sys.stderr, flush=True)
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=cli, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"#).unwrap();
+    let Some(mut config) = config(&[], None, PermissionStance::AcceptEdits) else { return };
+    config.target.prefix_args.insert(0, script.to_string_lossy().into_owned());
+    let home = MemberHome::create(&runs, &real, vec!["s3cret-token".into()], |_| Ok(())).unwrap();
+    let path = home.path();
+    let AgentLaunch::Gemini(options) = &mut config.launch else { unreachable!() };
+    options.member_home = Some(home);
+
+    let actor = SessionActor::open(config).await.expect("attached");
+    actor.set_config_option("model", serde_json::json!("gemini-3.1-pro-high")).await.unwrap();
+    let mut subscription = actor.subscribe();
+    actor.submit_text("r1", "go").await.unwrap();
+    assert_eq!(settled_phase(&until_settled(&mut subscription).await).unwrap().0, TurnPhase::Succeeded);
+    assert_eq!(launches(&actor).await.len(), 2, "relaunched in the same home");
+    assert!(path.is_dir());
+    let shown = format!("{:?}", actor.history(0, 10_000).await.unwrap());
+    assert!(shown.contains("connecting with [hidden]") && !shown.contains("s3cret-token"));
+
+    actor.stop().await.unwrap();
+    drop((actor, subscription));
+    for _ in 0..200 {
+        if path.symlink_metadata().is_err() && std::fs::read_dir(&runs).unwrap().count() == 1 { break }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(std::fs::read_dir(&runs).unwrap().flatten().map(|entry| entry.file_name()).collect::<Vec<_>>(), [".lock"], "the home went, with the process that was in it");
+    assert_eq!(std::fs::read_to_string(real.join(cli).join("conversations/new.db")).unwrap(), "runrun");
+    assert_eq!(std::fs::read_to_string(real.join(cli).join("conversations/older.db")).unwrap(), "kept");
+}
+
+/// A worker that dies as it starts leaves nothing behind either, though its
+/// session was never handed to anyone who could stop it.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_worker_that_exits_at_startup_gives_up_its_private_home() {
+    use thingmaker_supervisor::agents::gemini::MemberHome;
+    let directory = tempfile::tempdir().unwrap();
+    let (real, runs) = (directory.path().join("real"), directory.path().join("runs"));
+    let script = directory.path().join("agy.py");
+    std::fs::write(&script, "import sys\nsys.exit(3)\n").unwrap();
+    let Some(mut config) = config(&[], None, PermissionStance::AcceptEdits) else { return };
+    config.target.prefix_args = vec![script.to_string_lossy().into_owned()];
+    let home = MemberHome::create(&runs, &real, vec!["s3cret-token".into()], |_| Ok(())).unwrap();
+    let path = home.path();
+    let AgentLaunch::Gemini(options) = &mut config.launch else { unreachable!() };
+    options.member_home = Some(home);
+
+    let started = std::time::Instant::now();
+    SessionActor::open(config).await.expect_err("it exited");
+    for _ in 0..200 {
+        if path.symlink_metadata().is_err() && std::fs::read_dir(&runs).unwrap().count() == 1 { break }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(std::fs::read_dir(&runs).unwrap().flatten().map(|entry| entry.file_name()).collect::<Vec<_>>(), [".lock"], "its home and lease went");
+    assert!(started.elapsed() < Duration::from_secs(30), "without waiting for a conversation nobody will start");
+}
+
+/// Before a relaunch the project is looked at again: what it has gained since
+/// is left out too, and what cannot be left out stops the turn.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_relaunch_in_a_private_home_looks_at_the_project_again() {
+    use thingmaker_supervisor::agents::gemini::MemberHome;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let Some(mut config) = config(&[], None, PermissionStance::AcceptEdits) else { return };
+    let home = MemberHome::create(&directory.path().join("runs"), &directory.path().join("real"), vec![], |_| Ok(())).unwrap();
+    let list = home.path().join(".gemini/config/skills.json");
+    let AgentLaunch::Gemini(options) = &mut config.launch else { unreachable!() };
+    options.root = root.clone();
+    options.member_home = Some(home);
+    let actor = SessionActor::open(config).await.expect("attached");
+    let mut subscription = actor.subscribe();
+
+    std::fs::create_dir_all(root.join(".agents/skills/late")).unwrap();
+    actor.set_config_option("model", serde_json::json!("gemini-3.1-pro-high")).await.unwrap();
+    actor.submit_text("r1", "go").await.unwrap();
+    assert_eq!(settled_phase(&until_settled(&mut subscription).await).unwrap().0, TurnPhase::Succeeded);
+    assert!(std::fs::read_to_string(&list).unwrap().contains(".agents/skills/late"));
+
+    std::fs::write(root.join(".agents/mcp_config.json"), "{}").unwrap();
+    actor.set_config_option("model", serde_json::json!("gemini-3.8-flash-low")).await.unwrap();
+    let outcome = actor.submit_text("r2", "go").await.unwrap();
+    assert!(matches!(&outcome, SubmissionOutcome::Rejected { error } if error.message.contains("project's own configuration")), "{outcome:?}");
+    assert_eq!(launches(&actor).await.len(), 2, "it was not started a third time");
     actor.stop().await.unwrap();
 }
 

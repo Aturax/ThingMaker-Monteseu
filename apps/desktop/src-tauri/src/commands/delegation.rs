@@ -315,6 +315,35 @@ impl HostLauncher {
     }
 }
 
+/// Saves the session of a worker that just opened, and gives back the
+/// conversation it is saved under.
+async fn record_worker(state: &AppState, spec: &WorkerSpec, record_id: &str, account: &str, reserved: &SessionId, actor: &SessionActor) -> CommandResult<String> {
+    let snapshot = actor.snapshot().await?;
+    let recorded = snapshot.agent_session_id.clone().unwrap_or_else(|| reserved.as_str().to_string());
+    let row = state
+        .with_storage(|s| s.session_upsert_with_resources(record_id, &recorded, SessionOrigin::Desktop, spec.slot.provider, spec.slot.resources.as_ref()))
+        .map_err(storage_error)?;
+    if spec.resume.is_some() {
+        state.with_storage(|s| s.session_set_archive(&row.id, thingmaker_supervisor::storage::workspaces::ArchiveState::Active)).map_err(storage_error)?;
+    }
+    if spec.slot.account_id.is_some() {
+        super::session::store_fixed_account(state, &row.id, account)?;
+    } else if state.pinned_account(&spec.orchestrator).is_some_and(|(provider, _)| provider == spec.slot.provider) {
+        state.with_storage(|s| s.setting_set(thingmaker_supervisor::storage::workspaces::SESSION_ACCOUNT, &row.id, &account)).map_err(storage_error)?;
+    }
+    if spec.slot.provider == Provider::Local && let Some(model) = &spec.slot.model {
+        let setup = super::session::LocalSessionSetup { model: model.clone(), resources: spec.slot.resources.clone() };
+        state.with_storage(|s| s.setting_set("localSessionSetup", &row.id, &setup)).map_err(storage_error)?;
+    }
+    let parent_agent_id = state.agent_session_id(&spec.orchestrator);
+    let parent = state.with_storage(|s| s.session_by_agent_id(record_id, &parent_agent_id)).ok().flatten();
+    let _ = state.with_storage(|s| {
+        s.session_set_parent(&row.id, parent.as_ref().map(|parent| parent.id.as_str()))?;
+        if spec.resume.is_some() { Ok(()) } else { s.session_set_title_overlay(&row.id, Some(&spec.title)) }
+    });
+    Ok(recorded)
+}
+
 impl WorkerLauncher for HostLauncher {
     fn quota_fallback_mode(&self) -> thingmaker_supervisor::quota_fallback::QuotaFallbackMode {
         self.app.state::<AppState>().with_storage(|storage| {
@@ -373,6 +402,19 @@ impl WorkerLauncher for HostLauncher {
         AccountKey::new(slot.provider, id)
     }
 
+    fn can_start(&self, _orchestrator: &str, root: &std::path::Path, slot: &thingmaker_supervisor::delegation::WorkerSlot) -> Result<(), thingmaker_supervisor::delegation::StartBlock> {
+        super::member_resources::can_start(&self.app.state::<AppState>(), root, slot)
+    }
+
+    fn refresh_start_checks(&self, slots: Vec<thingmaker_supervisor::delegation::WorkerSlot>) -> BoxFuture<()> {
+        let app = self.app.clone();
+        let needed = slots.iter().any(|slot| slot.provider == Provider::Gemini && slot.resources.is_some());
+        Box::pin(async move {
+            // Its answer is kept for `can_start` to read.
+            if needed { let _ = super::member_resources::check_gemini(&app.state::<AppState>()).await; }
+        })
+    }
+
     fn revision(&self, orchestrator: &str, root: &std::path::Path, slot: &thingmaker_supervisor::delegation::WorkerSlot) -> CommandResult<Option<String>> {
         let state = self.app.state::<AppState>();
         let resolved = super::member_resources::resolve(&state, root, slot)?;
@@ -397,6 +439,11 @@ impl WorkerLauncher for HostLauncher {
             let reserved = SessionId::reserve();
             let account = spec.account.id.clone();
             let (target, mut launch) = super::session::build_launch_for_account(&state, &record, spec.slot.provider, spec.slot.model.clone(), spec.slot.effort.clone(), spec.resume.clone(), reserved.clone(), &account)?;
+            // A Gemini worker with its own resources gets a home of its own.
+            let private_home = spec.slot.provider == Provider::Gemini && spec.slot.resources.is_some();
+            if private_home {
+                super::member_resources::check_gemini(&state).await.map_err(|block| DesktopError::unsupported(block.reason()))?;
+            }
             // Resolved once: the revision recorded is the one this launch used.
             let resolved = super::member_resources::resolve(&state, &spec.root, &spec.slot)?;
             let revision = revision_of(&account, &spec.root, resolved.as_ref());
@@ -405,7 +452,12 @@ impl WorkerLauncher for HostLauncher {
             }
             let builtin_web = resolved.as_ref().is_some_and(|r| r.builtin_web);
             let builtin_images = resolved.as_ref().is_some_and(|r| r.builtin_images);
+            let mut home_resources = None;
             let resource_files = match resolved {
+                Some(resources) if private_home => {
+                    home_resources = Some(resources);
+                    None
+                }
                 Some(resources) => thingmaker_supervisor::integrations::member_resources::apply_to_launch(resources, &mut launch)?,
                 None => None,
             };
@@ -432,30 +484,20 @@ impl WorkerLauncher for HostLauncher {
             super::local_mcp::prepare(&state, &mut config).await?;
             let web = super::web::prepare(&state, &mut config).await;
             super::local_images::prepare(&state, &mut config, builtin_images, false);
+            // Last: the home also takes the servers added just above.
+            if let Some(resources) = home_resources {
+                super::member_resources::require_builtins(web.as_ref(), builtin_images, &config.mcp_servers)?;
+                super::member_resources::apply_gemini(&state, resources, &mut config)?;
+            }
             let actor = SessionActor::open(config).await?;
-            let snapshot = actor.snapshot().await?;
-            let recorded = snapshot.agent_session_id.clone().unwrap_or_else(|| reserved.as_str().to_string());
-            let row = state
-                .with_storage(|s| s.session_upsert_with_resources(&record.id, &recorded, SessionOrigin::Desktop, spec.slot.provider, spec.slot.resources.as_ref()))
-                .map_err(storage_error)?;
-            if spec.resume.is_some() {
-                state.with_storage(|s| s.session_set_archive(&row.id, thingmaker_supervisor::storage::workspaces::ArchiveState::Active)).map_err(storage_error)?;
-            }
-            if spec.slot.account_id.is_some() {
-                super::session::store_fixed_account(&state, &row.id, &account)?;
-            } else if state.pinned_account(&spec.orchestrator).is_some_and(|(provider, _)| provider == spec.slot.provider) {
-                state.with_storage(|s| s.setting_set(thingmaker_supervisor::storage::workspaces::SESSION_ACCOUNT, &row.id, &account)).map_err(storage_error)?;
-            }
-            if spec.slot.provider == Provider::Local && let Some(model) = &spec.slot.model {
-                let setup = super::session::LocalSessionSetup { model: model.clone(), resources: spec.slot.resources.clone() };
-                state.with_storage(|s| s.setting_set("localSessionSetup", &row.id, &setup)).map_err(storage_error)?;
-            }
-            let parent_agent_id = state.agent_session_id(&spec.orchestrator);
-            let parent = state.with_storage(|s| s.session_by_agent_id(&record.id, &parent_agent_id)).ok().flatten();
-            let _ = state.with_storage(|s| {
-                s.session_set_parent(&row.id, parent.as_ref().map(|parent| parent.id.as_str()))?;
-                if spec.resume.is_some() { Ok(()) } else { s.session_set_title_overlay(&row.id, Some(&spec.title)) }
-            });
+            let recorded = match record_worker(&state, &spec, &record.id, &account, &reserved, &actor).await {
+                Ok(recorded) => recorded,
+                Err(error) => {
+                    // Nobody else knows of it yet, and dropping it stops nothing.
+                    let _ = actor.stop().await;
+                    return Err(error);
+                }
+            };
             super::web::attach(&state, &actor, web);
             state.insert_actor(actor.handle().id.clone(), recorded, actor.clone(), spec.root.clone());
             state.set_actor_model(&actor.handle().id, spec.slot.model.as_deref());

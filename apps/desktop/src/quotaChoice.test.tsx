@@ -76,6 +76,10 @@ describe("quota choice", () => {
     expect(calls.targets).toHaveBeenCalledWith(request);
     expect((screen.getByRole("option", { name: /Gemini.*Signed out/ }) as HTMLOptionElement).disabled).toBe(true);
     expect(screen.getByRole("option", { name: /Codex.*20% used.*Resets/ })).toBeTruthy();
+    // A closed list hides its options: the reason is on the page as well.
+    const reasons = screen.getByRole("list", { name: "Accounts that cannot take this" });
+    expect(reasons.textContent).toBe("Gemini · Personal: Signed out");
+    expect(screen.getByLabelText("Account").getAttribute("aria-describedby")).toBe(reasons.id);
     select("Account", "0");
     expect((screen.getByLabelText("Model") as HTMLSelectElement).value).toBe("gpt");
     expect((screen.getByLabelText("Apply switch to") as HTMLSelectElement).value).toBe("job");

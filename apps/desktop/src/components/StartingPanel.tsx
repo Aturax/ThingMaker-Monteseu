@@ -11,6 +11,7 @@ import { PROVIDER_LABELS } from "@thingmaker/contracts";
 import { useStore } from "../store";
 import { ProviderMark } from "./ProviderMark";
 import { t } from "../i18n";
+import { startReason } from "../startReason";
 import type { AttachmentSnapshot } from "@thingmaker/contracts";
 import { AttachmentChips } from "./AttachmentChips";
 
@@ -55,8 +56,8 @@ export function StartingPanel() {
             <ProviderMark provider={starting.provider} size={32} />
           </div>
           {starting.error ? <p className="chip-warn-text">{starting.resuming
-            ? t("{provider} could not resume this conversation: {error}", { provider, error: starting.error })
-            : t("{provider} could not start: {error}", { provider, error: starting.error })}</p> : <>
+            ? t("{provider} could not resume this conversation: {error}", { provider, error: startReason(starting.error) })
+            : t("{provider} could not start: {error}", { provider, error: startReason(starting.error) })}</p> : <>
             <strong>{starting.resuming ? t("Recovering the conversation…") : t("Setting up the office…")}</strong>
             <span className="muted">{starting.resuming ? t("Resuming {provider}…", { provider }) : t("Starting {provider}…", { provider })}</span>
             <p className="small muted">{t("You can write now. Your message will be sent when everything is ready.")}</p>

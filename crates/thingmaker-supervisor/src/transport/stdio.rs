@@ -166,18 +166,21 @@ impl Transport {
         spec: LaunchSpec,
         generation: u64,
     ) -> Result<(Transport, mpsc::Receiver<Incoming>), TransportError> {
-        Self::spawn_mode(spec, generation, false).await
+        Self::spawn_mode(spec, generation, false, None).await
     }
 
     /// A program that writes one JSON event per line and reads one per line
     /// (Antigravity's `stream-json`), with no requests or responses. Lines go
     /// out with [`Transport::write_line`] and come in as [`EVENT_LINE`]
     /// notifications.
-    pub async fn spawn_events(spec: LaunchSpec, generation: u64) -> Result<(Transport, mpsc::Receiver<Incoming>), TransportError> {
-        Self::spawn_mode(spec, generation, true).await
+    ///
+    /// With a `job`, the process joins it as it starts, so everything it goes
+    /// on to start can be ended with it; one that cannot join does not run.
+    pub async fn spawn_events(spec: LaunchSpec, generation: u64, job: Option<&super::ProcessJob>) -> Result<(Transport, mpsc::Receiver<Incoming>), TransportError> {
+        Self::spawn_mode(spec, generation, true, job).await
     }
 
-    async fn spawn_mode(spec: LaunchSpec, generation: u64, events: bool) -> Result<(Transport, mpsc::Receiver<Incoming>), TransportError> {
+    async fn spawn_mode(spec: LaunchSpec, generation: u64, events: bool, job: Option<&super::ProcessJob>) -> Result<(Transport, mpsc::Receiver<Incoming>), TransportError> {
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
@@ -199,6 +202,15 @@ impl Transport {
         let mut child = command.spawn().map_err(|error| {
             TransportError::Io(format!("could not start {}: {error}", spec.program.display()))
         })?;
+        #[cfg(windows)]
+        if let Some(job) = job
+            && let Err(error) = child.raw_handle().ok_or_else(|| std::io::Error::other("it already exited")).and_then(|process| job.assign(process))
+        {
+            let _ = child.start_kill();
+            return Err(TransportError::Io(format!("could not contain {}: {error}", spec.program.display())));
+        }
+        #[cfg(not(windows))]
+        let _ = job;
         let stdin = child.stdin.take().ok_or_else(|| TransportError::Io("stdin unavailable".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| TransportError::Io("stdout unavailable".into()))?;
         let stderr = child.stderr.take().ok_or_else(|| TransportError::Io("stderr unavailable".into()))?;

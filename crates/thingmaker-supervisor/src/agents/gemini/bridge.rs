@@ -83,6 +83,10 @@ struct Inner {
     prefix: Vec<String>,
     generation: u64,
     account_home: Option<std::path::PathBuf>,
+    /// The build of `agy` the private home was checked for.
+    build: Option<(std::path::PathBuf, std::time::SystemTime)>,
+    /// Kept for as long as a process may use it.
+    member_home: Option<super::MemberHome>,
     state: Mutex<State>,
     process: Mutex<Option<Transport>>,
 }
@@ -119,13 +123,20 @@ impl GeminiBridge {
         let own = launch.arguments();
         let prefix = spec.args[..spec.args.len().saturating_sub(own.len())].to_vec();
         let settings = Settings { model: launch.model.clone(), effort: launch.effort.clone(), stance: launch.permission_mode };
+        let mut base = spec.clone();
+        // `agy` matches what its home leaves out against the folder it was
+        // started in, letter by letter: the plain path the home was written for.
+        if launch.member_home.is_some() { base.cwd = crate::integrations::member_resources::gemini::plain(&base.cwd); }
+        let build = launch.member_home.as_ref().and_then(|_| super::verify::build(&base.program));
         let (out, out_rx) = mpsc::channel(1024);
         let inner = Arc::new(Inner {
             out,
-            base: spec.clone(),
+            base,
             prefix,
             generation,
             account_home: launch.account_home,
+            build,
+            member_home: launch.member_home,
             state: Mutex::new(State {
                 conversation: None,
                 wanted: settings.clone(),
@@ -161,7 +172,7 @@ impl GeminiBridge {
         }
         let mut spec = self.inner.base.clone();
         spec.args = args;
-        let (transport, incoming) = Transport::spawn_events(spec, self.inner.generation).await?;
+        let (transport, incoming) = Transport::spawn_events(spec, self.inner.generation, self.inner.member_home.as_ref().and_then(super::MemberHome::job)).await?;
         let epoch = {
             let mut state = self.inner.state();
             state.epoch += 1;
@@ -174,9 +185,22 @@ impl GeminiBridge {
         Ok(())
     }
 
+    /// What the host checked before the first launch in a private home, again
+    /// before another: `agy` updates itself, and the project may have gained
+    /// skills or servers since. Before anything of the old process is touched.
+    async fn recheck(&self) -> Result<(), TransportError> {
+        let Some(home) = &self.inner.member_home else { return Ok(()) };
+        let (config, program, root, checked) = (home.path().join(".gemini/config"), self.inner.base.program.clone(), self.inner.base.cwd.clone(), self.inner.build.clone());
+        tokio::task::spawn_blocking(move || {
+            if super::verify::build(&program) != checked { super::verify::ensure(&program)?; }
+            crate::integrations::member_resources::gemini::leave_out(&config, &root)
+        }).await.map_err(|error| TransportError::Io(error.to_string()))?.map_err(|block| remote(jsonrpc::INTERNAL_ERROR, &block.reason()))
+    }
+
     /// Replaces the process with one launched with the wanted settings on the
     /// same conversation, and waits for it to say it is ready.
     async fn relaunch(&self) -> Result<(), TransportError> {
+        self.recheck().await?;
         let (args, wanted) = {
             let mut state = self.inner.state();
             // Anything the old process still says is about to be stale.
@@ -257,6 +281,8 @@ impl GeminiBridge {
             let mut state = self.inner.state();
             if state.conversation.is_some() {
                 None
+            } else if !state.alive {
+                return Err(remote(jsonrpc::INTERNAL_ERROR, "Antigravity did not start a conversation"));
             } else {
                 let (tx, rx) = oneshot::channel();
                 state.pending_init = Some(tx);
@@ -264,7 +290,12 @@ impl GeminiBridge {
             }
         };
         let program = self.inner.base.program.clone();
-        let env = self.inner.base.env.clone();
+        // The models are the account's, not the worker's: its private home is
+        // left to its own process.
+        let env = match &self.inner.member_home {
+            Some(_) => super::launch::environment().resolve(std::env::vars()),
+            None => self.inner.base.env.clone(),
+        };
         let models = tokio::task::spawn_blocking(move || super::probe::read_models_with(&program, &env, Duration::from_secs(20)));
         if let Some(rx) = rx {
             match time::timeout(timeout.max(INIT_TIMEOUT), rx).await {
@@ -460,9 +491,17 @@ async fn pump(inner: Arc<Inner>, epoch: u64, mut incoming: mpsc::Receiver<Incomi
                     let _ = pending.send(Err(TransportError::Exited(info.clone())));
                 }
                 let _ = inner.out.send(Incoming::Exited(info)).await;
+                // Nobody will name a conversation now. Whoever waits for one
+                // holds this bridge, and with it the private home.
+                let mut state = inner.state();
+                if state.epoch == epoch { state.pending_init = None; }
             }
             Incoming::StderrLine(line) => {
                 if current {
+                    let line = match &inner.member_home {
+                        Some(home) => home.redact(&String::from_utf8_lossy(&line)).into_bytes(),
+                        None => line,
+                    };
                     let _ = inner.out.send(Incoming::StderrLine(line)).await;
                 }
             }
@@ -572,6 +611,7 @@ async fn on_event(inner: &Arc<Inner>, event: Value) {
                         }
                         "ERROR" => {
                             let message = info.get("error").and_then(|error| error.get("message")).and_then(Value::as_str).unwrap_or("the tool failed");
+                            let message = inner.member_home.as_ref().map_or_else(|| message.to_string(), |home| home.redact(message));
                             send_update(
                                 inner,
                                 &conversation,
@@ -614,6 +654,7 @@ async fn on_event(inner: &Arc<Inner>, event: Value) {
                         .and_then(|error| error.get("message").and_then(Value::as_str).or_else(|| error.as_str()))
                         .map(str::to_string)
                         .unwrap_or_else(|| "Antigravity ended the turn with an error".into());
+                    let message = inner.member_home.as_ref().map_or_else(|| message.clone(), |home| home.redact(&message));
                     let kind = if looks_like_limit(&message) { "rate_limit" } else { "other" };
                     Err(TransportError::Remote(RpcError { code: jsonrpc::INTERNAL_ERROR, message: format!("Internal error: {message}"), data: Some(json!({ "errorKind": kind })) }))
                 }

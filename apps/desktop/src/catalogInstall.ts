@@ -13,7 +13,7 @@
  */
 import { PROVIDER_LABELS, type CatalogItem, type Combo, type MemberResourceCatalog, type MemberResourceEntry, type MemberResourceSelection, type OrchestratorChoice, type Provider, type ProviderModel, type TeamPreset, type WorkerSlot } from "@thingmaker/contracts";
 import { t } from "./i18n";
-import { resourceHarness, type ResourceHarness } from "./memberResourceDependencies";
+import { resourceHarness, type ResourceHarness, type ResourceMember } from "./memberResourceDependencies";
 import type { FileHelper, FileLead, FileWorker, Requirement, ResourceNames, TeamFileEntry } from "./teamFile";
 
 export type ResourceCatalogs = Partial<Record<ResourceHarness, MemberResourceCatalog>>;
@@ -70,8 +70,8 @@ export function findResource(catalog: MemberResourceCatalog | undefined, kind: "
 }
 
 /** The harnesses whose member-resources catalogs installing this needs. */
-export function harnessesFor(members: ReadonlyArray<{ provider: Provider; model?: string }>): ResourceHarness[] {
-  return [...new Set(members.map((member) => resourceHarness(member.provider, member.model)).filter((harness): harness is ResourceHarness => harness !== null))];
+export function harnessesFor(members: ReadonlyArray<ResourceMember>): ResourceHarness[] {
+  return [...new Set(members.map(resourceHarness).filter((harness): harness is ResourceHarness => harness !== null))];
 }
 
 export function membersOf(entry: Pick<TeamFileEntry, "orchestrator" | "combo">): Array<FileLead | FileWorker> {
@@ -132,7 +132,7 @@ const RANK: Record<ResourceRow["status"], number> = { available: 0, unsupported:
 function planResources(members: ReadonlyArray<{ member: FileLead | FileWorker; label: string; plan: MemberPlan }>, requires: readonly Requirement[] | undefined, ctx: InstallContext): ResourceRow[] {
   const rows = new Map<string, ResourceRow>();
   for (const { member, label, plan } of members) {
-    const harness = resourceHarness(member.provider, plan.model);
+    const harness = resourceHarness({ ...member, model: plan.model });
     for (const [kind, names] of [["skill", member.uses?.skills ?? []], ["mcp", member.uses?.mcps ?? []]] as const) {
       for (const name of names) {
         const key = `${kind}:${name.toLowerCase()}`;
@@ -152,7 +152,7 @@ function planResources(members: ReadonlyArray<{ member: FileLead | FileWorker; l
   for (const requirement of requires ?? []) {
     const key = `${requirement.kind}:${requirement.name.toLowerCase()}`;
     if (rows.has(key)) continue;
-    const harnesses = harnessesFor(members.map(({ member, plan }) => ({ provider: member.provider, ...(plan.model ? { model: plan.model } : {}) })));
+    const harnesses = harnessesFor(members.map(({ member, plan }) => ({ ...member, model: plan.model })));
     const available = harnesses.some((harness) => findResource(ctx.resourceCatalogs[harness], requirement.kind, requirement.name));
     const status = available ? { status: "available" as const } : rowStatus(requirement.kind, requirement.name, harnesses[0] ?? null, ctx);
     rows.set(key, { kind: requirement.kind, name: requirement.name, members: [], ...status, ...(requirement.hint ? { hint: requirement.hint } : {}) });
@@ -203,7 +203,7 @@ function resolveMember<T extends FileLead | FileWorker>(member: T, plan: MemberP
     ...rest,
     ...(plan.model ? { model: plan.model } : {}),
     ...(plan.effort ? { effort: plan.effort } : {}),
-    ...resolveResources(uses, resourceHarness(member.provider, plan.model), ctx),
+    ...resolveResources(uses, resourceHarness({ ...member, model: plan.model }), ctx),
   };
 }
 
@@ -255,7 +255,7 @@ export function memberIssue(plan: MemberPlan, models: ProviderModel[] | undefine
  */
 export function attachWanted<T extends WorkerSlot | OrchestratorChoice>(member: T, catalogs: ResourceCatalogs): T {
   if (!member.wanted || !member.resources) return member;
-  const harness = resourceHarness(member.provider, member.model);
+  const harness = resourceHarness(member);
   const catalog = harness ? catalogs[harness] : undefined;
   if (!catalog) return member;
   const resources = { ...member.resources, skills: [...member.resources.skills], mcps: [...member.resources.mcps] };

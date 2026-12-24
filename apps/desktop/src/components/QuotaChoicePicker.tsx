@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { PROVIDER_LABELS, type PendingQuotaChoice, type QuotaChoice, type QuotaTargetView } from "@thingmaker/contracts";
 import { language, t } from "../i18n";
+import { startReason } from "../startReason";
 import { ErrorText } from "./ErrorText";
 
 export function quotaResetLabel(at: number | null): string {
@@ -11,12 +12,16 @@ export function quotaResetLabel(at: number | null): string {
 
 function usageLabel(entry: { usedPercent: number | null; resetsAtUnixMs: number | null; disabledReason: string | null }) {
   const usage = entry.usedPercent === null ? t("Usage unknown") : t("{percent}% used", { percent: Math.round(entry.usedPercent) });
-  return [usage, quotaResetLabel(entry.resetsAtUnixMs), entry.disabledReason ? t(entry.disabledReason) : null].filter(Boolean).join(" · ");
+  return [usage, quotaResetLabel(entry.resetsAtUnixMs), entry.disabledReason ? startReason(entry.disabledReason) : null].filter(Boolean).join(" · ");
 }
 
 function errorMessage(error: unknown, fallback: string): string {
   return typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
-    ? t(error.message) : typeof error === "string" ? t(error) : fallback;
+    ? startReason(error.message) : typeof error === "string" ? startReason(error) : fallback;
+}
+
+function accountLabel(entry: QuotaTargetView) {
+  return `${PROVIDER_LABELS[entry.provider]} · ${entry.accountId === "default" ? t("Main account") : entry.label}`;
 }
 
 type Props = {
@@ -53,6 +58,7 @@ export function QuotaTargetPicker({ loadTargets, resolve, jobActions, switchLabe
   const [accountScope, setAccountScope] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const reasonsId = useId();
   const locked = useRef(false);
 
   useEffect(() => {
@@ -64,6 +70,7 @@ export function QuotaTargetPicker({ loadTargets, resolve, jobActions, switchLabe
     return () => { active = false; };
   }, [loadTargets, attempt]);
 
+  const unavailable = targets?.filter((entry) => entry.disabledReason) ?? [];
   const target = targetIndex === "" ? undefined : targets?.[Number(targetIndex)];
   const model = target?.models.find((entry) => entry.id === modelId && !entry.disabledReason);
   const submit = async (choice: QuotaChoice) => {
@@ -93,7 +100,7 @@ export function QuotaTargetPicker({ loadTargets, resolve, jobActions, switchLabe
         <div className="quota-recovery-options">
           <label className="field">
             {t("Account")}
-            <select className="select" disabled={busy} value={targetIndex} onChange={(event) => {
+            <select aria-describedby={unavailable.length > 0 ? reasonsId : undefined} className="select" disabled={busy} value={targetIndex} onChange={(event) => {
               const value = event.target.value;
               const next = targets[Number(value)];
               setTargetIndex(value);
@@ -103,11 +110,16 @@ export function QuotaTargetPicker({ loadTargets, resolve, jobActions, switchLabe
               <option value="">{t("Choose an account or provider")}</option>
               {targets.map((entry, index) => (
                 <option disabled={Boolean(entry.disabledReason)} key={JSON.stringify([entry.provider, entry.accountId])} value={index}>
-                  {PROVIDER_LABELS[entry.provider]} · {entry.accountId === "default" ? t("Main account") : entry.label} · {usageLabel(entry)}
+                  {accountLabel(entry)} · {usageLabel(entry)}
                 </option>
               ))}
             </select>
           </label>
+          {unavailable.length > 0 && (
+            <ul aria-label={t("Accounts that cannot take this")} className="small muted quota-target-reasons" id={reasonsId}>
+              {unavailable.map((entry) => <li key={JSON.stringify([entry.provider, entry.accountId])}>{accountLabel(entry)}: {startReason(entry.disabledReason!)}</li>)}
+            </ul>
+          )}
           {!targets.some((entry) => !entry.disabledReason) && <p className="small">{t("No account can take this task right now.")}</p>}
           {target && (
             <label className="field">

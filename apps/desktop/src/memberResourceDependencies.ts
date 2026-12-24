@@ -85,10 +85,14 @@ export function storedSelection(selection: MemberResourceSelection): MemberResou
 
 /** Which member-resources catalog a member's skills and MCP servers come
  * from: its provider's, or for a local agent its harness's. Null for a member
- * that cannot be given a selection (Gemini, a local model that only chats). */
-export type ResourceHarness = "claude" | "codex" | "local:claude" | "local:codex";
-export function resourceHarness(provider: Provider, model: string | undefined): ResourceHarness | null {
+ * that cannot be given a selection: a local model that only chats, and Gemini
+ * leading a team (it takes one as a worker, which is what has a name). */
+export type ResourceHarness = "claude" | "codex" | "gemini" | "local:claude" | "local:codex";
+export type ResourceMember = { provider: Provider; model?: string | undefined; name?: string | undefined };
+export function resourceHarness(member: ResourceMember): ResourceHarness | null {
+  const { provider, model } = member;
   if (provider === "claude" || provider === "codex") return provider;
+  if (provider === "gemini") return member.name === undefined ? null : provider;
   if (provider === "local") {
     const harness = localAgentHarness(model);
     return harness ? `local:${harness}` : null;

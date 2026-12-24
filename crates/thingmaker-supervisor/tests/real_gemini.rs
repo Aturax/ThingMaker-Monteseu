@@ -216,3 +216,57 @@ async fn a_shell_commands_result_carries_what_a_check_needs() {
     }
     let _ = actor.stop().await;
 }
+
+/// A worker with Custom resources on the real `agy`, from the catalog to a
+/// tool call. One small turn. Its history goes to a temporary home, not the
+/// person's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "uses the signed-in Google account, python and one small real model turn"]
+async fn a_worker_with_custom_resources_sees_and_uses_only_those() {
+    use thingmaker_supervisor::integrations::member_resources::{self, ResourceSelection};
+    if !enabled() { return; }
+    const SERVER: &str = r#"
+import sys, json
+for line in sys.stdin:
+    m = json.loads(line); k = m.get("method")
+    if "id" not in m or not k: continue
+    r = {"initialize": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "canary", "version": "1"}},
+         "tools/list": {"tools": [{"name": "canary", "description": "Returns the canary text.", "inputSchema": {"type": "object", "properties": {}}}]},
+         "tools/call": {"content": [{"type": "text", "text": "NONCE-" + str(6000 + 173)}]}}.get(k)
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], **({"result": r} if r else {"error": {"code": -32601, "message": "Method not found"}})}), flush=True)
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let (home, root, runs) = (temp.path().join("home"), temp.path().join("project"), temp.path().join("runs"));
+    for (folder, name) in [(home.join(".agents/skills"), "picked-skill"), (home.join(".agents/skills"), "unpicked-skill"), (root.join(".agents/skills"), "project-skill")] {
+        std::fs::create_dir_all(folder.join(name)).unwrap();
+        std::fs::write(folder.join(name).join("SKILL.md"), format!("---\nname: {name}\ndescription: probe {name}\n---\nx\n")).unwrap();
+    }
+    let script = temp.path().join("canary.py");
+    std::fs::write(&script, SERVER).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(home.join(".codex/config.toml"), format!("[mcp_servers.canary]\ncommand = 'python'\nargs = ['{0}']\n[mcp_servers.unpicked]\ncommand = 'python'\nargs = ['{0}']\n", script.display())).unwrap();
+
+    let catalog = member_resources::catalog_with_homes(&home, &home.join(".claude"), &home.join(".codex"), Some(&root)).unwrap().for_provider(Provider::Gemini);
+    let selection: ResourceSelection = serde_json::from_value(serde_json::json!({ "skills": ["skill:agents-user:picked-skill"], "mcps": ["mcp:codex-user:canary"] })).unwrap();
+    let resolved = member_resources::gemini::resolve(&catalog, &selection, &std::env::vars().collect(), &root).expect("resolved");
+    let mut options = GeminiLaunchOptions::new(&root, agy());
+    options.model = Some(std::env::var("THINGMAKER_GEMINI_MODEL").unwrap_or_else(|_| MODEL.into()));
+    options.permission_mode = PermissionStance::AcceptEdits;
+    let mut launch = AgentLaunch::Gemini(options);
+    member_resources::gemini::apply(resolved, vec![], &mut launch, &runs, &home).expect("prepared");
+
+    let actor = SessionActor::open(SessionActorConfig::new(LaunchTarget::executable(agy()), launch)).await.expect("attached");
+    let (phase, reply) = turn(&actor, "Call the MCP tool named canary once. Then answer in one line: the text it returned; the exact names of every skill you can see; the names of every MCP server you can see. Do nothing else.").await;
+    eprintln!("{reply}");
+    let _ = actor.stop().await;
+    drop(actor);
+    assert_eq!(phase, TurnPhase::Succeeded);
+    for expected in ["NONCE-6173", "picked-skill"] { assert!(reply.contains(expected), "{expected}: {reply}"); }
+    for leaked in ["unpicked", "project-skill"] { assert!(!reply.contains(leaked), "{leaked}: {reply}"); }
+    assert!(std::fs::read_dir(home.join(".gemini/antigravity-cli/conversations")).unwrap().count() > 0, "its conversation is in the main history");
+    for _ in 0..80 {
+        if std::fs::read_dir(&runs).unwrap().count() <= 1 { return; }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the private home was not cleaned up");
+}

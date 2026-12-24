@@ -562,13 +562,25 @@ pub struct Route {
 ///   none is asked for) are ranked by headroom.
 /// - `exclude` names accounts to skip, for a retry after a refusal.
 pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quotas: &QuotaBook, exclude: &[AccountKey], now_unix_ms: u64, account_for: impl Fn(&WorkerSlot) -> AccountKey) -> Result<Route, String> {
+    route_with(combo, worker, capability, quotas, exclude, &[], now_unix_ms, account_for)
+}
+
+/// [`route`], also passing over members that cannot start with the
+/// configuration saved for them. `blocked` holds `(worker name, reason)`.
+/// A worker asked for by name that cannot start is refused with its reason,
+/// not silently replaced: a member with its own resources is not
+/// interchangeable with another, unlike one that is only out of quota.
+#[allow(clippy::too_many_arguments)]
+pub fn route_with(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quotas: &QuotaBook, exclude: &[AccountKey], blocked: &[(String, String)], now_unix_ms: u64, account_for: impl Fn(&WorkerSlot) -> AccountKey) -> Result<Route, String> {
     if combo.workers.is_empty() {
         return Err("This session has no workers. The user adds them in ThingMaker's team panel; until then, do the work yourself.".into());
     }
     let wanted = capability.filter(|capability| !capability.trim().is_empty());
+    let block_of = |slot: &WorkerSlot| blocked.iter().find(|(name, _)| *name == slot.name).map(|(_, reason)| reason.as_str());
     let usable = |slot: &WorkerSlot| {
         let account = account_for(slot);
-        !exclude.contains(&account)
+        block_of(slot).is_none()
+            && !exclude.contains(&account)
             && quotas.spent_for(&account, slot.model.as_deref(), now_unix_ms).is_none()
             && wanted.is_none_or(|capability| quotas.capability_blocked(&account, capability, now_unix_ms).is_none())
     };
@@ -616,6 +628,9 @@ pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quot
             let names: Vec<&str> = combo.workers.iter().map(|worker| worker.name.as_str()).collect();
             return Err(format!("No worker is called {name:?}. The team is: {}.", names.join(", ")));
         };
+        if let Some(reason) = block_of(named) {
+            return Err(format!("{} cannot take the task: it cannot start. {reason}", named.name));
+        }
         if usable(named) {
             return Ok(Route { account: account_for(named), slot: named.clone(), rerouted_from: None });
         }
@@ -647,7 +662,17 @@ pub fn route(combo: &Combo, worker: Option<&str>, capability: Option<&str>, quot
     match rank(open) {
         Some(slot) => Ok(Route { account: account_for(&slot), slot, rerouted_from: None }),
         None => {
-            let reasons: Vec<String> = candidates.iter().map(|slot| format!("{}: {}", slot.name, spent_note(slot))).collect();
+            let reasons: Vec<String> = candidates
+                .iter()
+                .map(|slot| match block_of(slot) {
+                    Some(reason) => format!("{}: cannot start ({reason})", slot.name),
+                    None => format!("{}: {}", slot.name, spent_note(slot)),
+                })
+                .collect();
+            // A reset helps only a worker held back by its quota.
+            if candidates.iter().all(|slot| block_of(slot).is_some()) {
+                return Err(format!("Every worker that fits cannot start ({}). Do the task yourself, or ask the user to fix their configuration.", reasons.join("; ")));
+            }
             Err(format!("Every worker that fits is unavailable ({}). Do the task yourself or wait for a reset.", reasons.join("; ")))
         }
     }
@@ -881,6 +906,29 @@ mod tests {
         assert_eq!(route(&combo, Some("local-artist"), None, &QuotaBook::default(), &[], 0, AccountKey::for_slot).unwrap().slot.name, "local-artist");
         // Other work keeps the plain order by headroom.
         assert_eq!(route(&combo, None, Some("ui"), &QuotaBook::default(), &[], 0, AccountKey::for_slot).unwrap().slot.name, "claude-artist");
+    }
+
+    #[test]
+    fn a_member_that_cannot_start_is_never_chosen_and_never_waited_for() {
+        let combo = Combo { workers: vec![slot("flash", Provider::Gemini, &["code"]), slot("sonnet", Provider::Claude, &["code"])], native_subagents: false, ..Default::default() };
+        let blocked = [("flash".to_string(), "Not on this computer.".to_string())];
+        let quotas = QuotaBook::default();
+        let pick = |worker, capability, quotas: &QuotaBook, blocked: &[(String, String)], now| route_with(&combo, worker, capability, quotas, &[], blocked, now, AccountKey::for_slot);
+        // By capability: the other member takes it, though flash is listed first.
+        assert_eq!(pick(None, Some("code"), &quotas, &blocked, 0).unwrap().slot.name, "sonnet");
+        assert_eq!(pick(None, Some("code"), &quotas, &[], 0).unwrap().slot.name, "flash");
+        // By name: refused with the reason, not rerouted to a member with other resources.
+        let refused = pick(Some("FLASH"), None, &quotas, &blocked, 0).unwrap_err();
+        assert!(refused.contains("flash cannot take the task") && refused.contains("Not on this computer."), "{refused}");
+        // When every fitting member is blocked the error says why, not "wait for a reset".
+        let all = [blocked[0].clone(), ("sonnet".to_string(), "Not configured.".to_string())];
+        let error = pick(None, Some("code"), &quotas, &all, 0).unwrap_err();
+        assert!(error.starts_with("Every worker that fits cannot start") && error.contains("sonnet: cannot start (Not configured.)") && !error.contains("wait for a reset"), "{error}");
+        // One held back by quota alone keeps the old advice.
+        let mut spent = QuotaBook::default();
+        spent.note(AccountKey::new(Provider::Claude, "default"), quota(Provider::Claude, QuotaStatus::Rejected, 100.0, 10_000));
+        let mixed = pick(None, Some("code"), &spent, &blocked, 5_000_000).unwrap_err();
+        assert!(mixed.contains("wait for a reset") && mixed.contains("flash: cannot start"), "{mixed}");
     }
 
     #[test]

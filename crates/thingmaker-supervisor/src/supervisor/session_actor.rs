@@ -437,6 +437,11 @@ impl SessionActor {
         if !config.mcp_servers.is_empty()
             && let AgentLaunch::Gemini(options) = &mut config.launch
         {
+            // A worker's private home carries its servers itself; ACP would
+            // run on the home its launch was not checked for.
+            if options.member_home.is_some() {
+                return Err(DesktopError::unsupported("A Gemini worker with custom resources takes its MCP servers from its own folder"));
+            }
             options.native_acp = true;
         }
         let account_id = config.account_id.clone();
@@ -3047,6 +3052,11 @@ async fn run_loop(
                 rotation.previous.incoming = Some(previous);
             }
             incoming_open = true;
+        }
+        // Nobody holds the session and its process is gone, as after a failed
+        // start: what it was launched with is let go. `tick` brings it here.
+        if state.process == ProcessState::Exited && state.ready.is_none() && commands.is_closed() && commands.is_empty() {
+            break;
         }
         let chunk_deadline = state.chunk_deadline;
         tokio::select! {

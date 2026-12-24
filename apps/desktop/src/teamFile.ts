@@ -17,7 +17,7 @@
 import { DEFAULT_AGENT_CHAT, PROVIDERS, type Combo, type MemberResourceCatalog, type OrchestratorChoice, type Provider, type TeamPreset, type WantedResources, type WorkerSlot } from "@thingmaker/contracts";
 import { version as APP_VERSION } from "../package.json";
 import { t } from "./i18n";
-import { resourceHarness, storedSelection } from "./memberResourceDependencies";
+import { resourceHarness, storedSelection, type ResourceMember } from "./memberResourceDependencies";
 import { newPreset, uniqueName, type HelperPreset } from "./team";
 
 export const TEAMS_FORMAT = "thingmaker.teams";
@@ -242,13 +242,13 @@ export function readTeamsFile(raw: string, appVersion: string = APP_VERSION): Te
  * A member read from a file, as a team keeps it. Resources a file names
  * (`uses`) wait in `wanted` until this computer has them: the member gets
  * none but those, so its selection starts empty. A member that cannot take a
- * selection (Gemini, a local chat model) keeps the names in `wanted` only.
+ * selection (a Gemini lead, a local chat model) keeps the names in `wanted` only.
  */
 export function withoutUses<T extends FileLead | FileWorker>(member: T): Omit<T, "uses" | "catalog" | "requires"> {
   const { uses, catalog: _catalog, requires: _requires, ...rest } = member as T & { catalog?: unknown; requires?: unknown };
   if (!uses) return rest;
   const wanted = uses.skills.length + uses.mcps.length > 0 ? { wanted: { skills: [...uses.skills], mcps: [...uses.mcps] } } : {};
-  const selection = resourceHarness(rest.provider, rest.model) ? { resources: { skills: [], mcps: [] } } : {};
+  const selection = resourceHarness(member) ? { resources: { skills: [], mcps: [] } } : {};
   return { ...rest, ...selection, ...wanted };
 }
 
@@ -340,7 +340,7 @@ export function helperContentHash(worker: WorkerSlot): string {
 /** What the person filled in to share a team: the catalog details, and a line per resource on where to get it (by `skill:name` or `mcp:name`). */
 export type CatalogExportMeta = CatalogMeta & { hints?: Record<string, string> };
 /** The member-resources catalog a member's ids are named from (see `resourceHarness`). */
-export type ResourceNameLookup = (member: { provider: Provider; model?: string }) => MemberResourceCatalog | null | undefined;
+export type ResourceNameLookup = (member: ResourceMember) => MemberResourceCatalog | null | undefined;
 /** A resource a team uses, by name, and who uses it. */
 export type UsedResource = { kind: "skill" | "mcp"; name: string; members: string[] };
 /** A catalog file, what it names, and the resource ids it found no name for (and so left out). */

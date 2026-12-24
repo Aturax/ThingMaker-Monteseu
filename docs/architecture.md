@@ -118,7 +118,14 @@ Kit is removed; Claude Code and Codex run end to end and either can orchestrate 
     Otherwise those sessions inherit the provider's configuration, as before. To use other skills
     or connections, open a new session with the desired team preset.
     Local forks carry the original Ollama model and harness into the destination
-    workspace. Gemini retains inherited resources.
+    workspace. A Gemini **worker** can also carry a selection: `agy` runs in a
+    private home made for that run (`agents/gemini/member_home.rs`) holding
+    only the selected skills and servers, with its conversations linked to the
+    person's own history. This needs Windows, `agy` 1.6.3 or later, the default
+    account and a project that defines no `agy` servers or plugins; otherwise
+    the member shows as unable to start (`delegation/start.rs`). Such a
+    conversation is not reopened or forked. Gemini sessions of their own
+    inherit. See `docs/plans/gemini-member-resources.md`.
     Account, policy, selected skill text and resolved MCP configuration
     changes prevent reuse of an old worker conversation; stale follow-ups
     ask for a new job. Running jobs keep their starting configuration.
