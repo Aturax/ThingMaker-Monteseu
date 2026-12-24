@@ -71,8 +71,16 @@ fn identity_from_status(payload: &Value) -> (Option<String>, Option<String>) {
     (text("email"), text("plan_tier"))
 }
 
-fn payload_ready(payload: &Value, identity: bool) -> bool {
-    if identity { identity_from_status(payload).0.is_some() }
+/// How long an identity already read waits for its plan, which agy reports
+/// about a second after the email. An account may have none to report.
+const PLAN_GRACE: Duration = Duration::from_secs(4);
+
+/// `named_for` is how long ago the status first carried an email.
+fn payload_ready(payload: &Value, identity: bool, named_for: Option<Duration>) -> bool {
+    if identity {
+        let (email, plan) = identity_from_status(payload);
+        email.is_some() && (plan.is_some() || named_for.is_some_and(|waited| waited >= PLAN_GRACE))
+    }
     else { quota_from_status(payload, now_unix_ms()).is_ok() }
 }
 
@@ -158,12 +166,13 @@ fn read_status_payload(program: &Path, folder: Option<&Path>, timeout: Duration,
         })
     };
     let started = Instant::now();
+    let mut named_at = None;
     let result = loop {
         if let Ok(bytes) = std::fs::read(&output)
             && let Ok(payload) = serde_json::from_slice::<Value>(&bytes)
-            && payload_ready(&payload, identity)
         {
-            break Ok(payload);
+            if identity && named_at.is_none() && identity_from_status(&payload).0.is_some() { named_at = Some(Instant::now()); }
+            if payload_ready(&payload, identity, named_at.map(|at| at.elapsed())) { break Ok(payload); }
         }
         if !is_active() {
             break Err("Antigravity status probe paused while ThingMaker is inactive".into());
@@ -315,13 +324,15 @@ mod tests {
     #[test]
     fn initialization_payloads_do_not_end_identity_or_quota_probes() {
         let initializing = json!({"agent_state":"initializing", "quota":{}});
-        assert!(!payload_ready(&initializing, true));
-        assert!(!payload_ready(&initializing, false));
+        assert!(!payload_ready(&initializing, true, None));
+        assert!(!payload_ready(&initializing, false, None));
         let signed_in = json!({"email":"other@example.com", "quota":{}});
-        assert!(payload_ready(&signed_in, true));
-        assert!(!payload_ready(&signed_in, false));
+        assert!(!payload_ready(&signed_in, true, Some(Duration::from_secs(1))), "the plan comes after the email");
+        assert!(payload_ready(&signed_in, true, Some(PLAN_GRACE)), "an account may have no plan to report");
+        assert!(payload_ready(&json!({"email":"other@example.com", "plan_tier":"Google AI Pro"}), true, Some(Duration::ZERO)));
+        assert!(!payload_ready(&signed_in, false, None));
         let quota = json!({"quota":{"gemini-weekly":{"remaining_fraction":0.5}}});
-        assert!(payload_ready(&quota, false));
+        assert!(payload_ready(&quota, false, None));
     }
 
     #[test]

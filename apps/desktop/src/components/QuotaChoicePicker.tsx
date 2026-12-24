@@ -4,6 +4,9 @@ import { language, t } from "../i18n";
 import { startReason } from "../startReason";
 import { ErrorText } from "./ErrorText";
 
+/** The host's words (`quota_picker_accounts`) for an account with no plan confirmed. */
+const PLAN_UNCONFIRMED = "Sign in with a subscription to use this account.";
+
 export function quotaResetLabel(at: number | null): string {
   return at === null
     ? t("Reset time unknown")
@@ -71,6 +74,15 @@ export function QuotaTargetPicker({ loadTargets, resolve, jobActions, switchLabe
   }, [loadTargets, attempt]);
 
   const unavailable = targets?.filter((entry) => entry.disabledReason) ?? [];
+  // Gemini's plan can only be read while ThingMaker is the window in front, so
+  // a list loaded behind another one is read again when the person comes back.
+  const planUnread = !busy && unavailable.some((entry) => entry.provider === "gemini" && entry.disabledReason === PLAN_UNCONFIRMED);
+  useEffect(() => {
+    if (!planUnread) return;
+    const again = () => setAttempt((count) => count + 1);
+    window.addEventListener("focus", again);
+    return () => window.removeEventListener("focus", again);
+  }, [planUnread]);
   const target = targetIndex === "" ? undefined : targets?.[Number(targetIndex)];
   const model = target?.models.find((entry) => entry.id === modelId && !entry.disabledReason);
   const submit = async (choice: QuotaChoice) => {

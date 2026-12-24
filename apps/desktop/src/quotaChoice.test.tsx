@@ -121,6 +121,18 @@ describe("quota choice", () => {
     expect((screen.getByLabelText("Model") as HTMLSelectElement).value).toBe("mini");
   });
 
+  it("reads the accounts again on return when Gemini's plan could not be read behind another window", async () => {
+    const gemini = { ...targets[0]!, provider: "gemini" as const, accountId: "default", label: "Default" };
+    calls.targets.mockResolvedValueOnce([{ ...gemini, disabledReason: "Sign in with a subscription to use this account.", models: [] }]).mockResolvedValue([gemini]);
+    render(<SessionQuotaChoices sessionId="lead" />);
+    openPicker();
+    expect(await screen.findByRole("option", { name: /Gemini/ })).toHaveProperty("disabled", true);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(screen.getByRole("option", { name: /Gemini/ })).toHaveProperty("disabled", false);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(calls.targets).toHaveBeenCalledTimes(2);
+  });
+
   it("groups jobs on the same account with their pickers closed and removes answered jobs", async () => {
     const second = { ...job, id: "job2", task: "Check tests", pendingQuotaChoice: { ...pending, id: "choice2" } };
     useStore.setState({ jobs: { lead: [job, second] } });
