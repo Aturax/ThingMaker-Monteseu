@@ -1119,6 +1119,10 @@ pub struct ArchiveRequest {
     #[serde(default)]
     pub provider: Option<Provider>,
     pub archived: bool,
+    /// The conversation that takes over from this one: its unfinished team
+    /// jobs go with it.
+    #[serde(default)]
+    pub continued_as: Option<String>,
 }
 
 /// Desktop-side hide/unhide of a durable session (spec 15.1). This is an index
@@ -1128,6 +1132,11 @@ pub fn session_archive(request: ArchiveRequest, state: State<'_, AppState>) -> C
     let record = state
         .with_storage(|storage| storage.session_upsert(&request.workspace_id, &request.agent_session_id, SessionOrigin::Unknown, request.provider.unwrap_or_default()))
         .map_err(storage_error)?;
+    if let Some(next) = &request.continued_as
+        && let Some(next) = state.with_storage(|storage| storage.session_by_agent_id(&request.workspace_id, next)).map_err(storage_error)?
+    {
+        state.open_jobs.move_row(&state, &record.id, &next.id);
+    }
     let target = if request.archived { ArchiveState::Archived } else { ArchiveState::Active };
     state.with_storage(|storage| storage.session_set_archive(&record.id, target)).map_err(storage_error)
 }

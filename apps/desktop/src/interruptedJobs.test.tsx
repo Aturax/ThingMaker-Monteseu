@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InterruptedJob, JobView } from "@thingmaker/contracts";
 
-const calls = vi.hoisted(() => ({ list: vi.fn(), relaunch: vi.fn(), discard: vi.fn(), submit: vi.fn(), enqueue: vi.fn() }));
+const calls = vi.hoisted(() => ({ list: vi.fn(), relaunch: vi.fn(), discard: vi.fn(), submit: vi.fn(), enqueue: vi.fn(), dismissed: vi.fn() }));
 vi.mock("./ipc", () => ({
   api: {
     interruptedJobs: calls.list,
@@ -10,6 +10,7 @@ vi.mock("./ipc", () => ({
     interruptedJobsDiscard: calls.discard,
     sessionSubmit: calls.submit,
     sessionEnqueue: calls.enqueue,
+    appQuitDismissed: calls.dismissed,
   },
 }));
 
@@ -91,5 +92,14 @@ describe("interrupted team jobs", () => {
     act(() => useStore.setState({ closeRequest: { activity: [{ id: "lead", active: false, detachedCalls: 0 }] } }));
     rerender(<CloseRequestDialog />);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("tells the host when the close question is dismissed, so it asks again", () => {
+    calls.dismissed.mockResolvedValue(undefined);
+    useStore.setState({ closeRequest: { activity: [] } });
+    render(<CloseRequestDialog />);
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(calls.dismissed).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().closeRequest).toBeNull();
   });
 });

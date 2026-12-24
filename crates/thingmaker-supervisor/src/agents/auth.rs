@@ -56,7 +56,7 @@ impl ProviderAuthStatus {
             (Provider::Claude, "claude.ai") => matches!(plan.as_str(), "pro" | "max" | "team" | "enterprise"),
             (Provider::Codex, "chatgpt") => matches!(plan.as_str(), "plus" | "pro" | "team" | "business" | "enterprise" | "edu"),
             // agy 1.6 writes the whole name, "Google AI Pro".
-            (Provider::Gemini, "google") => matches!(plan.strip_prefix("google ai ").unwrap_or(&plan).split_whitespace().next(), Some("plus" | "pro" | "ultra")),
+            (Provider::Gemini, "google") => matches!(plan.strip_prefix("google ai ").unwrap_or(&plan), "plus" | "pro" | "ultra"),
             _ => false,
         }
     }
@@ -131,7 +131,10 @@ mod tests {
             ("gemini", "google", "Google AI Pro", true),
             ("gemini", "google", "Google AI Ultra", true),
             ("gemini", "google", "Starter", false),
+            ("gemini", "google", "Google AI Plus", true),
             ("gemini", "google", "Google AI", false),
+            ("gemini", "google", "Pro trial expired", false),
+            ("gemini", "google", "Google AI Pro (cancelled)", false),
             ("gemini", "google", "", false),
             ("codex", "chatgpt", "free", false),
             ("local", "ollama", "pro", false),

@@ -84,6 +84,26 @@ fn payload_ready(payload: &Value, identity: bool, named_for: Option<Duration>) -
     else { quota_from_status(payload, now_unix_ms()).is_ok() }
 }
 
+/// The last status that named the account, and since when one did. A probe
+/// that ends before the plan comes still has the name to give.
+#[derive(Default)]
+struct Named(Option<(Instant, Value)>);
+
+impl Named {
+    /// Takes a status as it is read, and says whether it answers the probe.
+    fn answers(&mut self, payload: &Value) -> bool {
+        if identity_from_status(payload).0.is_some() {
+            let since = self.0.as_ref().map_or_else(Instant::now, |(since, _)| *since);
+            self.0 = Some((since, payload.clone()));
+        }
+        payload_ready(payload, true, self.0.as_ref().map(|(since, _)| since.elapsed()))
+    }
+
+    fn give_up(self, problem: &str) -> Result<Value, String> {
+        self.0.map(|(_, payload)| payload).ok_or_else(|| problem.into())
+    }
+}
+
 fn read_status_payload(program: &Path, folder: Option<&Path>, timeout: Duration, identity: bool, is_active: impl Fn() -> bool) -> Result<Value, String> {
     if !is_active() {
         return Err("Antigravity status probe paused while ThingMaker is inactive".into());
@@ -166,13 +186,13 @@ fn read_status_payload(program: &Path, folder: Option<&Path>, timeout: Duration,
         })
     };
     let started = Instant::now();
-    let mut named_at = None;
+    let mut named = Named::default();
     let result = loop {
         if let Ok(bytes) = std::fs::read(&output)
             && let Ok(payload) = serde_json::from_slice::<Value>(&bytes)
         {
-            if identity && named_at.is_none() && identity_from_status(&payload).0.is_some() { named_at = Some(Instant::now()); }
-            if payload_ready(&payload, identity, named_at.map(|at| at.elapsed())) { break Ok(payload); }
+            let ready = if identity { named.answers(&payload) } else { payload_ready(&payload, false, None) };
+            if ready { break Ok(payload); }
         }
         if !is_active() {
             break Err("Antigravity status probe paused while ThingMaker is inactive".into());
@@ -181,14 +201,11 @@ fn read_status_payload(program: &Path, folder: Option<&Path>, timeout: Duration,
             break Err(SETUP_HINT.into());
         }
         if started.elapsed() >= timeout {
-            break Err(
-                "Antigravity did not report quota. Open agy once to check sign-in and setup."
-                    .into(),
-            );
+            break named.give_up("Antigravity did not report quota. Open agy once to check sign-in and setup.");
         }
         match child.try_wait() {
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            _ => break Err("Antigravity exited before reporting quota".into()),
+            _ => break named.give_up("Antigravity exited before reporting quota"),
         }
     };
     let _ = child.kill();
@@ -333,6 +350,17 @@ mod tests {
         assert!(!payload_ready(&signed_in, false, None));
         let quota = json!({"quota":{"gemini-weekly":{"remaining_fraction":0.5}}});
         assert!(payload_ready(&quota, false, None));
+    }
+
+    #[test]
+    fn an_email_that_comes_too_late_to_wait_for_its_plan_is_still_the_answer() {
+        let mut named = Named::default();
+        assert!(!named.answers(&json!({"agent_state":"initializing"})));
+        assert!(!named.answers(&json!({"email":"late@example.com"})), "it still waits for the plan");
+        // agy can write a status without the email again: the name stands.
+        assert!(!named.answers(&json!({"agent_state":"idle"})));
+        assert_eq!(identity_from_status(&named.give_up("timed out").unwrap()).0.as_deref(), Some("late@example.com"));
+        assert_eq!(Named::default().give_up("timed out"), Err("timed out".into()));
     }
 
     #[test]

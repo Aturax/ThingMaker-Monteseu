@@ -79,7 +79,7 @@ it("moves to the new provider only when the message is sent", async () => {
   expect(state.continuations["agent-new"]).toEqual({ fromAgentSessionId: "agent-old", fromProvider: "claude", target: { workspaceId: "w1", provider: "codex", accountId: "default" } });
   expect(state.continuationHistory.new).toHaveLength(1);
   expect(api.sessionStop).toHaveBeenCalledWith({ id: "old", attachmentGeneration: "1" });
-  expect(archiveSession).toHaveBeenCalledWith("w1", "agent-old", true);
+  expect(archiveSession).toHaveBeenCalledWith("w1", "agent-old", true, "agent-new");
 });
 
 it("leaves everything as it was if the new session refuses the message", async () => {

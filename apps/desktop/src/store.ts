@@ -583,7 +583,7 @@ type State = {
   applyPresetToSession: (sessionId: string, preset: TeamPreset) => Promise<"applied" | "needs_handoff">;
   sampleUsage: (sessionId: string, phase: "start" | "tick" | "settle") => Promise<void>;
   loadRecords: (workspaceId: string) => Promise<void>;
-  archiveSession: (workspaceId: string, agentSessionId: string, archived: boolean) => Promise<void>;
+  archiveSession: (workspaceId: string, agentSessionId: string, archived: boolean, continuedAs?: string) => Promise<void>;
   /** Archives a session, stopping it first when it is open. Its transcript
    *  stays on disk, and Archived can bring it back. */
   stopAndArchive: (workspaceId: string, agentSessionId: string, liveId?: string) => Promise<void>;
@@ -1319,6 +1319,8 @@ async function attachLive(get: Get, set: Set, handle: SessionHandle, workspaceId
           target: continuationTarget(current), ...(payload.archive ? { archive: payload.archive } : {}),
         });
         void get().loadRecords(current.workspaceId);
+        // Its unfinished team tasks go with it.
+        if (!IS_REMOTE) void get().loadInterruptedJobs();
       }
       if (payload.type === "quota") {
         const { type: _type, ...quota } = payload;
@@ -1714,6 +1716,7 @@ export const useStore = create<State>((set, get) => ({
 
   dismissCloseRequest() {
     set({ closeRequest: null });
+    void api.appQuitDismissed().catch(() => {});
   },
 
   async hideToTray() {
@@ -2076,9 +2079,14 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  async archiveSession(workspaceId, agentSessionId, archived) {
+  async archiveSession(workspaceId, agentSessionId, archived, continuedAs) {
     try {
-      await api.sessionArchive(workspaceId, agentSessionId, archived);
+      if (continuedAs) {
+        await api.sessionArchive(workspaceId, agentSessionId, archived, undefined, continuedAs);
+        if (!IS_REMOTE) await get().loadInterruptedJobs();
+      } else {
+        await api.sessionArchive(workspaceId, agentSessionId, archived);
+      }
       await get().loadRecords(workspaceId);
     } catch (error) {
       set({ error: asError(error) });
@@ -3820,7 +3828,7 @@ export const useStore = create<State>((set, get) => ({
         await api.sessionStop(session.handle).catch(() => undefined);
         const { [sessionId]: _stopped, ...rest } = get().sessions;
         set({ sessions: rest, sessionOrder: get().sessionOrder.filter((id) => id !== sessionId) });
-        await get().archiveSession(session.workspaceId, fromAgentSessionId, true);
+        await get().archiveSession(session.workspaceId, fromAgentSessionId, true, agentSessionId ?? undefined);
       }
     } catch (error) {
       // An IPC error after submit may have accepted work. Leave that target

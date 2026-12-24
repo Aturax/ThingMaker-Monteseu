@@ -5,7 +5,13 @@
 //! in tray" or "quit and stop local tasks"). Quitting stops every attached Kit
 //! helper through the actors' bounded shutdown before the process exits.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -212,6 +218,7 @@ pub fn settings_set(mut settings: NotificationSettings, state: State<'_, AppStat
 /// Hides the main window; session actors keep running (ARCH-02).
 #[tauri::command]
 pub fn app_hide_to_tray(app: AppHandle) -> CommandResult<()> {
+    app_quit_dismissed();
     if let Some(window) = app.get_webview_window("main") {
         window.hide().map_err(|error| DesktopError::io(error.to_string()))?;
     }
@@ -229,30 +236,72 @@ pub fn show_main_window(app: &AppHandle) {
 /// How long after being asked about unfinished jobs a second quit is taken as
 /// the answer.
 const QUIT_AGAIN: Duration = Duration::from_secs(30);
+/// ...and how soon it is still the same press, a double click say.
+const SAME_PRESS: Duration = Duration::from_secs(2);
+/// When the person was asked, until they answer.
+static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+/// On its way out, whichever way that started.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+pub fn quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
+
+pub fn note_quitting() {
+    QUITTING.store(true, Ordering::SeqCst);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OnQuit {
+    Quit,
+    Ask,
+    Ignore,
+}
+
+fn on_quit(asked: &mut Option<Instant>, busy: bool, now: Instant) -> OnQuit {
+    let since = asked.map(|at| now.saturating_duration_since(at)).filter(|since| *since <= QUIT_AGAIN);
+    match since {
+        _ if !busy => OnQuit::Quit,
+        Some(since) if since < SAME_PRESS => OnQuit::Ignore,
+        Some(_) => OnQuit::Quit,
+        None => {
+            *asked = Some(now);
+            OnQuit::Ask
+        }
+    }
+}
+
+/// The person closed the question without quitting: the next quit asks again.
+#[tauri::command]
+pub fn app_quit_dismissed() {
+    *ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
 
 /// Quits, unless a team still has jobs under way: then the window asks first.
 /// Quitting again soon after does quit, so a window that cannot answer never
 /// keeps ThingMaker open.
 pub fn ask_or_quit(app: &AppHandle) {
-    static ASKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let busy = app.try_state::<AppState>().and_then(|state| state.delegation.get().map(|delegation| delegation.open_job_count())).unwrap_or(0) > 0;
-    let asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).replace(std::time::Instant::now());
-    if busy && asked.is_none_or(|at| at.elapsed() > QUIT_AGAIN) {
-        show_main_window(app);
-        let _ = app.emit_to("main", crate::CLOSE_REQUESTED_EVENT, ());
-        return;
+    let next = on_quit(&mut ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), busy, Instant::now());
+    match next {
+        OnQuit::Quit => {
+            tauri::async_runtime::spawn(quit_and_stop(app.clone(), true));
+        }
+        OnQuit::Ask => {
+            show_main_window(app);
+            let _ = app.emit_to("main", crate::CLOSE_REQUESTED_EVENT, ());
+        }
+        OnQuit::Ignore => {}
     }
-    tauri::async_runtime::spawn(quit_and_stop(app.clone(), true));
 }
 
 /// Stops every attached helper within a bounded budget, then exits.
 pub async fn quit_and_stop(app: AppHandle, stop_sessions: bool) {
     // Pressing Quit twice must not run two quits side by side.
-    static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if QUITTING.swap(true, Ordering::SeqCst) {
         return;
     }
-    // From here on a job that ends was cut short by quitting, so it stays on
+    // From here on a job that fails was cut short by quitting, so it stays on
     // disk to be offered again.
     if let Some(state) = app.try_state::<AppState>() {
         state.open_jobs.freeze();
@@ -267,9 +316,14 @@ pub async fn quit_and_stop(app: AppHandle, stop_sessions: bool) {
     {
         state.terminals.close_all();
         let ids = state.actor_ids();
-        let actors: Vec<_> = ids.iter().filter_map(|id| state.remove_actor(id)).collect();
+        // Registered until they have stopped: a job one gives out meanwhile is
+        // saved under its conversation.
+        let actors: Vec<_> = ids.iter().filter_map(|id| state.actor(id)).collect();
         let stops = actors.iter().map(|actor| actor.stop());
         let _ = tokio::time::timeout(Duration::from_secs(12), futures_join_all(stops)).await;
+        for id in &ids {
+            state.remove_actor(id);
+        }
     }
     app.exit(0);
 }
@@ -382,6 +436,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_double_press_does_not_answer_the_question_and_a_dismissed_one_is_asked_again() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut asked = None;
+        assert_eq!(on_quit(&mut asked, true, start), OnQuit::Ask);
+        assert_eq!(on_quit(&mut asked, true, after(300)), OnQuit::Ignore);
+        assert_eq!(on_quit(&mut asked, true, after(3_000)), OnQuit::Quit, "a window that cannot answer keeps nothing open");
+        assert_eq!(on_quit(&mut asked, true, after(60_000)), OnQuit::Ask);
+        assert_eq!(on_quit(&mut asked, false, after(60_100)), OnQuit::Quit, "nothing left to ask about");
+        asked = None; // dismissed
+        assert_eq!(on_quit(&mut asked, true, after(65_000)), OnQuit::Ask);
+    }
 
     #[test]
     fn clock_validation_and_defaults() {

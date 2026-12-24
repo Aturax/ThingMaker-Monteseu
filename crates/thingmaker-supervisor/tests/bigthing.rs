@@ -51,6 +51,8 @@ struct MockHost {
     events: Mutex<Vec<EngineEvent>>,
     opened: Mutex<Vec<OpenSpec>>,
     delegation: Option<Delegation>,
+    /// Jobs waiting for the person to relaunch or discard them.
+    interrupted: Mutex<Vec<String>>,
 }
 
 impl MockHost {
@@ -112,6 +114,9 @@ impl EngineHost for Host {
     }
     fn usable_providers(&self) -> Vec<Provider> {
         vec![Provider::Claude]
+    }
+    fn job_interrupted(&self, _row_id: &str, job_id: &str) -> bool {
+        self.0.interrupted.lock().unwrap().iter().any(|id| id == job_id)
     }
     fn emit(&self, event: EngineEvent) {
         self.0.events.lock().unwrap().push(event);
@@ -203,6 +208,7 @@ fn fixture_with_quota_fallback(flags: &[&str], quota_fallback: bool) -> Option<F
         events: Mutex::default(),
         opened: Mutex::default(),
         delegation: Some(delegation.clone()),
+        interrupted: Mutex::default(),
     });
     let engine = Engine::new(storage.clone(), Arc::new(Host(host.clone())), Some(delegation.clone()), temp.path().join("data"));
     delegation.add_extension(Arc::new(engine.clone()));
@@ -559,6 +565,69 @@ async fn the_runner_hands_ready_tasks_to_workers_in_parallel_and_has_them_review
     let continuation = view.journal.iter().find(|entry| entry.kind == JournalKind::Continuation).unwrap();
     assert!(continuation.detail.as_deref().unwrap().contains("The workers finished their tasks"), "{}", continuation.detail.as_deref().unwrap());
     assert_eq!(view.milestones[0].state, MilestoneState::Verified);
+}
+
+/// A runner-dispatched goal as a crash leaves it: 1.1 was being worked on by
+/// `job-1`, and 1.2 was being reviewed by `job-2`.
+async fn crashed_run(fixture: &Fixture) -> (String, LiveSession, [String; 2]) {
+    use thingmaker_supervisor::storage::odyssey::{Dispatch, GoalEdit, StepState};
+    let worker = |name: &str, provider| thingmaker_supervisor::delegation::WorkerSlot { name: name.into(), provider, account_id: None, model: None, effort: None, capabilities: vec![], note: None, prompt: None, resources: None };
+    let team = Combo { workers: vec![worker("luna", Provider::Codex)], ..Default::default() };
+    let (goal_id, live) = fixture.goal_with(1, Some(team)).await;
+    fixture.delegation.number_jobs_after(5);
+    let storage = fixture.storage.lock().unwrap();
+    storage.odyssey_edit_goal(&goal_id, &GoalEdit { dispatch: Some(Dispatch::Runner), ..GoalEdit::default() }).unwrap();
+    let milestone = storage.odyssey_view(&goal_id).unwrap().unwrap().milestones[0].id.clone();
+    let steps = ["Write the parser", "Write the tests"].map(|title| storage.step_add(&milestone, title, "", &[]).unwrap().id);
+    storage.step_set_job(&steps[0], Some("job-1")).unwrap();
+    storage.step_set_review(&steps[1], Some("reviewing:job-2")).unwrap();
+    for step in &steps {
+        storage.step_set_state(step, StepState::InProgress, None).unwrap();
+    }
+    drop(storage);
+    (goal_id, live, steps)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_task_and_a_review_nobody_can_relaunch_do_not_hold_the_run() {
+    use thingmaker_supervisor::storage::odyssey::StepState;
+    let Some(fixture) = fixture_with(&["--follow-plan"]) else { return };
+    let (goal_id, _live, _steps) = crashed_run(&fixture).await;
+    fixture.engine.start_goal(&goal_id).await.unwrap();
+    let view = fixture.until(&goal_id, "the goal to complete", 60, |view| view.goal.state == OdysseyState::Complete).await;
+    let steps = &view.milestones[0].steps;
+    assert!(steps[1].review.as_deref().unwrap().starts_with("the review did not finish"), "{:?}", steps[1].review);
+    assert_eq!(steps[1].state, StepState::Done);
+    assert_eq!(steps[0].job_id, None);
+    assert!(view.journal.iter().any(|entry| entry.summary == "Task 1.1 did not finish"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_interrupted_task_waits_for_the_person_and_its_replacement_closes_it() {
+    use thingmaker_supervisor::{delegation::{JobStatus, JobView, jobs::DelegateArgs}, storage::odyssey::StepState};
+    let Some(fixture) = fixture_with(&["--follow-plan"]) else { return };
+    let (goal_id, live, steps) = crashed_run(&fixture).await;
+    *fixture.host.interrupted.lock().unwrap() = vec!["job-1".into(), "job-2".into()];
+    fixture.engine.start_goal(&goal_id).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !fixture.engine.runtime(&goal_id).last_reason.starts_with("the work on tasks 1.1, 1.2 was cut short") {
+        assert!(std::time::Instant::now() < deadline, "{:?}", fixture.engine.runtime(&goal_id));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Relaunched the way the desktop does it, each on its own task.
+    for (from, task) in [("job-1", "1.1-write-the-parser: carry on"), ("job-2", "1.2-write-the-tests-review: check it")] {
+        let job = fixture.delegation.delegate(&live.handle, DelegateArgs { task: task.into(), ..Default::default() }).unwrap();
+        // The earlier job's own end does not touch the task.
+        fixture.engine.note_job(&JobView { id: from.into(), status: JobStatus::Failed, error: Some("the worker's process exited".into()), ..job.clone() });
+        assert!(fixture.storage.lock().unwrap().step_relink_job(&live.row_id, from, &job.id).unwrap());
+    }
+    let view = fixture.until(&goal_id, "the goal to complete", 60, |view| view.goal.state == OdysseyState::Complete).await;
+    let done = &view.milestones[0].steps;
+    assert!(done.iter().all(|step| step.state == StepState::Done), "{done:?}");
+    assert_eq!((done[0].id.as_str(), done[0].job_id.as_deref()), (steps[0].as_str(), Some("job-6")));
+    assert!(done[1].review.as_deref().unwrap().contains("luna"), "{:?}", done[1].review);
+    assert!(!view.journal.iter().any(|entry| entry.summary.contains("did not finish")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]

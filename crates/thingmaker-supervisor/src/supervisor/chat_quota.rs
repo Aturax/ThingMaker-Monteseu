@@ -16,8 +16,8 @@ use crate::{
     error::RateLimit,
     quota_fallback::{self, Resolution, Target, Wanted},
     storage::{
-        Storage,
-        workspaces::{ArchiveState, GEMINI_NATIVE},
+        Storage, StorageError,
+        workspaces::{ArchiveState, GEMINI_NATIVE, SessionRecord},
     },
 };
 
@@ -42,6 +42,19 @@ pub struct StoredContinuation {
 
 pub fn stored_continuation(storage: &Storage, row_id: &str) -> Option<StoredContinuation> {
     storage.setting_get(CONTINUATION_KEY, row_id).ok().flatten()
+}
+
+/// The row that took over from an archived one when its conversation changed
+/// account, if one did.
+pub fn continued_by(storage: &Storage, from: &SessionRecord) -> Result<Option<String>, StorageError> {
+    let mut statement = storage.conn().prepare(
+        "SELECT sessions.id FROM settings JOIN sessions ON sessions.id = settings.scope
+         WHERE settings.key = ?1 AND sessions.workspace_id = ?2
+           AND json_extract(settings.typed_value, '$.continuation.fromAgentSessionId') = ?3
+         ORDER BY settings.updated_at DESC, settings.rowid DESC LIMIT 1",
+    )?;
+    let mut rows = statement.query([CONTINUATION_KEY, &from.workspace_id, &from.agent_session_id])?;
+    Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
 }
 
 #[derive(Clone)]

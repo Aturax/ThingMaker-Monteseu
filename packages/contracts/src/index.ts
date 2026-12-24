@@ -2337,6 +2337,7 @@ export const COMMANDS = {
   settingsSet: "settings_set",
   appHideToTray: "app_hide_to_tray",
   appQuit: "app_quit",
+  appQuitDismissed: "app_quit_dismissed",
   confirmDialog: "confirm_dialog",
   appActivity: "app_activity",
   workspaceListDir: "workspace_list_dir",

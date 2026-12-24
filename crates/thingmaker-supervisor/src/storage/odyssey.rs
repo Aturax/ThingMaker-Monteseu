@@ -1392,6 +1392,35 @@ impl Storage {
         Ok(())
     }
 
+    /// Puts the job that replaces an interrupted one on the task the earlier
+    /// one was doing or reviewing, in the open goal `session_id` leads. A task
+    /// that has since been finished or sent round again is left alone.
+    pub fn step_relink_job(&self, session_id: &str, from: &str, to: &str) -> Result<bool, StorageError> {
+        const IN_GOAL: &str = "milestone_id IN (SELECT m.id FROM odyssey_milestones m JOIN odysseys o ON o.id = m.odyssey_id WHERE o.session_id = ?1 AND o.state NOT IN ('complete', 'abandoned'))";
+        // `reviewing:<job>` is how the runner marks a review under way.
+        let reviews = self.conn().execute(
+            &format!("UPDATE odyssey_steps SET review = 'reviewing:' || ?3, updated_at = ?4 WHERE review = 'reviewing:' || ?2 AND {IN_GOAL}"),
+            params![session_id, from, to, now_unix_ms()],
+        )?;
+        let work = self.conn().execute(
+            &format!("UPDATE odyssey_steps SET job_id = ?3, state = 'in_progress', finished_at = NULL, updated_at = ?4
+                      WHERE job_id = ?2 AND state IN ('in_progress', 'blocked') AND COALESCE(review, '') NOT LIKE 'reviewing:%' AND {IN_GOAL}"),
+            params![session_id, from, to, now_unix_ms()],
+        )?;
+        Ok(reviews + work > 0)
+    }
+
+    /// The jobs a goal's unfinished tasks are waiting for, or stopped at.
+    pub fn odyssey_open_jobs(&self, goal_id: &str) -> Result<Vec<String>, StorageError> {
+        let mut statement = self.conn().prepare(
+            "SELECT CASE WHEN review LIKE 'reviewing:%' THEN substr(review, 11) ELSE job_id END FROM odyssey_steps
+             WHERE state IN ('in_progress', 'blocked') AND (job_id IS NOT NULL OR review LIKE 'reviewing:%')
+               AND milestone_id IN (SELECT id FROM odyssey_milestones WHERE odyssey_id = ?1)",
+        )?;
+        let jobs = statement.query_map(params![goal_id], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        Ok(jobs)
+    }
+
     /// The task's result, bounded.
     pub fn step_set_result(&self, id: &str, result: Option<&str>) -> Result<(), StorageError> {
         let result = result.map(|text| text.chars().take(STEP_RESULT_LIMIT).collect::<String>());

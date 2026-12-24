@@ -20,12 +20,18 @@ use crate::{
     agents::Provider,
     delegation::{JobStatus, JobView, jobs::DelegateArgs},
     odyssey_notes::{AGENT_NOTES_DIR, STATE_NOTE_PATH},
-    storage::odyssey::{JournalKind, MilestoneRecord, MilestoneState, StepKind, StepRecord, StepState},
+    storage::odyssey::{JournalKind, MilestoneRecord, MilestoneState, OdysseyRecord, StepKind, StepRecord, StepState},
 };
 
 /// How a job a task was handed to is marked in its review field while the
 /// review runs.
 const REVIEWING: &str = "reviewing";
+
+/// The job reviewing a task, while one is.
+fn reviewing_job(step: &StepRecord) -> Option<&str> {
+    step.review.as_deref()?.strip_prefix(REVIEWING)?.strip_prefix(':')
+}
+
 /// What a reviewer ends its reply with.
 const VERDICT_PREFIX: &str = "VERDICT:";
 
@@ -155,8 +161,21 @@ impl Engine {
             return Extra::default();
         }
         let jobs = delegation.jobs(&live.handle);
-        let open = |step: &StepRecord| step.job_id.as_deref().is_some_and(|id| jobs.iter().any(|job| job.id == id && !job.status.is_finished())) || step.review.as_deref().is_some_and(|review| review.starts_with(REVIEWING));
-        let mut dispatched_open: Vec<String> = milestone.steps.iter().enumerate().filter(|(_, step)| open(step)).map(|(task, _)| task_number(index, task)).collect();
+        let mut dispatched_open: Vec<String> = Vec::new();
+        let mut interrupted: Vec<String> = Vec::new();
+        for (task_index, step) in milestone.steps.iter().enumerate() {
+            let review = reviewing_job(step);
+            let Some(id) = review.or(step.job_id.as_deref()) else { continue };
+            let number = task_number(index, task_index);
+            match jobs.iter().find(|job| job.id == id) {
+                Some(job) if review.is_some() || !job.status.is_finished() => dispatched_open.push(number),
+                Some(_) => {}
+                None if review.is_none() && step.state != StepState::InProgress => {}
+                // Its worker went with an earlier ThingMaker or session.
+                None if loaded.goal.session_id.as_deref().is_some_and(|row| self.inner.host.job_interrupted(row, id)) => interrupted.push(number),
+                None => self.settle_lost(&loaded.goal, index, task_index, milestone, id),
+            }
+        }
 
         for task_index in ready_tasks(&milestone.steps) {
             let step = &milestone.steps[task_index];
@@ -192,7 +211,45 @@ impl Engine {
         if !dispatched_open.is_empty() {
             self.changed(&loaded.goal.id);
         }
-        Extra { dispatched_open, ..Extra::default() }
+        Extra { dispatched_open, interrupted, ..Extra::default() }
+    }
+
+    /// A task whose job is gone, with nobody to relaunch it: it ends as if the
+    /// job had failed, so the run goes on and the orchestrator hears of it.
+    fn settle_lost(&self, goal: &OdysseyRecord, milestone_index: usize, task_index: usize, milestone: &MilestoneRecord, job_id: &str) {
+        const WHY: &str = "its worker was cut short when ThingMaker or its session closed";
+        let step = &milestone.steps[task_index];
+        let review = reviewing_job(step).is_some();
+        let settled = self.db(|storage| {
+            // Relaunched since this was read: it has a job again.
+            let Some(now) = storage.step_get(&step.id)? else { return Ok(false) };
+            if reviewing_job(&now).or(now.job_id.as_deref()) != Some(job_id) {
+                return Ok(false);
+            }
+            storage.atomically(|storage| {
+                if review {
+                    storage.step_set_review(&step.id, Some(&format!("the review did not finish: {WHY}")))?;
+                    storage.step_set_state(&step.id, StepState::Done, None)?;
+                } else {
+                    // Off the job, so whoever takes it up is not stopped again.
+                    storage.step_set_job(&step.id, None)?;
+                    storage.step_set_state(&step.id, StepState::Blocked, Some(WHY))?;
+                }
+                Ok(true)
+            })
+        });
+        if !settled.unwrap_or(false) {
+            return;
+        }
+        let number = task_number(milestone_index, task_index);
+        if review {
+            self.journal(&goal.id, JournalKind::Check, Some(&milestone.id), &format!("The review of task {number} did not finish"), Some(WHY));
+            self.task_settled(goal, milestone_index, &format!("{number} done — the review did not finish: {WHY}"));
+        } else {
+            self.journal(&goal.id, JournalKind::Plan, Some(&milestone.id), &format!("Task {number} did not finish"), Some(WHY));
+            self.task_settled(goal, milestone_index, &format!("{number} blocked: {WHY}"));
+        }
+        self.changed(&goal.id);
     }
 
     /// A job moved. Runner-dispatched tasks follow their jobs; a job the
@@ -242,6 +299,11 @@ impl Engine {
             return;
         }
         let goal = &loaded.goal;
+        // Cut short, not failed: the task stays with this job until the person
+        // relaunches it, which links the new one, or discards it.
+        if job.status != JobStatus::Succeeded && goal.session_id.as_deref().is_some_and(|row| self.inner.host.job_interrupted(row, &job.id)) {
+            return;
+        }
         let milestone = &loaded.milestones[milestone_index];
         let step = &milestone.steps[task_index];
         let number = task_number(milestone_index, task_index);

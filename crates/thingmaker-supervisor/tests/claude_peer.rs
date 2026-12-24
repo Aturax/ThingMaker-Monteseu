@@ -1019,6 +1019,10 @@ runpy.run_path(fixture, run_name="__main__")
         assert_eq!(link.continuation.from_agent_session_id, snapshot.agent_session_id.unwrap());
         assert!(link.continuation.archive.is_some());
         let original = storage.session_by_agent_id(&quota.workspace_id, &original).unwrap().unwrap();
+        let next = thingmaker_supervisor::supervisor::chat_quota::continued_by(&storage, &original).unwrap().unwrap();
+        let next = storage.session_get(&next).unwrap().unwrap();
+        assert_eq!(thingmaker_supervisor::supervisor::chat_quota::continued_by(&storage, &next).unwrap().as_deref(), Some(active.id.as_str()), "followed hop by hop");
+        assert_eq!(thingmaker_supervisor::supervisor::chat_quota::continued_by(&storage, &active).unwrap(), None);
         assert!(original.can_resume_native(&quota.workspace_id, &root.path().to_string_lossy(), Provider::Claude, "primary"));
         assert!(!original.can_resume_native(&quota.workspace_id, &root.path().to_string_lossy(), Provider::Claude, "secondary"));
     }

@@ -368,8 +368,9 @@ export const api = {
   cleanupRun: (paths: string[]) => call<CleanupCandidate[]>(COMMANDS.cleanupRun, { request: { paths } }),
   prefGet: <T>(key: string) => call<T | null>(COMMANDS.prefGet, { key }),
   prefSet: (key: string, value: unknown) => call<void>(COMMANDS.prefSet, { key, value }),
-  sessionArchive: (workspaceId: string, agentSessionId: string, archived: boolean, provider?: Provider) =>
-    call<void>(COMMANDS.sessionArchive, { request: { workspaceId, agentSessionId, archived, provider } }),
+  /** `continuedAs`: the conversation taking over from this one, which gets its unfinished team tasks. */
+  sessionArchive: (workspaceId: string, agentSessionId: string, archived: boolean, provider?: Provider, continuedAs?: string) =>
+    call<void>(COMMANDS.sessionArchive, { request: { workspaceId, agentSessionId, archived, provider, continuedAs } }),
   sessionPin: (workspaceId: string, agentSessionId: string, pinned: boolean, provider?: Provider) =>
     call<void>(COMMANDS.sessionPin, { request: { workspaceId, agentSessionId, pinned, provider } }),
   sessionNestedReports: (workspaceId: string, agentSessionId: string) => call<NestedReport[]>(COMMANDS.sessionNestedReports, { request: { workspaceId, agentSessionId } }),
@@ -585,6 +586,8 @@ export const api = {
   settingsSet: (settings: NotificationSettings) => call<NotificationSettings>(COMMANDS.settingsSet, { settings }),
   appHideToTray: () => call<void>(COMMANDS.appHideToTray),
   appQuit: (stopSessions: boolean) => call<void>(COMMANDS.appQuit, { stopSessions }),
+  /** The close question was dismissed, so the next quit asks again. */
+  appQuitDismissed: () => call<void>(COMMANDS.appQuitDismissed),
   confirmDialog: (request: { title: string; message: string; okLabel: string; cancelLabel: string; warning?: boolean }) =>
     call<boolean>(COMMANDS.confirmDialog, { request }),
   appActivity: () => call<{ id: string; active: boolean; detachedCalls: number; openJobs?: number }[]>(COMMANDS.appActivity),

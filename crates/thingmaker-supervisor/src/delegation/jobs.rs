@@ -394,6 +394,11 @@ pub struct PendingQuotaChoice {
 /// Why a job ended when its session was closed under it: the work itself was
 /// neither finished nor called off.
 pub const SESSION_ENDED: &str = "the orchestrator session ended";
+/// ...and why when it was called off by name: by the person or its orchestrator.
+pub const CALLED_OFF: &str = "cancelled";
+/// ...and when only its worker's turn was: stopped in the worker's own
+/// session, or because that session was closing.
+pub const TURN_INTERRUPTED: &str = "the worker's turn was interrupted";
 
 /// What `delegate` takes. Serialised too: the host keeps the request of an
 /// unfinished job, so it can be given out again after a restart.
@@ -720,9 +725,9 @@ impl Delegation {
         self.state().jobs.get(id).map(|record| record.request.clone())
     }
 
-    /// Numbers new jobs after `last`, the highest number a previous run left
-    /// unfinished: a conversation that remembers `job-3` must not find
-    /// somebody else's work under that name.
+    /// Numbers new jobs after `last`, the highest number a previous run used:
+    /// a conversation that remembers `job-3` must not find somebody else's
+    /// work under that name.
     pub fn number_jobs_after(&self, last: u64) {
         let mut state = self.state();
         state.serial = state.serial.max(last);
@@ -740,7 +745,7 @@ impl Delegation {
         match state.jobs.get(id) {
             Some(record) if record.view.orchestrator == session => Ok(record.view.clone()),
             _ if job_number(id).is_some_and(|number| number <= state.earlier) => Err(format!(
-                "Job {id} was given out before ThingMaker was last closed, and its worker stopped then. What it left in the workspace is still there: check it before giving the rest out again. The user is also offered to relaunch unfinished jobs."
+                "Job {id} was given out before ThingMaker was last closed, and its worker is gone. What it left in the workspace is still there: check it before giving the rest out again. The user is also offered to relaunch unfinished jobs."
             )),
             _ => Err(format!("No job {id:?} in this session.")),
         }
@@ -1532,7 +1537,7 @@ impl Delegation {
                     wait = Some(Wait { limit, partial: Some(text) });
                 }
                 TurnOutcome::Cancelled => {
-                    self.finish(&job_id, JobStatus::Cancelled, None, Some("cancelled".into()));
+                    self.finish(&job_id, JobStatus::Cancelled, None, Some(TURN_INTERRUPTED.into()));
                     return;
                 }
                 TurnOutcome::Failed { error, rate_limited, reset, produced, transient } => {
@@ -2006,7 +2011,7 @@ impl Delegation {
         self.update(id, |record| {
             record.view.status = JobStatus::Cancelled;
             record.view.pending_quota_choice = None;
-            record.view.error = Some("cancelled".into());
+            record.view.error = Some(CALLED_OFF.into());
             record.view.finished_at_unix_ms = Some(now_unix_ms());
         });
         if let Some(actor) = actor {

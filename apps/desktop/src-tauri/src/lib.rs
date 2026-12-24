@@ -10,6 +10,7 @@
 //! tray, the app quits after stopping agents, or the renderer asks.
 
 pub mod commands;
+pub mod instance;
 pub mod keep_awake;
 pub mod titles;
 pub mod remote;
@@ -92,6 +93,8 @@ pub fn run() {
         .init();
     // Kept alive for the process lifetime so buffered log lines are flushed.
     static LOG_GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> = std::sync::OnceLock::new();
+    // Held for the process lifetime: this is the one ThingMaker on its data.
+    static INSTANCE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
     let app = tauri::Builder::default()
         .on_page_load(|webview, payload| {
@@ -116,6 +119,21 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|error| format!("app data dir unavailable: {error}"))?;
+            let mut instance = instance::hold(&data_dir);
+            if let Ok(None) = instance {
+                let window = app.get_webview_window("main");
+                if let Some(window) = &window {
+                    let _ = window.hide();
+                }
+                let Some(lock) = instance::ask_to_show(&data_dir, instance::PATIENCE) else {
+                    tracing::info!("ThingMaker is already open on this data; closing this one");
+                    std::process::exit(0);
+                };
+                instance = Ok(Some(lock));
+                if let Some(window) = &window {
+                    let _ = window.show();
+                }
+            }
             migrate_legacy_data(&data_dir);
             let logs_dir = data_dir.join("logs");
             if std::fs::create_dir_all(&logs_dir).is_ok() {
@@ -125,6 +143,16 @@ pub fn run() {
                 let _ = LOG_GUARD.set(guard);
                 let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_target(true).with_writer(writer).boxed();
                 let _ = file_handle.modify(|slot| *slot = Some(layer));
+            }
+            match instance {
+                Ok(lock) => {
+                    if let Some(lock) = lock {
+                        let _ = INSTANCE.set(lock);
+                    }
+                    instance::answer(app.handle(), &data_dir);
+                }
+                // A disk without locks must not keep ThingMaker from opening.
+                Err(error) => tracing::warn!(%error, "the data folder could not be locked; a second ThingMaker on it would not be noticed"),
             }
             let resource_dir = app.path().resource_dir().ok();
             let state = state::AppState::initialize(&data_dir, resource_dir.as_deref())
@@ -502,6 +530,7 @@ pub fn run() {
             commands::crew::crew_widget_reset,
             commands::app::app_hide_to_tray,
             commands::app::app_quit,
+            commands::app::app_quit_dismissed,
             commands::app::confirm_dialog,
             commands::app::app_activity,
             commands::review::workspace_list_dir,
@@ -535,6 +564,10 @@ pub fn run() {
         if let RunEvent::ExitRequested { code: None, api, .. } = &event {
             api.prevent_exit();
             ask_or_quit(app);
+        }
+        // A restart (an update) starts the next ThingMaker right after this.
+        if let RunEvent::Exit = &event {
+            commands::app::note_quitting();
         }
         #[cfg(target_os = "macos")]
         if let RunEvent::Reopen { .. } = event {

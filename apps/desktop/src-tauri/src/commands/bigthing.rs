@@ -144,7 +144,15 @@ impl EngineHost for HostEngine {
         Provider::ALL.into_iter().filter(|provider| state.resolve_provider(*provider).is_ok()).collect()
     }
 
+    fn job_interrupted(&self, row_id: &str, job_id: &str) -> bool {
+        let state = self.state();
+        state.open_jobs.is_interrupted(&state, row_id, job_id)
+    }
+
     fn emit(&self, event: EngineEvent) {
+        if let EngineEvent::Moved { goal_id, .. } = &event {
+            super::open_jobs::follow_goal(&self.app, goal_id);
+        }
         let _ = self.app.emit(BIGTHING_EVENT, &event);
     }
 }

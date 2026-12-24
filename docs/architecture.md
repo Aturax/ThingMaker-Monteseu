@@ -81,6 +81,20 @@ Kit is removed; Claude Code and Codex run end to end and either can orchestrate 
   a closed session leaves there is offered to the person to relaunch or
   discard; nothing is relaunched by itself. Chat answers and Ultra-Review
   reviewers are not kept.
+  - A relaunched job leaves the setting in the write that saves its
+    replacement. While ThingMaker quits, jobs that succeed or are called off
+    are still forgotten and new ones saved; ones that fail or are interrupted
+    stay. `lastJobNumber` keeps job names from being used twice.
+  - They follow their conversation when it changes account or provider, and
+    a Big Thing run's follow the run when it moves to another session.
+  - A Big Thing task keeps its interrupted job, and the run waits, until the
+    person relaunches it (the task gets the new job in the same write) or
+    discards it. A task or review whose job is gone for good ends as if the
+    job had failed.
+  - One ThingMaker runs per data folder (`instance.rs`): it holds a lock on
+    `instance.lock`. A second one asks it to show its window, through
+    `instance.show`, and closes; if the first is quitting or restarting, the
+    second waits for it and takes over.
 - **Teams and delegation** (`delegation`): every session is an orchestrator.
   - Its agent gets a `team` MCP server with `list_workers`, `delegate`,
     `await_jobs`, `job_status` and `cancel_job`.

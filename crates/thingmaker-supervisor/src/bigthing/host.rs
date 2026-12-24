@@ -133,5 +133,8 @@ pub trait EngineHost: Send + Sync {
     fn install_delegate(&self, root: &Path) -> bool;
     /// Providers that are installed and signed in, in order of preference.
     fn usable_providers(&self) -> Vec<Provider>;
+    /// Whether a job of this conversation was cut short, by its session or
+    /// ThingMaker closing, and is the person's to relaunch or discard.
+    fn job_interrupted(&self, _row_id: &str, _job_id: &str) -> bool { false }
     fn emit(&self, event: EngineEvent);
 }

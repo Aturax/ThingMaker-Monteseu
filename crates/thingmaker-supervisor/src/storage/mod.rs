@@ -70,6 +70,14 @@ impl Storage {
         Ok(storage)
     }
 
+    /// Runs several writes as one: all of them are kept, or none.
+    pub fn atomically<T>(&self, writes: impl FnOnce(&Self) -> Result<T, StorageError>) -> Result<T, StorageError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let result = writes(self)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
     /// In-memory database for tests.
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory().map_err(StorageError::from)?;
