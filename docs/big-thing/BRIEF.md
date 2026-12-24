@@ -1,6 +1,6 @@
 # ThingMaker — brief for workers
 
-Desktop app (Tauri 2 + React) that runs several AI providers (Claude, Codex, Gemini...) as teams in one place. Rust supervisor engine, TypeScript interface, an Android app and a Cloudflare relay. Version 2.4.1 (`Cargo.toml`). The repo is written in English; talk to the user in Spanish.
+Desktop app (Tauri 2 + React) that runs several AI providers (Claude, Codex, Gemini...) as teams in one place. Rust supervisor engine, TypeScript interface, an Android app and a Cloudflare relay. Version: see `Cargo.toml`. The repo is written in English; talk to the user in Spanish.
 
 ## Non-negotiable rules
 - Read the matching ADR in `docs/adr/` before changing what it covers: `ADR-003` privileged work stays in Rust, `ADR-004` local ACP has no listener, `ADR-007` convenience vs enforcement, `ADR-009` providers run through their official programs.
@@ -30,8 +30,9 @@ cargo clippy --workspace --all-targets -- -D warnings  # lint
 
 ## Environment (this Windows machine)
 - `.nvmrc` pins Node 24 and `packageManager` is pnpm 10.10.0. The docs say jsdom rejects Node 25. The default `node` here is v26, so if `pnpm test` fails on jsdom, say so and use Node 24 instead of changing code.
-- The docs say Python 3 is needed for the mock ACP peers. `python` on this PATH is the Microsoft Store shim (it does nothing); use `uv run`. If a test needs Python and cannot run, report it as not verified.
+- The docs say Python 3 is needed for the mock ACP peers. `python` on this PATH is Python 3.12; `python3` is the Microsoft Store shim, so call `python`. If a test needs Python and cannot run, report it as not verified.
 - A `%SystemDrive%\ProgramData` folder exists at the repo root: a tool ran without `SystemDrive` and `ProgramData` set. Before any build, set `SystemDrive=C:` and `ProgramData=C:\ProgramData` if empty, and never commit that folder.
+- `cargo` is not on PATH in agent sessions: the Rust build and test recipes for this machine are in `docs/plans/aturax-continuity.md`. If they cannot run, report the tests as not run.
 - PowerShell 5.1 has no `&&`: use `;` and `if ($?) { ... }`, or Git Bash.
 
 ## What to read (only the section that applies)

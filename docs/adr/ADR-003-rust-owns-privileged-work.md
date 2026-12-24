@@ -12,7 +12,7 @@ is exposed to the renderer.
 
 ## Implementation
 
-The supervisor lives in `crates/workbench-supervisor` so it is testable
+The supervisor lives in `crates/thingmaker-supervisor` so it is testable
 without a Tauri build. Its module names match the specification's proposed
 `src-tauri/src/*` layout (`transport`, `kit_adapter`, `supervisor`, `storage`,
 `workspace`, `security`). The Tauri crate under `apps/desktop/src-tauri`
