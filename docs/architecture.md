@@ -107,6 +107,12 @@ Kit is removed; Claude Code and Codex run end to end and either can orchestrate 
     view.
   - Routing goes by worker name, then capability, then quota headroom. A
     worker refused for its limit before doing any work hands its job on.
+    With account switching on **Ask me**, a job stopped by a limit waits for
+    the person's choice; left unanswered, it goes on with its own account once
+    the limit resets. When the provider names no reset, the cooldown noted for
+    the refusal (15 minutes) stands in for it. The main conversation does the
+    same: its card starts with the wait ticked, and any other choice, or a
+    message sent, replaces it.
   - **Shared member resources (local pilot):** the member inspector
     offers inherited configuration or an explicit selection of skills and
     MCP servers, grouped by plugin, user and project. References are saved

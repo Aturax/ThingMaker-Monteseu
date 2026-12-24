@@ -262,6 +262,13 @@ impl Delegation {
         let pool = super::super::combo::CooldownPool::for_model(&spec.account, spec.slot.model.as_deref());
         let key = (spec.account.clone(), pool);
         let reset = reset.or_else(|| self.quota_spent(&spec.account, spec.slot.model.as_deref()).flatten());
+        // Left unanswered, the job goes on with its own account once the limit
+        // resets, a moment later as `plan_wait` does. `reset` is
+        // the account's cooldown where the provider named none. One already
+        // past says nothing about when: only an answer moves the job then, or
+        // a limit that still holds would be tried over and over.
+        let resumes_at = reset.filter(|reset| *reset > now_unix_ms())
+            .map(|reset| reset.saturating_add(60_000.min(self.state().retry.first_delay_secs.saturating_mul(1000))));
         let mut reason = reason.to_string();
         let mut consider_scope = true;
         loop {
@@ -284,7 +291,8 @@ impl Delegation {
                     } else { None };
                     let Some(record) = state.jobs.get_mut(&spec.job_id) else { return ChoiceOutcome::Stop };
                     if record.view.status.is_finished() { return ChoiceOutcome::Stop }
-                    let answer = record.quota_answer.take().or(scoped);
+                    let answer = record.quota_answer.take().or(scoped)
+                        .or_else(|| resumes_at.filter(|at| mode == QuotaFallbackMode::Ask && *at <= now_unix_ms()).map(|_| QuotaChoice::WaitForReset));
                     if answer.is_some() || mode != QuotaFallbackMode::Ask {
                         record.view.pending_quota_choice = None;
                     }
@@ -295,7 +303,10 @@ impl Delegation {
                     self.clear_quota_choice(&spec.job_id);
                     return ChoiceOutcome::Mode(mode);
                 }
-                if changed.changed().await.is_err() { return ChoiceOutcome::Stop }
+                // The clock is looked at again each minute: a computer that
+                // slept does not count that time in a timer.
+                let nap = resumes_at.map_or(60_000, |at| at.saturating_sub(now_unix_ms()).min(60_000));
+                if let Ok(Err(_)) = tokio::time::timeout(Duration::from_millis(nap), changed.changed()).await { return ChoiceOutcome::Stop }
             };
             consider_scope = false;
             self.clear_quota_choice(&spec.job_id);

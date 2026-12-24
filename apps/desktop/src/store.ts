@@ -84,7 +84,7 @@ import { idleSweep, loadTouches, saveTouches, touch } from "./idleSessions";
 import { navEntry, navTarget, recordVisit, type NavEntry } from "./navHistory";
 import { rememberedPlace, rememberPlace, type Place } from "./remote/lastPlace";
 import { quotaResetAt, type ResumeView, type UsageResume } from "./usageReset";
-import { AUTOPILOT_KEY, autopilotArms } from "./autopilot";
+import { AUTOPILOT_KEY, autopilotArms, unansweredRefusal } from "./autopilot";
 import { describeError } from "./errorText";
 
 export const CLOSE_REQUESTED_EVENT = "thingmaker://close-requested";
@@ -489,10 +489,12 @@ type State = {
   /** The quota reading (`observedAtUnixMs`) autopilot last armed for, per
    *  session: a card the person unticked stays unticked. */
   autopilotHandled: Record<string, number>;
+  /** The refusal last ticked by default in "Ask me" mode, per session. */
+  quotaAskHandled: Record<string, string>;
   loadAutopilot: () => Promise<void>;
   setAutopilot: (sessionId: string, on: boolean) => void;
   /** Ticks "Continue after usage reset" on the new limit cards of sessions
-   *  on autopilot (see autopilot.ts). */
+   *  on autopilot, and of every session in "Ask me" mode (see autopilot.ts). */
   autoArmLimits: () => void;
   /** What the scheduler reads of a session; `null` once it is gone. */
   resumeView: (sessionId: string) => ResumeView | null;
@@ -1475,6 +1477,7 @@ export const useStore = create<State>((set, get) => ({
   usageResume: {},
   autopilot: {},
   autopilotHandled: {},
+  quotaAskHandled: {},
   continuationHistory: {},
   teamPresets: [],
   helperPresets: [],
@@ -4210,6 +4213,24 @@ export const useStore = create<State>((set, get) => ({
       handled[sessionId] = observed;
     }
     if (usageResume && handled) set({ usageResume, autopilotHandled: handled });
+    if (!asksAboutQuota(state.settings)) return;
+    let asked: Record<string, string> | null = null;
+    let waits = get().usageResume;
+    for (const [sessionId, session] of Object.entries(state.sessions)) {
+      if (!ACCOUNT_PROVIDERS.includes(session.snapshot.provider)) continue;
+      // A Big Thing run has its own way through a limit.
+      const goal = state.odyssey[sessionId]?.goal;
+      if (goal && goal.state !== "complete" && goal.state !== "abandoned") continue;
+      const refusal = unansweredRefusal(session);
+      if (refusal === null || state.quotaAskHandled[sessionId] === refusal) continue;
+      if (!waits[sessionId]?.armed) {
+        const reset = session.projection.quotaResetAt ?? quotaResetAt(session.projection.quota);
+        if (reset === null || reset <= now) continue;
+        waits = { ...waits, [sessionId]: { armed: true, starts: session.projection.foregroundStarts, useTypedReset: true } };
+      }
+      asked = { ...(asked ?? state.quotaAskHandled), [sessionId]: refusal };
+    }
+    if (asked) set({ usageResume: waits, quotaAskHandled: asked });
   },
 
   rearmUsageResume(sessionId, entry) {

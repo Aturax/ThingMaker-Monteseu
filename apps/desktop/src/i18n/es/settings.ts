@@ -707,7 +707,7 @@ export const settings: Record<string, string> = {
   "Leave account switching off.": "Mantén desactivado el cambio de cuenta.",
   "Ask me": "Pregúntame",
   "Automatic": "Automático",
-  "The job pauses until you choose.": "La tarea se pausa hasta que elijas.",
+  "The job pauses until you choose or the limit resets.": "La tarea se pausa hasta que elijas o se restablezca el límite.",
   "Uses only your other signed-in accounts of the same provider.": "Solo usa tus otras cuentas del mismo proveedor en las que has iniciado sesión.",
   "Uses only your other signed-in accounts of the same provider. Keeps the model and effort, never changes saved teams, and never uses pay-per-use API keys.": "Solo usa tus otras cuentas con sesión iniciada del mismo proveedor. Mantiene el modelo y el esfuerzo, nunca cambia los equipos guardados y nunca usa claves de API de pago por uso.",
   "Cooling down": "En espera",

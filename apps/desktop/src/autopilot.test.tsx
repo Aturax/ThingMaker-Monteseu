@@ -54,7 +54,7 @@ beforeEach(() => {
   useStore.setState({
     sessions: { s1: session("s1", "a1", emptyProjection()) },
     records: { w: [{ agentSessionId: "a1", archiveState: "active" }] },
-    providers: [], accounts: {}, usage: {}, drafts: {}, error: null, usageResume: {}, autopilot: {}, autopilotHandled: {},
+    providers: [], accounts: {}, usage: {}, drafts: {}, error: null, usageResume: {}, autopilot: {}, autopilotHandled: {}, quotaAskHandled: {}, settings: null, odyssey: {},
   } as never);
 });
 
@@ -171,6 +171,58 @@ describe("autopilot on a usage limit", () => {
     expect(autopilotArms(projection, NOW - 2_000, { armed: true, starts: 0 }, undefined, NOW)).toBeNull();
     expect(autopilotArms({ quotaFailure: true, quota: spent(NOW, NOW - 1) }, NOW - 2_000, undefined, undefined, NOW)).toBeNull();
     expect(autopilotArms({ quotaFailure: false, quota: spent(NOW) }, NOW - 2_000, undefined, undefined, NOW)).toBeNull();
+  });
+});
+
+describe("a usage limit in Ask me mode", () => {
+  const ask = () => useStore.setState({ settings: { quotaFallbackMode: "ask" } } as never);
+  const armed = () => useStore.getState().usageResume.s1?.armed;
+  const passReset = () => act(async () => { await vi.advanceTimersByTimeAsync(RESET + RESET_MARGIN_MS - NOW); });
+
+  it("waits for the reset by default and then continues, once", async () => {
+    ask();
+    start();
+    act(() => hitLimit("s1"));
+    expect(armed()).toBe(true);
+    render(<QuotaRecovery sessionId="s1" />);
+    expect((screen.getByRole("checkbox", { name: "Wait for the reset" }) as HTMLInputElement).checked).toBe(true);
+    await passReset();
+    expect(submits()).toHaveLength(1);
+  });
+
+  it("gives way to an answer: unticked, a message sent, or continued elsewhere", async () => {
+    ask();
+    start();
+    act(() => hitLimit("s1"));
+    act(() => useStore.getState().setUsageResume("s1", false));
+    expect(armed()).toBeUndefined();
+    act(() => hitLimit("s1", NOW + 1));
+    expect(armed()).toBe(true);
+    const sent = useStore.getState().sessions.s1!;
+    act(() => useStore.setState({ sessions: { s1: { ...sent, projection: { ...sent.projection, foreground: "running", quotaFailure: false, foregroundStarts: sent.projection.foregroundStarts + 1 } } } }));
+    expect(armed()).toBeUndefined();
+    act(() => useStore.setState({ sessions: { s1: { ...sent, continuedQuotaRefusalId: "9", projection: { ...sent.projection, quotaRefusalId: "9", foregroundStarts: 7 } } } }));
+    expect(armed()).toBeUndefined();
+    await passReset();
+    expect(submits()).toHaveLength(0);
+  });
+
+  it("leaves other modes, finished turns, Big Thing runs and earlier app runs alone", () => {
+    start();
+    act(() => hitLimit("s1"));
+    expect(armed()).toBeUndefined();
+    const hit = useStore.getState().sessions.s1!;
+    const put = (changes: object, projection: object = {}) => act(() => useStore.setState({ sessions: { s1: { ...hit, ...changes, projection: { ...hit.projection, ...projection } } } } as never));
+    put({}, { foreground: "succeeded" });
+    act(ask);
+    expect(armed()).toBeUndefined();
+    put({ liveTurnAt: undefined });
+    expect(armed()).toBeUndefined();
+    act(() => useStore.setState({ odyssey: { s1: { goal: { state: "running" } } } } as never));
+    put({});
+    expect(armed()).toBeUndefined();
+    act(() => useStore.setState({ odyssey: {} }));
+    expect(armed()).toBe(true);
   });
 });
 

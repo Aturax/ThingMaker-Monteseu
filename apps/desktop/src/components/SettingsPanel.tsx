@@ -868,7 +868,7 @@ function QuotaFallbackGroups({ settings, update }: TabProps) {
   const enabled = mode !== "off";
   const choices: Choice<QuotaFallbackMode>[] = [
     { value: "off", label: t("Off"), hint: t("Leave account switching off.") },
-    { value: "ask", label: t("Ask me"), hint: t("The job pauses until you choose.") },
+    { value: "ask", label: t("Ask me"), hint: t("The job pauses until you choose or the limit resets.") },
     { value: "auto", label: t("Automatic"), hint: t("Uses only your other signed-in accounts of the same provider.") },
   ];
   const accounts = useStore((s) => s.accounts);

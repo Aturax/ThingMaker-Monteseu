@@ -1791,6 +1791,46 @@ async fn ask_quota_mode_changes_use_auto_or_off_policy_for_paused_jobs() {
 
 
 #[tokio::test]
+async fn ask_quota_left_unanswered_goes_on_with_the_same_account_after_the_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let (delegation, launcher) = ask_service(fallback_launcher(), dir.path());
+    delegation.set_retry_policy(RetryPolicy { enabled: false, max_wait_secs: 0, first_delay_secs: 0, ..RetryPolicy::default() });
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    delegation.with_quotas(|book| {
+        book.record_refusal(&AccountKey::default_for(Provider::Claude), Some("sonnet"), "quota".into(), Some(now + 1_500), now).unwrap();
+    });
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    quota_choice_id(&delegation, &job.id).await;
+    assert!(launcher.launched.lock().unwrap().is_empty(), "not before the reset");
+    let completed = finished_job(&delegation, &job.id).await;
+    assert_eq!(completed.status, JobStatus::Succeeded, "{completed:?}");
+    assert!(completed.finished_at_unix_ms.unwrap() >= now + 1_500);
+    assert!(completed.pending_quota_choice.is_none());
+    let launched: Vec<_> = launcher.launched.lock().unwrap().iter().map(|spec| spec.account.id.clone()).collect();
+    assert_eq!(launched, ["default"], "never another account without an answer");
+    delegation.release("lead").await;
+}
+
+#[tokio::test]
+async fn ask_quota_with_no_reset_named_is_not_tried_again_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut launcher = fallback_launcher();
+    launcher.start_limit = Some(Arc::new(tokio::sync::Barrier::new(1)));
+    let (delegation, launcher) = ask_service(launcher, dir.path());
+    delegation.set_retry_policy(RetryPolicy { enabled: false, max_wait_secs: 0, first_delay_secs: 0, ..RetryPolicy::default() });
+    let job = delegation.delegate("lead", named_fallback_job()).unwrap();
+    let choice = quota_choice_id(&delegation, &job.id).await;
+    let pending = delegation.job("lead", &job.id).unwrap().pending_quota_choice.unwrap();
+    // The cooldown noted for such a refusal stands in for the reset.
+    let now = thingmaker_supervisor::delegation::jobs::now_unix_ms();
+    assert!(pending.resets_at_unix_ms.unwrap() > now + 10 * 60_000, "{pending:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(quota_choice_id(&delegation, &job.id).await, choice);
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+    delegation.release("lead").await;
+}
+
+#[tokio::test]
 async fn ask_quota_wait_for_reset_uses_the_source_account() {
     let dir = tempfile::tempdir().unwrap();
     let (delegation, launcher) = ask_service(fallback_launcher(), dir.path());

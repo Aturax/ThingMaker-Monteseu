@@ -42,6 +42,7 @@ export function QuotaChoicePicker(props: Props) {
     <section aria-label={t("Quota choice for {worker}", { worker })} className="banner quota-recovery">
       <strong>{t("{worker} reached the usage limit on {provider} · {account}.", { worker, provider: PROVIDER_LABELS[pending.provider], account })}</strong>
       <p className="small">{quotaResetLabel(pending.resetsAtUnixMs)}</p>
+      {pending.resetsAtUnixMs !== null && <p className="small muted">{t("If you do not choose, it continues with this same account after the reset. ThingMaker must stay open.")}</p>}
       <QuotaTargetPicker key={pending.id} jobActions loadTargets={loadTargets} resolve={resolve} switchLabel={t("Switch account")} />
     </section>
   );

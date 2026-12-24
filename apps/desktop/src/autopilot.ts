@@ -51,6 +51,24 @@ export function autopilotArms(
   return quota.observedAtUnixMs;
 }
 
+/**
+ * With account switching on "Ask me", waiting for the reset is what happens
+ * unless the person chooses something else, so the card starts ticked. Names
+ * the refusal a turn of this app run stopped at and nobody has dealt with, or
+ * `null`: a card is ticked once, and stays unticked if the person unticks it.
+ */
+export function unansweredRefusal(session: {
+  projection: Pick<Projection, "foreground" | "foregroundStarts" | "quotaFailure" | "quotaRefusalId">;
+  liveTurnAt?: number;
+  continuedQuotaRefusalId?: string;
+}): string | null {
+  const { foreground, foregroundStarts, quotaFailure, quotaRefusalId } = session.projection;
+  // A turn that ended well has nothing to go on with.
+  if (!quotaFailure || session.liveTurnAt === undefined || (foreground !== "failed" && foreground !== "unknown")) return null;
+  if (quotaRefusalId !== undefined && session.continuedQuotaRefusalId === quotaRefusalId) return null;
+  return `${foregroundStarts}:${quotaRefusalId ?? ""}`;
+}
+
 /** The slice of the store autopilot reads and drives. */
 export type AutopilotStore = {
   getState: () => {

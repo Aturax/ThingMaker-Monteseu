@@ -72,6 +72,7 @@ export const session: Record<string, string> = {
   "Apply switch to": "Aplicar el cambio a",
   "Only this task": "Solo esta tarea",
   "Everything using this account until it resets": "Todo lo que use esta cuenta hasta que se restablezca el límite",
+  "If you do not choose, it continues with this same account after the reset. ThingMaker must stay open.": "Si no eliges, continúa con esta misma cuenta después del reinicio. ThingMaker tiene que seguir abierto.",
   "Wait for the reset": "Esperar a que se restablezca el límite",
   "Switch and resend": "Cambiar de cuenta y reenviar",
   "The provider refused the message before it did any work. Switching accounts will send that message in a new session.": "El proveedor rechazó el mensaje antes de empezar a trabajar. Si cambias de cuenta, ese mensaje se enviará en una sesión nueva.",
