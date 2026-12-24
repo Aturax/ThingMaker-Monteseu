@@ -21,7 +21,7 @@ use tauri::{
     tray::TrayIconBuilder,
 };
 
-use commands::app::{CloseBehavior, load_settings, quit_and_stop, show_main_window};
+use commands::app::{CloseBehavior, ask_or_quit, load_settings, show_main_window};
 
 pub const CLOSE_REQUESTED_EVENT: &str = "thingmaker://close-requested";
 
@@ -168,7 +168,7 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
                     "quit" => {
-                        tauri::async_runtime::spawn(quit_and_stop(app.clone(), true));
+                        ask_or_quit(app);
                     }
                     _ => {}
                 });
@@ -217,7 +217,7 @@ pub fn run() {
                     }
                     CloseBehavior::Quit => {
                         api.prevent_close();
-                        tauri::async_runtime::spawn(quit_and_stop(app, true));
+                        ask_or_quit(&app);
                     }
                     CloseBehavior::Ask => {
                         api.prevent_close();
@@ -472,6 +472,9 @@ pub fn run() {
             commands::delegation::delegation_job_cancel,
             commands::delegation::delegation_quota,
             commands::delegation::delegation_job_retry,
+            commands::open_jobs::interrupted_jobs,
+            commands::open_jobs::interrupted_jobs_relaunch,
+            commands::open_jobs::interrupted_jobs_discard,
             commands::delegation::delegation_job_quota_targets,
             commands::delegation::session_quota_targets,
             commands::delegation::delegation_job_quota_resolve,
@@ -531,7 +534,7 @@ pub fn run() {
         // its end comes back with a code and is let through.
         if let RunEvent::ExitRequested { code: None, api, .. } = &event {
             api.prevent_exit();
-            tauri::async_runtime::spawn(quit_and_stop(app.clone(), true));
+            ask_or_quit(app);
         }
         #[cfg(target_os = "macos")]
         if let RunEvent::Reopen { .. } = event {

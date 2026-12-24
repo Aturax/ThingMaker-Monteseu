@@ -110,6 +110,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let quotas = QuotaBook::with_storage(storage, now_unix_ms()).map_err(|error| error.to_string())?;
     let delegation = Delegation::with_quota_book(launcher, move |job: &JobView| {
         let _ = emitter.emit(JOB_EVENT, job);
+        super::open_jobs::note(&emitter, job);
         // Big Thing follows the jobs it gave out, and the tasks they are named after.
         if let Some(engine) = emitter.try_state::<AppState>().and_then(|state| state.engine.get().cloned()) {
             engine.note_job(job);
@@ -136,6 +137,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     if let Ok(Some(policy)) = state.with_storage(|s| s.setting_get::<RetryPolicy>(RETRY_KEY, GLOBAL_SCOPE)) {
         delegation.set_retry_policy(policy);
     }
+    delegation.number_jobs_after(state.open_jobs.load(&state));
     let _ = state.delegation.set(delegation);
     let _ = state.delegation_socket.set(socket);
     Ok(())
@@ -540,14 +542,14 @@ impl WorkerLauncher for HostLauncher {
     }
 }
 
-fn delegation(state: &AppState) -> CommandResult<&Delegation> {
+pub(super) fn delegation(state: &AppState) -> CommandResult<&Delegation> {
     state.delegation.get().ok_or_else(|| DesktopError::not_ready("delegation is not available: the team socket did not start"))
 }
 
 /// The desktop row of a live attachment, for persisting its team.
-fn row_id(state: &AppState, handle: &SessionHandle) -> Option<String> {
-    let agent_id = state.agent_session_id(&handle.id);
-    let (_, root) = state.actor_entries().into_iter().find(|(id, _)| *id == handle.id)?;
+pub(super) fn row_id(state: &AppState, handle: &str) -> Option<String> {
+    let agent_id = state.agent_session_id(handle);
+    let (_, root) = state.actor_entries().into_iter().find(|(id, _)| id == handle)?;
     let workspace = state.with_storage(|s| s.workspace_by_root(&root.to_string_lossy())).ok().flatten()?;
     state.with_storage(|s| s.session_by_agent_id(&workspace.id, &agent_id)).ok().flatten().map(|row| row.id)
 }
@@ -574,7 +576,7 @@ pub async fn delegation_combo_set(request: ComboSetRequest, state: State<'_, App
         return Err(DesktopError::io("a team has at most 16 workers"));
     }
     let delegation = delegation(&state)?;
-    let row = row_id(&state, &request.handle);
+    let row = row_id(&state, &request.handle.id);
     if let Some(account) = request.account_id.as_deref() {
         let actor = super::session::actor_for(&state, &request.handle)?;
         let snapshot = actor.snapshot().await?;

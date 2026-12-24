@@ -54,7 +54,7 @@ import type {
   ProviderVersion,
   TurnPhase,
 } from "@thingmaker/contracts";
-import { CREW_OPEN_EVENT, EMPTY_COMBO, JOB_EVENT, TEAM_CHAT_EVENT, type TeamChatView, ULTRA_REVIEW_EVENT, type UltraReview, type UrDecision, type UrStartRequest, SESSION_TITLE_EVENT, type SessionTitleChange, ODYSSEY_STATE_NOTE, PROVIDERS, PROVIDER_LABELS, BIGTHING_EVENT, asConfigOptions, ACCOUNT_PROVIDERS, isEffortOption, isRetiredModel, localAgentHarness, parseLocalModel, type LocalSessionSetup, type AccountView, type Combo, type JobView, type ProviderModel, type BigThingEvent, type BigThingRuntime, type NestedReport, type TeamPreset, type RenameReport, type WipeReport, type WorkerSlot, isLocalImageModel } from "@thingmaker/contracts";
+import { CREW_OPEN_EVENT, EMPTY_COMBO, INTERRUPTED_JOBS_EVENT, type InterruptedJob, JOB_EVENT, TEAM_CHAT_EVENT, type TeamChatView, ULTRA_REVIEW_EVENT, type UltraReview, type UrDecision, type UrStartRequest, SESSION_TITLE_EVENT, type SessionTitleChange, ODYSSEY_STATE_NOTE, PROVIDERS, PROVIDER_LABELS, BIGTHING_EVENT, asConfigOptions, ACCOUNT_PROVIDERS, isEffortOption, isRetiredModel, localAgentHarness, parseLocalModel, type LocalSessionSetup, type AccountView, type Combo, type JobView, type ProviderModel, type BigThingEvent, type BigThingRuntime, type NestedReport, type TeamPreset, type RenameReport, type WipeReport, type WorkerSlot, isLocalImageModel } from "@thingmaker/contracts";
 import { isLocalChat } from "./localModels";
 import { HANDOFF_SPLIT, handoffBrief, hasConversation, helperPresetFrom, newPreset, readHelperPresets, readPresets, uniqueName, upsertHelperPreset, upsertJob, upsertPreset, withoutHandoff, type HelperPreset } from "./team";
 import { copiesItself, forkBranch, forkTitle, type ForkPoint } from "./fork";
@@ -278,6 +278,8 @@ type State = {
   teams: Record<string, Combo>;
   /** Jobs per orchestrator session (by attachment handle), oldest first. */
   jobs: Record<string, JobView[]>;
+  /** Jobs cut short by a restart or a closed session, across every project. */
+  interruptedJobs: InterruptedJob[];
   /** Each live session's agent chat, as the host last reported it. */
   teamChat: Record<string, TeamChatView>;
   /** Reads a session's agent chat again; false when the host could not say. */
@@ -315,7 +317,7 @@ type State = {
   /** The provider sign-in in progress, if any. */
   signIn: SignInRun | null;
   settings: NotificationSettings | null;
-  closeRequest: { activity: { id: string; active: boolean; detachedCalls: number }[] } | null;
+  closeRequest: { activity: { id: string; active: boolean; detachedCalls: number; openJobs?: number }[] } | null;
   error: DesktopError | null;
   busy: string | null;
   focusComposerToken: number;
@@ -454,6 +456,10 @@ type State = {
   /** A provider's models, asked once; `fresh` asks again (Local Models change when a model is downloaded). */
   loadProviderModels: (provider: Provider, fresh?: boolean) => Promise<ProviderModel[]>;
   noteJob: (job: JobView) => void;
+  loadInterruptedJobs: () => Promise<void>;
+  /** Gives interrupted jobs out again and tells the coordinator; returns why any could not start. */
+  relaunchInterrupted: (sessionId: string, ids: string[]) => Promise<string[]>;
+  discardInterrupted: (ids: string[]) => Promise<void>;
   cancelJob: (sessionId: string, jobId: string) => Promise<void>;
   /** Ends a waiting job's wait now. */
   retryJob: (sessionId: string, jobId: string) => Promise<void>;
@@ -686,7 +692,7 @@ type State = {
   setError: (error: unknown) => void;
 };
 
-function asError(error: unknown): DesktopError {
+export function asError(error: unknown): DesktopError {
   if (typeof error === "object" && error !== null && "code" in error && "message" in error) {
     return error as DesktopError;
   }
@@ -1456,6 +1462,7 @@ export const useStore = create<State>((set, get) => ({
   drafts: {},
   teams: {},
   jobs: {},
+  interruptedJobs: [],
   teamChat: {},
   teamChatUnknown: {},
   ultraReviews: {},
@@ -1580,6 +1587,10 @@ export const useStore = create<State>((set, get) => ({
       }
       void get().loadQuickChats();
       void listen<JobView>(JOB_EVENT, (event) => get().noteJob(event.payload));
+      if (!IS_REMOTE) {
+        void listen(INTERRUPTED_JOBS_EVENT, () => void get().loadInterruptedJobs());
+        void get().loadInterruptedJobs();
+      }
       void listen<{ handle: string }>(TEAM_CHAT_EVENT, (event) => void get().loadTeamChat(event.payload.handle));
       void listen<UltraReview>(ULTRA_REVIEW_EVENT, (event) => get().noteUltraReview(event.payload));
       void listen<BigThingEvent>(BIGTHING_EVENT, (event) => get().noteBigThing(event.payload));
@@ -1605,7 +1616,7 @@ export const useStore = create<State>((set, get) => ({
       });
       void listen<SessionTitleChange>(SESSION_TITLE_EVENT, (event) => get().noteSessionTitle(event.payload));
       void listen(CLOSE_REQUESTED_EVENT, async () => {
-        let activity: { id: string; active: boolean; detachedCalls: number }[] = [];
+        let activity: { id: string; active: boolean; detachedCalls: number; openJobs?: number }[] = [];
         try {
           activity = await api.appActivity();
         } catch {
@@ -1657,6 +1668,48 @@ export const useStore = create<State>((set, get) => ({
     if (!sent) {
       set({ error: { code: "UNSUPPORTED", message: t("Notifications are not permitted by the operating system for ThingMaker."), retry: "user_action" } });
     }
+  },
+
+  async loadInterruptedJobs() {
+    try {
+      set({ interruptedJobs: await api.interruptedJobs() });
+    } catch (error) {
+      set({ error: asError(error) });
+    }
+  },
+
+  async relaunchInterrupted(sessionId, ids) {
+    const session = get().sessions[sessionId];
+    if (!session) return [];
+    const answers = await api.interruptedJobsRelaunch(session.handle, ids);
+    const started = answers.flatMap((answer) => (answer.job ? [{ earlier: answer.earlierJobId, job: answer.job }] : []));
+    for (const { job } of started) get().noteJob(job);
+    await get().loadInterruptedJobs();
+    const refused = answers.flatMap((answer) => (answer.error ? [answer.error] : []));
+    if (started.length === 0) return refused;
+    // The coordinator last heard of these under other names, and nobody is
+    // waiting for their reports: it is told, so the work is picked up again.
+    const text = t("ThingMaker closed before these team tasks finished, and I have relaunched them: {jobs}. Wait for their reports, check them and carry on from there.", {
+      jobs: started.map(({ earlier, job }) => t("{earlier} is now {now} ({worker})", { earlier, now: job.id, worker: job.worker })).join("; "),
+    });
+    try {
+      const requestId = crypto.randomUUID();
+      const current = get().sessions[sessionId] ?? session;
+      if (current.projection.foreground === "running" || current.inFlightRequestId) {
+        await api.sessionEnqueue(session.handle, requestId, text, [], [], { attachments: [], mentions: [] });
+      } else {
+        const { outcome } = await api.sessionSubmit(session.handle, requestId, text);
+        if (outcome.outcome !== "accepted") throw outcome.error;
+      }
+    } catch (error) {
+      refused.push(t("The tasks are running, but the coordinator could not be told: {reason}", { reason: asError(error).message }));
+    }
+    return refused;
+  },
+
+  async discardInterrupted(ids) {
+    await api.interruptedJobsDiscard(ids);
+    await get().loadInterruptedJobs();
   },
 
   dismissCloseRequest() {

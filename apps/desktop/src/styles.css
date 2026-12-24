@@ -11645,6 +11645,11 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   overflow-wrap: anywhere;
 }
 
+.interrupted-task {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .quota-choice-list .select {
   min-width: 0;
   max-width: 100%;

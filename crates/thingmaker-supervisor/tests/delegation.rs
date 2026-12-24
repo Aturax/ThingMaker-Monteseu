@@ -627,6 +627,24 @@ async fn an_orchestrator_delegates_over_mcp_and_awaits_the_report() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_cut_short_by_its_session_says_so_and_keeps_its_request() {
+    use thingmaker_supervisor::delegation::jobs::SESSION_ENDED;
+    let Some((delegation, _, changes)) = service(&[]) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    delegation.register("lead", Provider::Claude, dir.path().to_path_buf(), team());
+    // A restarted ThingMaker numbers its jobs after the ones it left open.
+    delegation.number_jobs_after(6);
+    let args = DelegateArgs { task: "Fix it. ".repeat(600), worker: Some("sonnet".into()), files: vec!["a.rs".into()], ..Default::default() };
+    let job = delegation.delegate("lead", args.clone()).unwrap();
+    assert_eq!(job.id, "job-7");
+    assert_eq!(delegation.request("job-7"), Some(args), "whole, where the view's task is cut");
+    assert!(delegation.job("lead", "job-3").unwrap_err().contains("before ThingMaker was last closed"));
+    assert!(delegation.job("lead", "job-9").unwrap_err().starts_with("No job"));
+    delegation.release("lead").await;
+    assert!(changes.lock().unwrap().iter().any(|seen| seen.id == "job-7" && seen.status == JobStatus::Cancelled && seen.error.as_deref() == Some(SESSION_ENDED)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spent_worker_hands_its_job_to_one_with_room() {
     let Some((delegation, launcher, _)) = service(&["--limit"]) else { return };
     let dir = tempfile::tempdir().unwrap();

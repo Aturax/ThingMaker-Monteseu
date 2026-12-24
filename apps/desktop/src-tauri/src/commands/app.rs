@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use thingmaker_supervisor::{DesktopError, storage::settings::GLOBAL_SCOPE};
 
 use super::{CommandResult, storage_error};
@@ -226,12 +226,36 @@ pub fn show_main_window(app: &AppHandle) {
     }
 }
 
+/// How long after being asked about unfinished jobs a second quit is taken as
+/// the answer.
+const QUIT_AGAIN: Duration = Duration::from_secs(30);
+
+/// Quits, unless a team still has jobs under way: then the window asks first.
+/// Quitting again soon after does quit, so a window that cannot answer never
+/// keeps ThingMaker open.
+pub fn ask_or_quit(app: &AppHandle) {
+    static ASKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let busy = app.try_state::<AppState>().and_then(|state| state.delegation.get().map(|delegation| delegation.open_job_count())).unwrap_or(0) > 0;
+    let asked = ASKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).replace(std::time::Instant::now());
+    if busy && asked.is_none_or(|at| at.elapsed() > QUIT_AGAIN) {
+        show_main_window(app);
+        let _ = app.emit_to("main", crate::CLOSE_REQUESTED_EVENT, ());
+        return;
+    }
+    tauri::async_runtime::spawn(quit_and_stop(app.clone(), true));
+}
+
 /// Stops every attached helper within a bounded budget, then exits.
 pub async fn quit_and_stop(app: AppHandle, stop_sessions: bool) {
     // Pressing Quit twice must not run two quits side by side.
     static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
+    }
+    // From here on a job that ends was cut short by quitting, so it stays on
+    // disk to be offered again.
+    if let Some(state) = app.try_state::<AppState>() {
+        state.open_jobs.freeze();
     }
     // Temporary quick chats go with the app, whichever way it quits; any
     // left by a crash are deleted at the next start.
@@ -306,6 +330,8 @@ pub struct SessionActivity {
     pub id: String,
     pub active: bool,
     pub detached_calls: usize,
+    /// Jobs its team has not finished: running, or waiting for a limit or a choice.
+    pub open_jobs: usize,
 }
 
 /// Summarizes live helpers for the close dialog.
@@ -323,6 +349,7 @@ pub async fn app_activity(state: State<'_, AppState>) -> CommandResult<Vec<Sessi
                     .values()
                     .filter(|s| matches!(s, thingmaker_supervisor::supervisor::DetachedCallState::Active | thingmaker_supervisor::supervisor::DetachedCallState::CancellationRequested))
                     .count(),
+                open_jobs: state.delegation.get().map_or(0, |delegation| delegation.jobs(&id).iter().filter(|job| !job.status.is_finished()).count()),
                 id,
             });
         }

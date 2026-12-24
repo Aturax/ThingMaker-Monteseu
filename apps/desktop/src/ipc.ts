@@ -36,6 +36,8 @@ import {
   type UrStartRequest,
   type NestedReport,
   type JobView,
+  type InterruptedJob,
+  type RelaunchedJob,
   type JobQuotaChoiceRequest,
   type JobQuotaResolveRequest,
   type QuotaTargetView,
@@ -543,6 +545,9 @@ export const api = {
   delegationChat: (handle: SessionHandle) => call<TeamChatView>(COMMANDS.delegationChat, { handle }),
   delegationJobs: (handle: SessionHandle) => call<JobView[]>(COMMANDS.delegationJobs, { handle }),
   delegationJobCancel: (handle: SessionHandle, jobId: string) => call<JobView>(COMMANDS.delegationJobCancel, { request: { handle, jobId } }),
+  interruptedJobs: () => call<InterruptedJob[]>(COMMANDS.interruptedJobs),
+  interruptedJobsRelaunch: (handle: SessionHandle, ids: string[]) => call<RelaunchedJob[]>(COMMANDS.interruptedJobsRelaunch, { request: { handle, ids } }),
+  interruptedJobsDiscard: (ids: string[]) => call<void>(COMMANDS.interruptedJobsDiscard, { ids }),
   delegationJobQuotaTargets: (request: JobQuotaChoiceRequest) => call<QuotaTargetView[]>(COMMANDS.delegationJobQuotaTargets, { request }),
   sessionQuotaTargets: (handle: SessionHandle) => call<QuotaTargetView[]>(COMMANDS.sessionQuotaTargets, { handle }),
   delegationJobQuotaResolve: (request: JobQuotaResolveRequest) => call<JobView>(COMMANDS.delegationJobQuotaResolve, { request }),
@@ -582,7 +587,7 @@ export const api = {
   appQuit: (stopSessions: boolean) => call<void>(COMMANDS.appQuit, { stopSessions }),
   confirmDialog: (request: { title: string; message: string; okLabel: string; cancelLabel: string; warning?: boolean }) =>
     call<boolean>(COMMANDS.confirmDialog, { request }),
-  appActivity: () => call<{ id: string; active: boolean; detachedCalls: number }[]>(COMMANDS.appActivity),
+  appActivity: () => call<{ id: string; active: boolean; detachedCalls: number; openJobs?: number }[]>(COMMANDS.appActivity),
   workspaceListDir: (workspaceId: string, relative: string, showIgnored: boolean) =>
     call<DirEntry[]>(COMMANDS.workspaceListDir, { workspaceId, relative, showIgnored }),
   fileRead: (workspaceId: string, relative: string, offsetLine = 0, limit = 5000) =>

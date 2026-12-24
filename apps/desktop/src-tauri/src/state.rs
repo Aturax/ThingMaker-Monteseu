@@ -76,6 +76,8 @@ pub struct AppState {
     /// them on. Set once in `setup`.
     pub delegation: std::sync::OnceLock<thingmaker_supervisor::delegation::Delegation>,
     pub delegation_socket: std::sync::OnceLock<thingmaker_supervisor::delegation::socket::DelegationSocket>,
+    /// The unfinished jobs kept on disk, so a restart does not lose them.
+    pub open_jobs: crate::commands::open_jobs::OpenJobs,
     /// Big Thing's engine (ADR-010). Set once in `setup`, after delegation.
     pub engine: std::sync::OnceLock<thingmaker_supervisor::bigthing::Engine>,
     /// Ultra-Review. Set once in `setup`, after delegation.
@@ -117,6 +119,7 @@ impl AppState {
             resource_dir: resource_dir.map(Path::to_path_buf),
             delegation: std::sync::OnceLock::new(),
             delegation_socket: std::sync::OnceLock::new(),
+            open_jobs: Default::default(),
             engine: std::sync::OnceLock::new(),
             ultra_review: std::sync::OnceLock::new(),
             actor_models: Mutex::new(HashMap::new()),

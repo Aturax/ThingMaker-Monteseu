@@ -110,6 +110,7 @@ export function CloseRequestDialog() {
   const quitAndStop = useStore((s) => s.quitAndStop);
   if (!closeRequest) return null;
   const active = closeRequest.activity.filter((a) => a.active || a.detachedCalls > 0);
+  const openJobs = closeRequest.activity.reduce((total, a) => total + (a.openJobs ?? 0), 0);
   return (
     <div aria-modal="true" className="modal-backdrop" role="dialog">
       <div className="modal">
@@ -121,6 +122,12 @@ export function CloseRequestDialog() {
               ? t("{n} session(s) are attached, {active} with work in progress.", { n: closeRequest.activity.length, active: active.length })
               : t("{n} session(s) are attached.", { n: closeRequest.activity.length })}
         </p>
+        {openJobs > 0 && (
+          <p role="alert">
+            <strong>{openJobs === 1 ? t("1 team task has not finished.") : t("{n} team tasks have not finished.", { n: openJobs })}</strong>{" "}
+            {t("Quitting stops them halfway. When you open ThingMaker again you can relaunch or discard them.")}
+          </p>
+        )}
         <p className="small muted">
           {t("Keeping the app in the tray leaves local sessions running. Quitting asks each agent to cancel and close, then stops it; detached work does not survive quitting in this release.")}
         </p>

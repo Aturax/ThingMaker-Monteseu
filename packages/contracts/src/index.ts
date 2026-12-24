@@ -876,6 +876,8 @@ export const SESSION_TITLE_EVENT = "thingmaker://session-title";
 export type SessionTitleChange = { agentSessionId: string; title: string };
 
 export const JOB_EVENT = "thingmaker://job";
+/** The list of jobs cut short by a restart or a closed session changed. */
+export const INTERRUPTED_JOBS_EVENT = "thingmaker://interrupted-jobs";
 
 // ---------------------------------------------------------------------------
 // Providers: programs, sign-in and model catalogs
@@ -2307,6 +2309,9 @@ export const COMMANDS = {
   delegationJobCancel: "delegation_job_cancel",
   delegationQuota: "delegation_quota",
   delegationJobRetry: "delegation_job_retry",
+  interruptedJobs: "interrupted_jobs",
+  interruptedJobsRelaunch: "interrupted_jobs_relaunch",
+  interruptedJobsDiscard: "interrupted_jobs_discard",
   delegationJobQuotaTargets: "delegation_job_quota_targets",
   sessionQuotaTargets: "session_quota_targets",
   delegationJobQuotaResolve: "delegation_job_quota_resolve",
@@ -2501,6 +2506,27 @@ export type QuotaChoice =
   | { kind: "switch"; provider: Provider; accountId: string; model: string; effort?: string | null; scope: QuotaChoiceScope }
   | { kind: "wait_for_reset" }
   | { kind: "cancel" };
+
+/** A team job whose worker was cut short: ThingMaker or its session closed. */
+export interface InterruptedJob {
+  id: string;
+  /** The name its coordinator knew it by. */
+  jobId: string;
+  worker: string;
+  provider: Provider;
+  task: string;
+  startedAtUnixMs: number;
+  workspaceId: string;
+  agentSessionId: string;
+  title: string | null;
+}
+
+export interface RelaunchedJob {
+  id: string;
+  earlierJobId: string;
+  job?: JobView;
+  error?: string;
+}
 
 export interface JobQuotaChoiceRequest {
   handle: SessionHandle;

@@ -18,6 +18,7 @@ import { UpdatePrompt } from "./components/AppUpdate";
 import { StartingPanel } from "./components/StartingPanel";
 import { SignInPanel } from "./components/SignInPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { InterruptedJobsBanner } from "./components/InterruptedJobs";
 import { AttentionBanner, CloseRequestDialog, LockedResumeDialog } from "./components/Attention";
 import { useKeyboardShortcuts } from "./shortcuts";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -215,6 +216,7 @@ export function App() {
           )}
           <ErrorBoundary label={t("attention banner")}>
             <AttentionBanner />
+            <InterruptedJobsBanner />
           </ErrorBoundary>
           <div className="main-pane">
             <ErrorBoundary key={view.kind === "session" ? view.sessionId : view.kind} label={t("{view} view", { view: view.kind })}>
