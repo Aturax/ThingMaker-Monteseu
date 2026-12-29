@@ -214,7 +214,10 @@ pub fn arguments(model: Option<&str>, effort: Option<&str>, stance: PermissionSt
     if let Some(model) = model.filter(|model| !model.is_empty()) {
         args.extend(["--model".into(), model.into()]);
     }
-    if let Some(effort) = effort.filter(|effort| !effort.is_empty() && *effort != "default") {
+    // agy refuses to start when the model's own level and `--effort` differ.
+    // The model was chosen by name, so its level wins over a remembered effort.
+    let level = model.and_then(model_level);
+    if let Some(effort) = effort.filter(|effort| !effort.is_empty() && *effort != "default" && level.is_none_or(|level| level == *effort)) {
         args.extend(["--effort".into(), effort.into()]);
     }
     args.extend(["--mode".into(), mode_id(stance).into()]);
@@ -225,6 +228,11 @@ pub fn arguments(model: Option<&str>, effort: Option<&str>, stance: PermissionSt
         args.extend(["--conversation".into(), conversation.into()]);
     }
     args
+}
+
+/// The thinking level a model slug carries (`gemini-4-neon-low` is `low`).
+fn model_level(model: &str) -> Option<&str> {
+    model.rsplit_once('-').map(|(_, level)| level).filter(|level| matches!(*level, "low" | "medium" | "high" | "xhigh" | "max"))
 }
 
 /// `agy`'s own name for a stance.
@@ -354,6 +362,16 @@ mod tests {
         let mut options = GeminiLaunchOptions::new("/w", "/agy");
         options.account_home = Some(PathBuf::from("/accounts/work"));
         assert_eq!(crate::agents::AgentLaunch::Gemini(options).environment(), account_environment(Some(Path::new("/accounts/work"))));
+    }
+
+    #[test]
+    fn a_remembered_effort_never_contradicts_the_level_in_the_model() {
+        let launch = |model, effort| arguments(Some(model), Some(effort), PermissionStance::ReadOnly, None);
+        let conflicting = launch("gemini-4-neon-low", "medium");
+        assert!(conflicting.windows(2).any(|pair| pair == ["--model", "gemini-4-neon-low"]));
+        assert!(!conflicting.contains(&"--effort".to_string()));
+        assert!(launch("gemini-4-neon-low", "low").windows(2).any(|pair| pair == ["--effort", "low"]));
+        assert!(launch("gemini-pro-orchestrator", "medium").windows(2).any(|pair| pair == ["--effort", "medium"]), "a model without a level takes the effort");
     }
 
     #[test]
