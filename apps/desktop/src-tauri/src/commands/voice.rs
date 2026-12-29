@@ -15,6 +15,22 @@ fn main_window(window: &WebviewWindow) -> CommandResult<()> {
     Ok(())
 }
 
+/// Whether the user is in this window. On Windows `is_focused` is false while the
+/// keyboard focus is in the WebView, a child window, so ask for the foreground window.
+fn in_foreground(window: &WebviewWindow) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        // SAFETY: GetForegroundWindow takes no arguments; the handle is only compared.
+        let foreground = unsafe { GetForegroundWindow() };
+        window.hwnd().is_ok_and(|own| own.0 == foreground)
+    }
+    #[cfg(not(windows))]
+    {
+        window.is_focused().unwrap_or(false)
+    }
+}
+
 /// CoreAudio alone can block opening an input before macOS has asked for consent.
 /// Request separately so cancelling/navigation cannot start a late recording.
 #[tauri::command]
@@ -134,7 +150,7 @@ pub fn voice_start(
             return Err(microphone_denied());
         }
     }
-    if !window.is_focused().unwrap_or(false) {
+    if !in_foreground(&window) {
         return Err(DesktopError::io(
             "Focus the ThingMaker window and start dictation again.",
         ));
