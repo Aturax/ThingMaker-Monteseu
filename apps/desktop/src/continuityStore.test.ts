@@ -66,6 +66,15 @@ describe("leader continuity integration", () => {
     expect(useStore.getState().continuations["agent-next"]?.archive).toEqual(archive);
   });
 
+  it("archives the earlier session as continued by the new one, which gets its unfinished tasks", async () => {
+    vi.spyOn(api, "sessionArchive").mockResolvedValue(undefined);
+    vi.spyOn(api, "interruptedJobs").mockResolvedValue([]);
+    useStore.setState({ archiveSession: initial.archiveSession, loadRecords: vi.fn(async () => undefined) } as never);
+    await useStore.getState().continueOnProvider("source");
+    expect(api.sessionArchive).toHaveBeenCalledWith("workspace", "agent-source", true, undefined, "agent-next");
+    expect(api.interruptedJobs).toHaveBeenCalledTimes(1);
+  });
+
   it("carries the excerpt alone when the archive cannot be made, as when it is over the size limit", async () => {
     vi.mocked(api.continuitySave).mockRejectedValueOnce({ code: "LIMIT_EXCEEDED", message: "continuity archive exceeds 16 MiB", retry: "never" });
     await useStore.getState().continueOnProvider("source");
