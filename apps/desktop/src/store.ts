@@ -2086,10 +2086,10 @@ export const useStore = create<State>((set, get) => ({
     try {
       if (continuedAs) {
         await api.sessionArchive(workspaceId, agentSessionId, archived, undefined, continuedAs);
-        if (!IS_REMOTE) await get().loadInterruptedJobs();
       } else {
         await api.sessionArchive(workspaceId, agentSessionId, archived);
       }
+      if (!IS_REMOTE) await get().loadInterruptedJobs();
       await get().loadRecords(workspaceId);
     } catch (error) {
       set({ error: asError(error) });
