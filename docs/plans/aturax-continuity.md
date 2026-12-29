@@ -1,6 +1,6 @@
 # Aturax build: continuidad
 
-Archivo vivo. Cada sesión lo lee al empezar y lo actualiza al terminar un paso (marca la casilla, anota fecha y commit). Última actualización: **2026-12-22**.
+Archivo vivo. Cada sesión lo lee al empezar y lo actualiza al terminar un paso (marca la casilla, anota fecha y commit). Última actualización: **2026-12-29**.
 
 ## Estado actual
 
@@ -103,7 +103,12 @@ Resultado del 2026-12-16 (script `E:\Proyectos\rust-toolchain\run-supervisor-tes
 
 ## Registro
 
-- 2026-12-29: **Siguiente: PR a upstream con los encargos interrumpidos** (`f82498c` y los arreglos de `cb94a61`; ver también `37598a9`). Rama nueva desde `upstream/main` (`681650d`, v2.8.2). `f82498c` choca al menos en `commands/delegation.rs`, `src-tauri/src/lib.rs`, `SessionPanel.tsx`, `ipc.ts` y `styles.css`: hay que separar lo que depende del quota fallback y de #51, que no están en upstream. Sin empezar.
+- 2026-12-29: **PR #72 abierto a upstream con los encargos interrumpidos** (`a90247f`, rama `feat/interrupted-jobs`, worktree `E:\Proyectos\ThingMaker-wt-jobs`). Sin comentarios ni revisiones aún.
+  - CI: `runtime` falla por `runtime/web/sign-ins.test.mjs` (permisos 0600 en Windows), que el PR no toca; falla igual en `main` desde al menos el 17-dic y en #70 y #71. En esta build ya está arreglado (`b04132e`). `windows` pasa.
+  - Probado en la app: variante Dev (debug) de la rama del PR, con perfil aislado y un proveedor simulado, sin gastar cuota. Matar la app con `job-1` en marcha, abrirla, entrar desde el aviso y pulsar "Relanzar" (dos clics seguidos): sale un solo `job-2`, termina, el coordinador recibe el cambio de nombre y no queda nada pendiente. Archivar una conversación con un encargo cortado quita el aviso.
+  - Traído a `build/aturax-2.8` (`79598ec`): `archiveSession` recarga los encargos interrumpidos también sin `continuedAs`. Pasan `tsc` y los 1027 tests de interfaz; sin instalar.
+  - Compilar Dev desde una sesión de agente funcionó (2 min 53 s, `tauri build --debug --no-bundle`). El instalador de release no se ha intentado.
+- 2026-12-29: **Siguiente: PR a upstream con los encargos interrumpidos** (`f82498c` y los arreglos de `cb94a61`; ver también `37598a9`). Rama nueva desde `upstream/main` (`681650d`, v2.8.2). `f82498c` choca al menos en `commands/delegation.rs`, `src-tauri/src/lib.rs`, `SessionPanel.tsx`, `ipc.ts` y `styles.css`: hay que separar lo que depende del quota fallback y de #51, que no están en upstream. Hecho: es el PR #72 (entrada de arriba).
   - Hecho hoy: `01daca1` (un esfuerzo guardado distinto del nivel del modelo impedía abrir Gemini) y `9633ff9` (dictado en Windows con el foco en el WebView). PR #70 y #71 abiertos. Los dos commits están sin subir a `origin/build/aturax-2.8` y sin instalar en el PC. Pasan los tests de Gemini y `cargo check` del escritorio; sin probar en la app. Hasta instalar, el esfuerzo de Gemini en Ajustes debe quedar en "Predeterminado"; el usuario no ha confirmado aún que así abra la sesión.
   - La cuota de Gemini dejó de leerse porque `~/.gemini/antigravity-cli/cache/onboarding.json` quedó lleno de ceros, probablemente por un apagado brusco: `agy` volvía a pedir su configuración inicial. Se arregla ejecutando `agy` y terminándola.
   - Móvil: la app lleva las pantallas dentro del APK, así que actualizar el PC no la actualiza. APK recompilado desde `60a006c` e instalado en el Pixel. En Windows: `vite build --mode remote` en `apps/desktop`, copiar `dist-remote` a `apps/android/app/src/main/assets`, `gradlew assembleRelease` con `JAVA_HOME` en el JDK 17 y `ANDROID_HOME`, y `phone_install`. Aparcado: decidir la cuota agotada y relanzar encargos desde el móvil.
