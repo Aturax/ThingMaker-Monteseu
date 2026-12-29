@@ -75,6 +75,12 @@ Kit is removed; Claude Code and Codex run end to end and either can orchestrate 
     and a spread policy across accounts.
   - A live test runs a goal end to end on Claude and on Codex:
     `THINGMAKER_REAL_BIGTHING=1`.
+- **Unfinished jobs** (`commands/open_jobs.rs` in the desktop crate): the
+  service holds jobs in memory, so the host writes each one to the `openJobs`
+  setting when it is given out and removes it when it ends. What a restart or
+  a closed session leaves there is offered to the person to relaunch or
+  discard; nothing is relaunched by itself. Chat answers and Ultra-Review
+  reviewers are not kept.
 - **Teams and delegation** (`delegation`): every session is an orchestrator.
   - Its agent gets a `team` MCP server with `list_workers`, `delegate`,
     `await_jobs`, `job_status` and `cancel_job`.

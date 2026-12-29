@@ -852,6 +852,8 @@ export const SESSION_TITLE_EVENT = "thingmaker://session-title";
 export type SessionTitleChange = { agentSessionId: string; title: string };
 
 export const JOB_EVENT = "thingmaker://job";
+/** The list of jobs cut short by a restart or a closed session changed. */
+export const INTERRUPTED_JOBS_EVENT = "thingmaker://interrupted-jobs";
 
 // ---------------------------------------------------------------------------
 // Providers: programs, sign-in and model catalogs
@@ -2262,6 +2264,9 @@ export const COMMANDS = {
   delegationJobCancel: "delegation_job_cancel",
   delegationQuota: "delegation_quota",
   delegationJobRetry: "delegation_job_retry",
+  interruptedJobs: "interrupted_jobs",
+  interruptedJobsRelaunch: "interrupted_jobs_relaunch",
+  interruptedJobsDiscard: "interrupted_jobs_discard",
   delegationRetryPolicyGet: "delegation_retry_policy_get",
   delegationRetryPolicySet: "delegation_retry_policy_set",
   delegationWaitOutLimits: "delegation_wait_out_limits",
@@ -2435,3 +2440,24 @@ export interface TeamChatView {
 
 /** Emitted by the host when a session's agent chat changes; the payload names the session. */
 export const TEAM_CHAT_EVENT = "thingmaker://team-chat";
+
+/** A team job whose worker was cut short: ThingMaker or its session closed. */
+export interface InterruptedJob {
+  id: string;
+  /** The name its coordinator knew it by. */
+  jobId: string;
+  worker: string;
+  provider: Provider;
+  task: string;
+  startedAtUnixMs: number;
+  workspaceId: string;
+  agentSessionId: string;
+  title: string | null;
+}
+
+export interface RelaunchedJob {
+  id: string;
+  earlierJobId: string;
+  job?: JobView;
+  error?: string;
+}

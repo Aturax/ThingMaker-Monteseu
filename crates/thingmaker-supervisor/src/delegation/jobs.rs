@@ -306,8 +306,13 @@ pub struct JobView {
     pub chat: bool,
 }
 
-/// What `delegate` takes.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// Why a job ended when its session was closed under it: the work itself was
+/// neither finished nor called off.
+pub const SESSION_ENDED: &str = "the orchestrator session ended";
+
+/// What `delegate` takes. Serialised too: the host keeps the request of an
+/// unfinished job, so it can be given out again after a restart.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct DelegateArgs {
     pub task: String,
@@ -341,6 +346,11 @@ fn team_for(combo: &Combo, args: &DelegateArgs, lead: Provider) -> Combo {
     team
 }
 
+/// The number in a `job-<n>` id.
+pub fn job_number(id: &str) -> Option<u64> {
+    id.strip_prefix("job-")?.parse().ok()
+}
+
 struct Orchestrator {
     chat: chat::Room,
     provider: Provider,
@@ -350,6 +360,8 @@ struct Orchestrator {
 }
 
 struct JobRecord {
+    /// What it was asked for, whole: the view's task is cut short.
+    request: DelegateArgs,
     address: String,
     chat_message: Option<usize>,
     view: JobView,
@@ -378,6 +390,8 @@ struct State {
     order: HashMap<String, Vec<String>>,
     quotas: QuotaBook,
     serial: u64,
+    /// The last job number a previous run of ThingMaker is known to have used.
+    earlier: u64,
     retry: RetryPolicy,
     /// Orchestrators on autopilot: their jobs wait out a usage limit until
     /// it resets, past the policy's patience and its number of tries.
@@ -528,7 +542,7 @@ impl Delegation {
                 if let Some(mut record) = state.jobs.remove(&id) {
                     if !record.view.status.is_finished() {
                         record.view.status = JobStatus::Cancelled;
-                        record.view.error = Some("the orchestrator session ended".into());
+                        record.view.error = Some(SESSION_ENDED.into());
                         record.view.finished_at_unix_ms = Some(now_unix_ms());
                         finished.push(record.view.clone());
                     }
@@ -570,6 +584,20 @@ impl Delegation {
         self.state().jobs.values().filter(|record| !record.view.status.is_finished()).count()
     }
 
+    /// What a job was asked for, whole.
+    pub fn request(&self, id: &str) -> Option<DelegateArgs> {
+        self.state().jobs.get(id).map(|record| record.request.clone())
+    }
+
+    /// Numbers new jobs after `last`, the highest number a previous run left
+    /// unfinished: a conversation that remembers `job-3` must not find
+    /// somebody else's work under that name.
+    pub fn number_jobs_after(&self, last: u64) {
+        let mut state = self.state();
+        state.serial = state.serial.max(last);
+        state.earlier = state.earlier.max(last);
+    }
+
     /// The session's jobs, oldest first.
     pub fn jobs(&self, session: &str) -> Vec<JobView> {
         let state = self.state();
@@ -580,6 +608,9 @@ impl Delegation {
         let state = self.state();
         match state.jobs.get(id) {
             Some(record) if record.view.orchestrator == session => Ok(record.view.clone()),
+            _ if job_number(id).is_some_and(|number| number <= state.earlier) => Err(format!(
+                "Job {id} was given out before ThingMaker was last closed, and its worker stopped then. What it left in the workspace is still there: check it before giving the rest out again. The user is also offered to relaunch unfinished jobs."
+            )),
             _ => Err(format!("No job {id:?} in this session.")),
         }
     }
@@ -769,7 +800,7 @@ impl Delegation {
                 let handle = view.worker_session.as_ref()?;
                 state.jobs.values().find(|r| r.view.orchestrator == session && r.view.worker_session.as_ref() == Some(handle))
             }).map(|record| record.address.clone()).unwrap_or_else(|| id.clone());
-            state.jobs.insert(id.clone(), JobRecord { address, chat_message, view: view.clone(), slot: route.slot.clone(), revision, actor: reuse.as_ref().map(|(_, actor)| actor.clone()), token });
+            state.jobs.insert(id.clone(), JobRecord { request: args.clone(), address, chat_message, view: view.clone(), slot: route.slot.clone(), revision, actor: reuse.as_ref().map(|(_, actor)| actor.clone()), token });
             state.order.entry(session.to_string()).or_default().push(id);
             break (view, route.slot, reuse.map(|(_, actor)| actor), root, orchestrator_provider, resume, resume_revision);
         };
@@ -861,7 +892,7 @@ impl Delegation {
                             continue;
                         }
                         None => {
-                            self.finish(&job_id, JobStatus::Cancelled, None, Some("the orchestrator session ended".into()));
+                            self.finish(&job_id, JobStatus::Cancelled, None, Some(SESSION_ENDED.into()));
                             return;
                         }
                     }

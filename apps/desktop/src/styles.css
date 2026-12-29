@@ -11588,6 +11588,21 @@ html[data-platform="android"] { --traffic-lights: 8px; --titlebar: 52px; height:
   margin-top: 10px;
 }
 
+.interrupted-jobs-list {
+  max-height: 45vh;
+  overflow: auto;
+}
+
+.interrupted-jobs-list summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.interrupted-task {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* ---------- Crew: Home, the house button and the desktop widget ---------- */
 
 .home-button {
